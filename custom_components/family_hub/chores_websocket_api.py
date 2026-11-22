@@ -657,6 +657,14 @@ async def _save_chores(hass: HomeAssistant, entry_data: dict[str, Any]) -> None:
         _LOGGER.debug("Family Hub: couldn't update the chores to-do lists: %s", err)
 
 
+async def async_update_chore_schedule(hass: HomeAssistant, entry_data: dict[str, Any]) -> None:
+    """Advance before an action/read, so a delayed poll never exposes a stale occurrence."""
+    changed = chore_engine.sweep_due_recurrences(entry_data["chores"], hass, rewards=entry_data["rewards"])
+    if changed:
+        await _save_chores(hass, entry_data)
+        await _save_rewards(hass, entry_data)
+
+
 async def _save_rewards(hass: HomeAssistant, entry_data: dict[str, Any]) -> None:
     await entry_data["rewards_store"].async_save(entry_data["rewards"])
     await chores_store.backup_rewards(hass, entry_data["rewards"])
@@ -747,6 +755,7 @@ async def ws_list_chores(hass: HomeAssistant, connection: websocket_api.ActiveCo
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    await async_update_chore_schedule(hass, entry_data)
     connection.send_result(msg["id"], {"chores": list(entry_data["chores"].values())})
 
 
@@ -760,15 +769,12 @@ async def ws_chores_schedule(hass: HomeAssistant, connection: websocket_api.Acti
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
-    start = dt_util.parse_datetime(msg["start"])
-    end = dt_util.parse_datetime(msg["end"])
+    await async_update_chore_schedule(hass, entry_data)
+    start = chore_engine._parse_dt(msg["start"])
+    end = chore_engine._parse_dt(msg["end"])
     if start is None or end is None or end <= start:
         connection.send_error(msg["id"], "invalid_format", "start and end must be ISO date-times, end after start.")
         return
-    if start.tzinfo is None:
-        start = start.replace(tzinfo=dt_util.get_default_time_zone())
-    if end.tzinfo is None:
-        end = end.replace(tzinfo=dt_util.get_default_time_zone())
     if end - start > timedelta(days=62):
         end = start + timedelta(days=62)
     connection.send_result(msg["id"], chore_engine.project_schedule(entry_data["chores"], start, end))
@@ -786,6 +792,9 @@ async def ws_chores_schedule(hass: HomeAssistant, connection: websocket_api.Acti
         vol.Optional("rotation_pointer"): int,
         vol.Optional("star_value"): int,
         vol.Optional("due_date"): vol.Any(str, None),
+        vol.Optional("available_at"): vol.Any(str, None),
+        vol.Optional("recur_available_time"): vol.Any(str, None),
+        vol.Optional("expiration_minutes"): vol.Any(int, None),
         vol.Optional("overdue_penalty"): int,
         vol.Optional("reminder_minutes"): [int],
         vol.Optional("notes"): str,
@@ -869,8 +878,12 @@ async def ws_create_chore(hass: HomeAssistant, connection: websocket_api.ActiveC
         vol.Required("type"): "family_hub/chores/update",
         vol.Required("chore_id"): str,
         vol.Optional("title"): str,
+        vol.Optional("assigned_to"): str,
         vol.Optional("star_value"): int,
         vol.Optional("due_date"): vol.Any(str, None),
+        vol.Optional("available_at"): vol.Any(str, None),
+        vol.Optional("recur_available_time"): vol.Any(str, None),
+        vol.Optional("expiration_minutes"): vol.Any(int, None),
         vol.Optional("overdue_penalty"): int,
         vol.Optional("reminder_minutes"): [int],
         vol.Optional("notes"): str,
@@ -909,11 +922,16 @@ async def ws_update_chore(hass: HomeAssistant, connection: websocket_api.ActiveC
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    await async_update_chore_schedule(hass, entry_data)
     if not _has_permission(entry_data, connection, PERMISSION_EDIT_CHORE):
         connection.send_error(msg["id"], "forbidden", "Only an admin (or someone granted chore-editing permission) can edit chores.")
         return
-    # Same star-override gate ws_create_chore enforces - see its own comment and PERMISSION_STAR_OVERRIDE's docstring in const.py.
     existing_chore = entry_data["chores"].get(msg["chore_id"]) or {}
+    if ("assigned_to" in msg and msg["assigned_to"] != existing_chore.get("assigned_to")
+            and not _has_permission(entry_data, connection, PERMISSION_ASSIGN)):
+        connection.send_error(msg["id"], "forbidden", "Chore assignment permission is required to change the assignee.")
+        return
+    # Same star-override gate ws_create_chore enforces - see its own comment and PERMISSION_STAR_OVERRIDE's docstring in const.py.
     if (
         msg.get("no_approval_required")
         and not existing_chore.get("no_approval_required")
@@ -985,6 +1003,7 @@ async def ws_assign_chore(hass: HomeAssistant, connection: websocket_api.ActiveC
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    await async_update_chore_schedule(hass, entry_data)
     if not _has_permission(entry_data, connection, PERMISSION_ASSIGN):
         connection.send_error(msg["id"], "forbidden", "Only an admin (or someone granted chore-assignment permission) can reassign chores.")
         return
@@ -1014,6 +1033,7 @@ async def ws_claim_chore(hass: HomeAssistant, connection: websocket_api.ActiveCo
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    await async_update_chore_schedule(hass, entry_data)
     user_id, _is_admin_unused = await _effective_actor(hass, connection, entry_data, msg)
     if not user_id:
         connection.send_error(msg["id"], "no_user", "Not logged in.")
@@ -1048,6 +1068,7 @@ async def ws_set_chore_in_progress(hass: HomeAssistant, connection: websocket_ap
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    await async_update_chore_schedule(hass, entry_data)
     chore = entry_data["chores"].get(msg["chore_id"])
     user_id, is_admin = await _effective_actor(hass, connection, entry_data, msg)
     is_assignee = chore is not None and chore.get("assigned_to") == user_id
@@ -1079,6 +1100,7 @@ async def ws_complete_chore(hass: HomeAssistant, connection: websocket_api.Activ
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    await async_update_chore_schedule(hass, entry_data)
     chore = entry_data["chores"].get(msg["chore_id"])
     # resolves to whichever household member is "logged in" on this kiosk
     user_id, is_admin = await _effective_actor(hass, connection, entry_data, msg)
@@ -1104,11 +1126,10 @@ async def ws_complete_chore(hass: HomeAssistant, connection: websocket_api.Activ
 
 
 async def _apply_chore_completion_effects(hass: HomeAssistant, entry_data: dict[str, Any], chore: dict[str, Any]) -> None:
-    """Everything that has to happen AFTER chore_engine.complete_chore succeeds"""
+    """Persist completion, including a possible late penalty before manual approval."""
     await _save_chores(hass, entry_data)
+    await _save_rewards(hass, entry_data)
     if chore.get("status") == chore_engine.CHORE_STATUS_APPROVED:
-        # Auto-approved on completion (chore_skips_verification) - same side effects ws_approve_chore performs after a manual approval: persist the
-        await _save_rewards(hass, entry_data)
         await _notify_chore_approved(hass, entry_data, chore)
 
 
@@ -1159,6 +1180,7 @@ async def ws_approve_chore(hass: HomeAssistant, connection: websocket_api.Active
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    await async_update_chore_schedule(hass, entry_data)
     user_id, is_admin = await _effective_actor(hass, connection, entry_data, msg)
     if not _has_permission_ctx(entry_data, user_id, is_admin, PERMISSION_VERIFY):
         connection.send_error(msg["id"], "forbidden", "Only an admin (or someone granted chore-verification permission) can approve chores.")
@@ -1211,6 +1233,7 @@ async def ws_reject_chore(hass: HomeAssistant, connection: websocket_api.ActiveC
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    await async_update_chore_schedule(hass, entry_data)
     user_id, is_admin = await _effective_actor(hass, connection, entry_data, msg)
     if not _has_permission_ctx(entry_data, user_id, is_admin, PERMISSION_VERIFY):
         connection.send_error(msg["id"], "forbidden", "Only an admin (or someone granted chore-verification permission) can reject chores.")
@@ -3009,6 +3032,7 @@ async def ws_start_chore_timer(hass: HomeAssistant, connection: websocket_api.Ac
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    await async_update_chore_schedule(hass, entry_data)
     chore = entry_data["chores"].get(msg["chore_id"])
     if chore is None:
         connection.send_error(msg["id"], "not_found", "That chore no longer exists.")
@@ -3049,6 +3073,7 @@ async def ws_start_chore_timer(hass: HomeAssistant, connection: websocket_api.Ac
     except timer_engine.TimerError as err:
         connection.send_error(msg["id"], err.code, str(err))
         return
+    timer["chore_available_at"] = chore.get("available_at")
     await _adopt_native_timer(hass, entry_data, timer)
     await _after_timer_started(hass, entry_data, timer, user_id, msg.get("source") or "chores")
     timer_sensor.create_timer_sensor(hass, entry_data, timer, await _user_display_name(hass, owner))
@@ -3319,12 +3344,15 @@ async def _expire_due_timers(hass: HomeAssistant, entry_data: dict[str, Any]) ->
 
 async def _fire_chore_timer(hass: HomeAssistant, entry_data: dict[str, Any], timer: dict[str, Any]) -> None:
     """A chore timer running out completes the chore exactly as tapping Done would"""
+    await async_update_chore_schedule(hass, entry_data)
     chore_id = timer.get("chore_id")
     chore = entry_data["chores"].get(chore_id) if chore_id else None
     title = timer.get("title") or "your chore"
     body = f"Time's up on \"{title}\"."
     result = None
-    if chore is not None and chore.get("status") == chore_engine.CHORE_STATUS_OPEN:
+    if (chore is not None and chore.get("status") == chore_engine.CHORE_STATUS_OPEN
+            and timer.get("chore_available_at", chore.get("available_at")) == chore.get("available_at")
+            and (chore_engine._parse_dt(timer.get("started_at")) or dt_util.utcnow()) >= chore_engine._parse_dt(chore.get("available_at"))):
         try:
             completed = chore_engine.complete_chore(
                 entry_data["chores"], entry_data["rewards"], hass, chore_id, timer.get("user_id"),

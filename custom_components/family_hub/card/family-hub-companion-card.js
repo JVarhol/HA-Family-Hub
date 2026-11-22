@@ -1461,7 +1461,9 @@ if (!window.__fhHolidayTheme) {
       const uid = this._uid();
       const now = Date.now();
       return (this._chores || []).filter((c) => c && c.assigned_to === uid && c.status === "open")
-        .filter((c) => !c.due_date || new Date(c.due_date).getTime() < now + 86400000)
+        .filter((c) => (!c.available_at || Date.parse(c.available_at) <= now)
+          && (!c.expires_at || Date.parse(c.expires_at) > now)
+          && (!c.recur_next_due || Date.parse(c.recur_next_due) > now))
         .sort((a, b) => (!!b.important - !!a.important) || ((a.due_date ? Date.parse(a.due_date) : 9e15) - (b.due_date ? Date.parse(b.due_date) : 9e15)));
     }
     _myTimers() {

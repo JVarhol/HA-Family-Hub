@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import calendar
+from copy import deepcopy
 import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -14,6 +15,8 @@ from homeassistant.util import dt as dt_util
 from . import timer_engine
 
 from .const import (
+    CHORE_STATUS_SCHEDULED,
+    CHORE_STATUS_EXPIRED,
     CHORE_KEY_STAR_REQUEST,
     STAR_REQUEST_MAX_STARS,
     CHORE_ASSIGNMENT_MODE_AUTO_ROTATION,
@@ -124,12 +127,17 @@ def _parse_dt(value: Any) -> Optional[datetime]:
     if not value:
         return None
     if isinstance(value, datetime):
-        return value
-    try:
-        parsed = dt_util.parse_datetime(str(value))
-    except Exception:  # noqa: BLE001
+        parsed = value
+    else:
+        try:
+            parsed = dt_util.parse_datetime(str(value))
+        except (TypeError, ValueError):
+            return None
+    if parsed is None:
         return None
-    return parsed
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt_util.get_default_time_zone())
+    return parsed.astimezone(timezone.utc)
 
 
 def _normalize_recur_interval_unit(value: Any) -> str:
@@ -240,71 +248,183 @@ def _normalize_reminder_minutes(value: Any) -> list[int]:
     return sorted(set(minutes))
 
 
-def _keep_due_time(chore: dict[str, Any], nxt: Optional[datetime]) -> Optional[datetime]:
-    """The next occurrence keeps the current one's time of day (a chore due at 7pm stays due at 7pm, however early
-    or late it was done), so it can open at the start of its day without its due time drifting."""
-    due = _parse_dt(chore.get("due_date"))
-    if nxt is None or due is None:
-        return nxt
-    base = due - timedelta(minutes=int(chore.get(CHORE_KEY_RECUR_DUE_OFFSET_MINUTES) or 0))
-    try:
-        lb, ln = dt_util.as_local(base), dt_util.as_local(nxt)
-        return ln.replace(hour=lb.hour, minute=lb.minute, second=lb.second, microsecond=0).astimezone(timezone.utc)
-    except Exception:  # noqa: BLE001 - a naive datetime in a test
-        return nxt
+def _calendar_at(day: date, clock: str = "00:00") -> datetime:
+    """HA wall time -> UTC. Use the first fold; move imaginary times forward by the DST gap."""
+    hour, minute = map(int, clock.split(":"))
+    local = datetime(day.year, day.month, day.day, hour, minute,
+                     tzinfo=dt_util.get_default_time_zone(), fold=0)
+    return local.astimezone(timezone.utc)
 
 
-def _compute_next_recur_due(chore: dict[str, Any], from_dt: datetime) -> Optional[datetime]:
-    """Computes when a just-approved recurring chore should pop back open - called exactly once, at the moment it's approved (see approve_chore)"""
-    recur_type = chore.get("recur_type")
+def _calendar_occurrence(
+    chore: dict[str, Any], reference: datetime, *, previous: bool = False,
+) -> Optional[datetime]:
+    """One calendar for runtime and forecasts: first start > reference, or last <= it.
+
+    Intervals use the initial local date, including month-end clamping from that
+    original date. Searching backwards lets startup jump directly to the relevant
+    occurrence, without replaying missed days. Availability is always HA wall time.
+    """
+    if not chore.get("recur_type"):
+        return None
+    anchor = _parse_dt(chore.get("recur_anchor"))
+    if anchor is None:
+        return None
+    anchor_day = dt_util.as_local(anchor).date()
+    reference_day = dt_util.as_local(reference).date()
+    clock = chore.get("recur_available_time") or "00:00"
+    recur_type = chore["recur_type"]
+
+    def choose(days: list[date]) -> Optional[datetime]:
+        candidates = [_calendar_at(day, clock) for day in days if day >= anchor_day]
+        eligible = [candidate for candidate in candidates if (candidate <= reference if previous else candidate > reference)]
+        return (max(eligible) if previous else min(eligible)) if eligible else None
+
     if recur_type == CHORE_RECUR_TYPE_INTERVAL:
-        # N (recur_interval_days, kept as the field name for backward compatibility) now pairs with a unit (recur_interval_unit)
-        n = max(1, int(chore.get("recur_interval_days") or 0))
+        n = max(1, int(chore.get("recur_interval_days") or 1))
         unit = _normalize_recur_interval_unit(chore.get(CHORE_KEY_RECUR_INTERVAL_UNIT))
-        if unit == CHORE_RECUR_INTERVAL_UNIT_WEEKS:
-            return from_dt + timedelta(weeks=n)
         if unit == CHORE_RECUR_INTERVAL_UNIT_MONTHS:
-            return _add_months(from_dt, n)
-        return from_dt + timedelta(days=n)
+            k = max(0, ((reference_day.year - anchor_day.year) * 12 + reference_day.month - anchor_day.month) // n)
+            return choose([_add_months(datetime.combine(anchor_day, datetime.min.time()), step * n).date()
+                           for step in (k - 1, k, k + 1) if step >= 0])
+        period = n * (7 if unit == CHORE_RECUR_INTERVAL_UNIT_WEEKS else 1)
+        k = max(0, (reference_day - anchor_day).days // period)
+        return choose([anchor_day + timedelta(days=step * period)
+                       for step in (k - 1, k, k + 1) if step >= 0])
+    weekdays = set(_normalize_recur_weekdays(chore.get("recur_weekdays")))
+    if not weekdays:
+        return None
+    day = max(anchor_day, reference_day)
+    direction = -1 if previous else 1
     if recur_type == CHORE_RECUR_TYPE_WEEKDAYS:
-        weekdays = set(_normalize_recur_weekdays(chore.get("recur_weekdays")))
-        if not weekdays:
-            return None
-        for offset in range(1, 8):
-            candidate = from_dt + timedelta(days=offset)
-            if candidate.weekday() in weekdays:
-                return candidate
-        return None
+        return choose([candidate for offset in range(8)
+                       if (candidate := day + timedelta(days=direction * offset)).weekday() in weekdays])
     if recur_type == CHORE_RECUR_TYPE_MONTHLY_NTH:
-        # Reuses recur_weekdays (one or more weekdays - see _nth_weekday_ of_month's own comment on how "first weekend" falls out of that) plus
-        weekdays = set(_normalize_recur_weekdays(chore.get("recur_weekdays")))
         nth = _normalize_recur_month_nth(chore.get(CHORE_KEY_RECUR_MONTH_NTH))
-        if not weekdays or nth is None:
+        if nth is None:
             return None
-        year, month = from_dt.year, from_dt.month
-        for _ in range(24):
-            candidate_date = _nth_weekday_of_month(year, month, weekdays, nth)
-            if candidate_date is not None:
-                candidate = from_dt.replace(year=candidate_date.year, month=candidate_date.month, day=candidate_date.day)
-                if candidate > from_dt:
-                    return candidate
-            month += 1
-            if month > 12:
-                month = 1
-                year += 1
-        return None
+        for offset in range(24):
+            month = _add_months(datetime(day.year, day.month, 1), direction * offset)
+            candidate = _nth_weekday_of_month(month.year, month.month, weekdays, nth)
+            result = choose([candidate]) if candidate else None
+            if result is not None:
+                return result
     return None
 
 
-def _normalize_recur_due_offset_minutes(value: Any) -> int:
-    """How long AFTER each recurrence reset_recurring_chore should set the fresh due_date to."""
-    if value in (None, ""):
-        return 0
+def _normalize_recur_due_offset_minutes(
+    value: Any, minimum: int = 1, label: str = "Time until overdue",
+) -> Optional[int]:
+    """Validate optional whole minutes without rounding or clamping."""
+    if value is None or value == "":
+        return None
+    message = f"{label} must be a whole number of at least {minimum} minutes, or left blank."
     try:
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise ValueError
+        if isinstance(value, str) and not value.isdecimal():
+            raise ValueError
         n = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return max(0, n)
+        if n < minimum:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise ChoreError("invalid_duration", message) from None
+    return n
+
+
+def _scheduling_fields(payload: dict[str, Any], existing: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Validate inputs and their merged relationship before mutating a record.
+
+    An unchanged legacy zero is retained internally; explicitly submitted zeros
+    are always rejected. Partial updates still validate the resulting pair.
+    """
+    fields = {}
+    for key, minimum, label in (("recur_due_offset_minutes", 1, "Time until overdue"),
+                                ("expiration_minutes", 15, "Automatic expiration")):
+        if key in payload:
+            fields[key] = _normalize_recur_due_offset_minutes(payload[key], minimum, label)
+    merged = {**(existing or {}), **fields}
+    delay, expiration = merged.get("recur_due_offset_minutes"), merged.get("expiration_minutes")
+    if delay is not None and expiration is not None and expiration <= delay:
+        raise ChoreError("invalid_expiration", "Automatic expiration must be strictly later than the time until overdue.")
+    if "recur_available_time" in payload:
+        clock = payload["recur_available_time"] or "00:00"
+        try:
+            if len(clock) != 5 or clock[2] != ":":
+                raise ValueError
+            hour, minute = map(int, clock.split(":"))
+            if not (0 <= hour < 24 and 0 <= minute < 60):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ChoreError("invalid_available_time", "Use HH:MM for the availability time.") from None
+        fields["recur_available_time"] = clock
+    if "available_at" in payload:
+        value = payload["available_at"]
+        parsed = _parse_dt(value)
+        if value and parsed is None:
+            raise ChoreError("invalid_available_at", "Availability must be an ISO date/time.")
+        fields["available_at"] = parsed.isoformat() if parsed else None
+    return fields
+
+
+def _set_occurrence_dates(chore: dict[str, Any], available: datetime) -> None:
+    chore["available_at"] = available.isoformat()
+    chore[CHORE_KEY_REMINDERS_FIRED] = []
+    delay = chore.get(CHORE_KEY_RECUR_DUE_OFFSET_MINUTES)
+    expiration = chore.get("expiration_minutes")
+    chore["due_date"] = (available + timedelta(minutes=delay)).isoformat() if delay is not None else None
+    chore["expires_at"] = (available + timedelta(minutes=expiration)).isoformat() if expiration is not None else None
+    nxt = _calendar_occurrence(chore, available)
+    chore[CHORE_KEY_RECUR_NEXT_DUE] = nxt.isoformat() if nxt else None
+
+
+def _initialize_schedule(chore: dict[str, Any], now: datetime, *, require_future: bool = False) -> None:
+    available = _parse_dt(chore.get("available_at"))
+    if chore.get("recur_type"):
+        anchor_day = dt_util.as_local(available or now).date()
+        chore["recur_anchor"] = _calendar_at(anchor_day, chore.get("recur_available_time") or "00:00").isoformat()
+        if require_future and _parse_dt(chore["recur_anchor"]) <= now:
+            raise ChoreError("past_availability", "Choose a next availability strictly in the future (Home Assistant timezone).")
+        available = _calendar_occurrence(chore, _parse_dt(chore["recur_anchor"]) - timedelta(microseconds=1))
+        if available is None:
+            raise ChoreError("invalid_recurrence", "Select valid days and a monthly occurrence where required.")
+    if require_future and (available is None or available <= now):
+        raise ChoreError("past_availability", "Choose a next availability strictly in the future (Home Assistant timezone).")
+    _set_occurrence_dates(chore, available or now)
+    chore["status"] = CHORE_STATUS_SCHEDULED if available and available > now else CHORE_STATUS_OPEN
+    due = _parse_dt(chore.get("due_date"))
+    chore[CHORE_KEY_OVERDUE_PENALTY_APPLIED] = bool(due and due < now)
+    expiry = _parse_dt(chore.get("expires_at"))
+    if expiry and expiry <= now:
+        chore["status"] = CHORE_STATUS_EXPIRED
+
+
+def migrate_chore(chore: dict[str, Any], now: Optional[datetime] = None) -> bool:
+    """One-time, non-destructive baseline: the original calendar phase is unknowable.
+
+    Preserve the current occurrence's deadline/status and scheduling settings.
+    Use the known next date (waiting), else due-offset, else creation date as the
+    future calendar baseline. No previous occurrences or penalties are invented.
+    """
+    if chore.get("schedule_version") == 1:
+        return False
+    now = now or dt_util.utcnow()
+    due = _parse_dt(chore.get("due_date"))
+    nxt = _parse_dt(chore.get(CHORE_KEY_RECUR_NEXT_DUE))
+    offset = int(chore.get(CHORE_KEY_RECUR_DUE_OFFSET_MINUTES) or 0)
+    created = _parse_dt(chore.get("created_at")) or now
+    baseline = nxt or (due - timedelta(minutes=offset) if due else created)
+    chore.update(schedule_version=1, recur_available_time="00:00", expiration_minutes=None,
+                 expires_at=None)
+    # Old 0 meant an immediate deadline after reset, not the absence of a delay.
+    chore[CHORE_KEY_RECUR_DUE_OFFSET_MINUTES] = offset if CHORE_KEY_RECUR_DUE_OFFSET_MINUTES in chore or due else None
+    chore["available_at"] = min(created, now).isoformat()
+    if chore.get("recur_type"):
+        chore["recur_anchor"] = _calendar_at(dt_util.as_local(baseline).date()).isoformat()
+        reference = _parse_dt(chore["recur_anchor"]) - timedelta(microseconds=1) if nxt else now
+        future = _calendar_occurrence(chore, reference)
+        chore[CHORE_KEY_RECUR_NEXT_DUE] = future.isoformat() if future else None
+    return True
 
 
 def default_chore(**overrides: Any) -> dict[str, Any]:
@@ -334,7 +454,13 @@ def default_chore(**overrides: Any) -> dict[str, Any]:
         CHORE_KEY_RECUR_INTERVAL_UNIT: CHORE_RECUR_INTERVAL_UNIT_DAYS,
         "recur_weekdays": [],
         CHORE_KEY_RECUR_MONTH_NTH: None,
-        CHORE_KEY_RECUR_DUE_OFFSET_MINUTES: 0,
+        CHORE_KEY_RECUR_DUE_OFFSET_MINUTES: None,
+        "schedule_version": 1,
+        "available_at": None,
+        "recur_anchor": None,
+        "recur_available_time": "00:00",
+        "expiration_minutes": None,
+        "expires_at": None,
         CHORE_KEY_RECUR_NEXT_DUE: None,
         "created_at": _now_iso(),
         CHORE_KEY_UPDATED_AT: _now_iso(),
@@ -506,7 +632,7 @@ def apply_away(chore: dict[str, Any], now: Optional[datetime] = None) -> Optiona
         return None
     now = now or dt_util.utcnow()
     due = _parse_dt(chore.get("due_date"))
-    when = due or now
+    when = _parse_dt(chore.get("available_at")) or due or now
     if _local_date(when) > _local_date(now):
         return None  # a day still to come is decided on the day
     outcome, target = _away_outcome(chore, assignee, when)
@@ -520,8 +646,6 @@ def apply_away(chore: dict[str, Any], now: Optional[datetime] = None) -> Optiona
         chore["status"] = CHORE_STATUS_APPROVED
         chore[CHORE_KEY_APPROVED_BY] = None
         chore[CHORE_KEY_APPROVED_AT] = None
-        next_due = _keep_due_time(chore, _compute_next_recur_due(chore, max(now, when)))
-        chore[CHORE_KEY_RECUR_NEXT_DUE] = next_due.isoformat() if next_due else None
         chore[CHORE_KEY_UPDATED_AT] = _now_iso()
         return "skipped"
     chore[CHORE_KEY_AWAY_COVER_FOR] = assignee
@@ -556,7 +680,7 @@ def _resolve_initial_assignment(chore: dict[str, Any]) -> None:
     elif mode == CHORE_ASSIGNMENT_MODE_AUTO_ROTATION:
         group = chore.get("rotation_group") or []
         pointer = chore.get("rotation_pointer") or 0
-        block = _block_rotation_assignee(chore, _parse_dt(chore.get("due_date")))
+        block = _block_rotation_assignee(chore, _parse_dt(chore.get("available_at")) or _parse_dt(chore.get("due_date")))
         if block is not None:
             # turns in blocks of days: whoever's block this occurrence's due day falls in
             chore["rotation_pointer"], chore["assigned_to"] = block
@@ -631,7 +755,6 @@ def create_chore(
         recur_weekdays=_normalize_recur_weekdays(payload.get("recur_weekdays")),
         **{CHORE_KEY_RECUR_INTERVAL_UNIT: _normalize_recur_interval_unit(payload.get(CHORE_KEY_RECUR_INTERVAL_UNIT))},
         **{CHORE_KEY_RECUR_MONTH_NTH: _normalize_recur_month_nth(payload.get(CHORE_KEY_RECUR_MONTH_NTH))},
-        **{CHORE_KEY_RECUR_DUE_OFFSET_MINUTES: _normalize_recur_due_offset_minutes(payload.get(CHORE_KEY_RECUR_DUE_OFFSET_MINUTES))},
         **{
             CHORE_KEY_NO_APPROVAL_REQUIRED: bool(payload.get(CHORE_KEY_NO_APPROVAL_REQUIRED)),
             CHORE_KEY_QUANTITY_TOTAL: quantity_total,
@@ -651,11 +774,22 @@ def create_chore(
     )
     if mode == CHORE_ASSIGNMENT_MODE_DIRECT and not chore.get("assigned_to"):
         raise ChoreError("missing_assignee", "A direct chore needs someone assigned to it.")
+    chore.update(_scheduling_fields(payload))
+    _initialize_schedule(chore, dt_util.utcnow(), require_future=bool(payload.get("available_at")))
+    # Native to-do callers may still provide an absolute deadline. Convert it once.
+    if payload.get("due_date") and "recur_due_offset_minutes" not in payload:
+        deadline = _parse_dt(payload["due_date"])
+        if deadline is None:
+            raise ChoreError("invalid_due_date", "Deadline must be an ISO date/time.")
+        chore[CHORE_KEY_RECUR_DUE_OFFSET_MINUTES] = max(0, int((deadline - _parse_dt(chore["available_at"])).total_seconds() / 60))
+        chore["due_date"] = deadline.isoformat()
+        _scheduling_fields({}, chore)
     if chore[CHORE_KEY_ROTATION_EVERY_DAYS] and not chore[CHORE_KEY_ROTATION_START]:
-        chore[CHORE_KEY_ROTATION_START] = _local_date(_parse_dt(chore.get("due_date"))).isoformat()
+        chore[CHORE_KEY_ROTATION_START] = _local_date(_parse_dt(chore.get("available_at"))).isoformat()
     _resolve_initial_assignment(chore)
 
-    chores[chore["id"]] = chore
+    if chore["status"] != CHORE_STATUS_EXPIRED or chore.get("recur_type") or chore.get("auto_create_trigger"):
+        chores[chore["id"]] = chore
     _fire_chore_event(hass, chore, previous_status=None)
     return chore
 
@@ -703,6 +837,14 @@ def _get_chore(chores: dict[str, dict[str, Any]], chore_id: str) -> dict[str, An
     return chore
 
 
+def _require_available(chore: dict[str, Any]) -> None:
+    now = dt_util.utcnow()
+    available = _parse_dt(chore.get("available_at"))
+    ends = [_parse_dt(chore.get(key)) for key in ("expires_at", "recur_next_due")]
+    if chore.get("status") != CHORE_STATUS_OPEN or (available and available > now) or any(end and end <= now for end in ends):
+        raise ChoreError("not_available", "This occurrence is not available. Refresh the chore list.")
+
+
 def assign_chore(
     chores: dict[str, dict[str, Any]],
     hass: HomeAssistant,
@@ -713,6 +855,7 @@ def assign_chore(
 ) -> dict[str, Any]:
     """Move a chore between the Chore Bin and a specific person (or back to the bin, if target is CHORE_BIN_SENTINEL)"""
     chore = _get_chore(chores, chore_id)
+    _require_available(chore)
     if chore["status"] != CHORE_STATUS_OPEN:
         raise ChoreError("not_open", "Only an open (not-yet-completed) chore can be reassigned.")
     _check_user_enabled(is_user_enabled, target)
@@ -732,6 +875,7 @@ def claim_chore(
 ) -> dict[str, Any]:
     """Self-serve claim from the Chore Bin - the action anyone (not just an admin) can take on a first_come_first_served chore"""
     chore = _get_chore(chores, chore_id)
+    _require_available(chore)
     if chore["assigned_to"] != CHORE_BIN_SENTINEL:
         raise ChoreError("already_claimed", "Someone already claimed this chore.")
     _check_user_enabled(is_user_enabled, user_id)
@@ -761,6 +905,7 @@ def set_chore_in_progress(
     else; purely a UI signal for "someone's actively working on this
     right now" on the Chores card."""
     chore = _get_chore(chores, chore_id)
+    _require_available(chore)
     if chore["status"] != CHORE_STATUS_OPEN:
         raise ChoreError("not_open", "Only an open (not-yet-completed) chore can be marked in progress.")
     chore[CHORE_KEY_IN_PROGRESS] = bool(in_progress)
@@ -799,12 +944,6 @@ def _apply_approval(chore: dict[str, Any], rewards: dict[str, Any], approver: Op
     chore[CHORE_KEY_REJECTED_AT] = None
     chore[CHORE_KEY_REJECT_REASON] = None
 
-    if chore.get("recur_type"):
-        next_due = _keep_due_time(chore, _compute_next_recur_due(chore, dt_util.utcnow()))
-        chore[CHORE_KEY_RECUR_NEXT_DUE] = next_due.isoformat() if next_due else None
-    else:
-        chore[CHORE_KEY_RECUR_NEXT_DUE] = None
-
     assignee = chore.get("assigned_to")
     star_value = int(chore.get("star_value") or 0)
     disbursed = 0
@@ -833,6 +972,7 @@ def complete_chore(
 ) -> dict[str, Any]:
     """Mark a chore done, entering pending_verification - the first half of the verification gate (Completed -> Pending Verification)."""
     chore = _get_chore(chores, chore_id)
+    _require_available(chore)
     if chore["status"] != CHORE_STATUS_OPEN:
         raise ChoreError("not_open", "This chore isn't open (already completed, or awaiting approval).")
     if chore.get("assigned_to") in (None, CHORE_BIN_SENTINEL):
@@ -845,6 +985,9 @@ def complete_chore(
             f"Waiting on {len(unmet)} other chore(s) to be approved first.",
         )
 
+    # A late completion must not avoid its penalty merely because the periodic
+    # sweep has not run yet. The per-occurrence flag still guarantees one charge.
+    sweep_overdue_chores({chore_id: chore}, rewards, hass)
     previous = chore["status"]
 
     quantity_total = chore.get(CHORE_KEY_QUANTITY_TOTAL)
@@ -935,73 +1078,118 @@ def reject_chore(
 
 
 def reset_recurring_chore(
-    chores: dict[str, dict[str, Any]], hass: HomeAssistant, chore_id: str, now: Optional[datetime] = None, scheduled_open: bool = False
+    chores: dict[str, dict[str, Any]], hass: HomeAssistant, chore_id: str,
+    now: Optional[datetime] = None, scheduled_open: bool = False, emit_event: bool = True,
 ) -> Optional[dict[str, Any]]:
-    """Called when a chore's own auto_create_trigger fires again (see the sensor-trigger listener in __init__.py)"""
+    """Activate one occurrence. Sensor resets keep the calendar anchor and cursor."""
     chore = _get_chore(chores, chore_id)
-    if chore["status"] != CHORE_STATUS_APPROVED:
-        _LOGGER.debug(
-            "Family Hub: auto_create_trigger fired for chore %s but it isn't approved yet (status=%s) - ignoring",
-            chore_id, chore["status"],
-        )
+    allowed = (CHORE_STATUS_APPROVED, CHORE_STATUS_EXPIRED, CHORE_STATUS_SCHEDULED) if scheduled_open else (CHORE_STATUS_APPROVED, CHORE_STATUS_EXPIRED)
+    if chore["status"] not in allowed:
         return None
-
+    now = now or dt_util.utcnow()
     previous = chore["status"]
-    chore["status"] = CHORE_STATUS_OPEN
-    chore[CHORE_KEY_COMPLETED_BY] = None
-    chore[CHORE_KEY_COMPLETED_AT] = None
-    chore[CHORE_KEY_APPROVED_BY] = None
-    chore[CHORE_KEY_APPROVED_AT] = None
-    chore[CHORE_KEY_OVERDUE_PENALTY_APPLIED] = False
-    # A fresh occurrence hasn't been started by anyone yet.
+    available = _parse_dt(chore.get(CHORE_KEY_RECUR_NEXT_DUE)) if scheduled_open else now
+    _set_occurrence_dates(chore, available or now)
+    expiry = _parse_dt(chore.get("expires_at"))
+    chore["status"] = CHORE_STATUS_EXPIRED if expiry and expiry <= now else CHORE_STATUS_OPEN
+    for key in (CHORE_KEY_COMPLETED_BY, CHORE_KEY_COMPLETED_AT, CHORE_KEY_APPROVED_BY,
+                CHORE_KEY_APPROVED_AT, CHORE_KEY_REJECTED_BY, CHORE_KEY_REJECTED_AT,
+                CHORE_KEY_REJECT_REASON, CHORE_KEY_AWAY_COVER_FOR, CHORE_KEY_AWAY_SKIPPED_AT):
+        chore[key] = None
     chore[CHORE_KEY_IN_PROGRESS] = False
-    # A quantity-based chore's next occurrence starts with the full count again ("3 loads of laundry" every week
+    chore[CHORE_KEY_OVERDUE_PENALTY_APPLIED] = False
+    chore[CHORE_KEY_REMINDERS_FIRED] = []
     if chore.get(CHORE_KEY_QUANTITY_TOTAL):
         chore[CHORE_KEY_QUANTITY_REMAINING] = chore[CHORE_KEY_QUANTITY_TOTAL]
-    # A fresh occurrence deserves a fresh shot at its own reminder_minutes
-    chore[CHORE_KEY_REMINDERS_FIRED] = []
-    # No longer "waiting" once it's active again - recur_next_due only ever describes an approved chore sitting idle
-    scheduled = _parse_dt(chore.get(CHORE_KEY_RECUR_NEXT_DUE)) if scheduled_open else None
-    chore[CHORE_KEY_RECUR_NEXT_DUE] = None
-    chore[CHORE_KEY_AWAY_COVER_FOR] = None
-    chore[CHORE_KEY_AWAY_SKIPPED_AT] = None
-    # Every occurrence of a recurring chore (schedule-based via sweep_due_ recurrences, or sensor-triggered via its own auto_create_trigger
-    now = now or dt_util.utcnow()
-    offset_minutes = int(chore.get(CHORE_KEY_RECUR_DUE_OFFSET_MINUTES) or 0)
-    # A scheduled repeat opens at the start of its due day (sweep_due_recurrences) and keeps its due time; one that
-    # opens late (Home Assistant was off) or from a sensor trigger is due offset_minutes from now, as before.
-    due_at = scheduled + timedelta(minutes=offset_minutes) if scheduled else None
-    chore["due_date"] = (due_at if due_at and due_at > now else now + timedelta(minutes=offset_minutes)).isoformat()
     chore[CHORE_KEY_UPDATED_AT] = _now_iso()
     _resolve_initial_assignment(chore)
-    _fire_chore_event(hass, chore, previous_status=previous, extra={"event": "recurred"})
-    away = apply_away(chore, now)
-    if away:
-        _fire_chore_event(hass, chore, previous_status=CHORE_STATUS_OPEN, extra={"event": "away_" + away, "away": chore.get(CHORE_KEY_AWAY_COVER_FOR)})
+    if chore["status"] == CHORE_STATUS_OPEN:
+        if emit_event:
+            _fire_chore_event(hass, chore, previous_status=previous,
+                              extra={"event": "available" if previous == CHORE_STATUS_SCHEDULED else "recurred"})
+        away = apply_away(chore, now)
+        if away and emit_event:
+            _fire_chore_event(hass, chore, previous_status=CHORE_STATUS_OPEN, extra={"event": "away_" + away})
+    if chore["status"] == CHORE_STATUS_EXPIRED and not (chore.get("recur_type") or chore.get("auto_create_trigger")):
+        _expire_chore(chores, chore, now, hass)
     return chore
 
 
 def sweep_due_recurrences(
-    chores: dict[str, dict[str, Any]], hass: HomeAssistant, now: Optional[datetime] = None
+    chores: dict[str, dict[str, Any]], hass: HomeAssistant, now: Optional[datetime] = None,
+    *, rewards: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
-    """Poll-tick sweep (see __init__.py's _poll, alongside sweep_overdue_chores)"""
+    """Finalize the offered occurrence, then select only the relevant calendar occurrence.
+
+    Never manufacture intermediate missed occurrences, rewards or penalties. A pending
+    completion is approved at its next calendar boundary, even after an offline period.
+    """
     now = now or dt_util.utcnow()
-    recurred: list[dict[str, Any]] = []
-    for chore_id in list(chores.keys()):
-        chore = chores.get(chore_id)
-        if chore is None or chore["status"] != CHORE_STATUS_APPROVED:
+    changed = []
+
+    def closing_time(chore: dict[str, Any]) -> datetime:
+        ends = [_parse_dt(chore.get(key)) for key in ("expires_at", "recur_next_due")]
+        return min((end for end in ends if end is not None), default=datetime.max.replace(tzinfo=timezone.utc))
+
+    for chore in sorted((c for c in chores.values() if isinstance(c, dict)), key=closing_time):
+        if chore["id"] not in chores:
             continue
-        due = _parse_dt(chore.get(CHORE_KEY_RECUR_NEXT_DUE))
-        # available all of its due day: it opens as that day begins, not at its due time
-        if due is None:
-            continue
-        due_at = due + timedelta(minutes=int(chore.get(CHORE_KEY_RECUR_DUE_OFFSET_MINUTES) or 0))
-        if due > now and _local_date(due_at) > _local_date(now):
-            continue
-        result = reset_recurring_chore(chores, hass, chore_id, now=now, scheduled_open=True)
-        if result is not None:
-            recurred.append(result)
-    return recurred
+        dirty = migrate_chore(chore, now)
+        status = chore["status"]
+        available = _parse_dt(chore.get("available_at"))
+        nxt = _parse_dt(chore.get(CHORE_KEY_RECUR_NEXT_DUE))
+        expiry = _parse_dt(chore.get("expires_at"))
+        boundary = min(d for d in (nxt, expiry) if d is not None) if nxt or expiry else None
+        if status == CHORE_STATUS_OPEN and boundary and boundary <= now:
+            # Only this actually offered occurrence can incur an overdue penalty.
+            if rewards is not None:
+                sweep_overdue_chores({chore["id"]: chore}, rewards, hass, now=boundary)
+            changed.extend(_expire_chore(chores, chore, boundary, hass))
+            dirty = True
+            if chore["id"] not in chores:
+                continue
+        if nxt and nxt <= now:
+            if chore["status"] == CHORE_STATUS_PENDING_VERIFICATION:
+                if rewards is None:
+                    raise ChoreError("rewards_required", "Calendar rollover needs the shared rewards ledger.")
+                disbursed = _apply_approval(chore, rewards, None)
+                _fire_chore_event(hass, chore, previous_status=CHORE_STATUS_PENDING_VERIFICATION,
+                                  extra={"auto_approved": True, "stars_disbursed": disbursed})
+            current = _calendar_occurrence(chore, now, previous=True)
+            if current is None:
+                continue
+            chore[CHORE_KEY_RECUR_NEXT_DUE] = current.isoformat()
+            expiration = chore.get("expiration_minutes")
+            already_expired = expiration is not None and current + timedelta(minutes=expiration) <= now
+            reset_recurring_chore(chores, hass, chore["id"], now=now, scheduled_open=True, emit_event=not already_expired)
+            # Catch-up never charges for a newly discovered, already overdue occurrence.
+            due = _parse_dt(chore.get("due_date"))
+            chore[CHORE_KEY_OVERDUE_PENALTY_APPLIED] = bool(due and due < now)
+            expiry = _parse_dt(chore.get("expires_at"))
+            if expiry and expiry <= now and chore["status"] == CHORE_STATUS_OPEN:
+                # This occurrence was never offered. Keep only the waiting cursor.
+                chore["status"] = CHORE_STATUS_EXPIRED
+            dirty = True
+        elif status == CHORE_STATUS_SCHEDULED and available and available <= now:
+            chore[CHORE_KEY_RECUR_NEXT_DUE] = available.isoformat()
+            reset_recurring_chore(chores, hass, chore["id"], now=now, scheduled_open=True)
+            due = _parse_dt(chore.get("due_date"))
+            chore[CHORE_KEY_OVERDUE_PENALTY_APPLIED] = bool(due and due < now)
+            dirty = True
+        if chore["status"] == CHORE_STATUS_EXPIRED and not (chore.get("recur_type") or chore.get("auto_create_trigger")):
+            changed.extend(_expire_chore(chores, chore, now, hass))
+            dirty = True
+        if dirty:
+            chore[CHORE_KEY_UPDATED_AT] = _now_iso()
+            changed.append(chore)
+    for chore in list(chores.values()):
+        if chore["status"] == CHORE_STATUS_EXPIRED:
+            changed.extend(_expire_chore(chores, chore, now, hass))
+        elif chore["status"] in (CHORE_STATUS_OPEN, CHORE_STATUS_SCHEDULED) and any(
+            dep not in chores for dep in (chore.get("dependencies") or [])
+        ):
+            changed.extend(_expire_chore(chores, chore, now, hass))
+    return changed
 
 
 def sweep_overdue_chores(
@@ -1013,10 +1201,15 @@ def sweep_overdue_chores(
     for chore in chores.values():
         if chore["status"] != CHORE_STATUS_OPEN:
             continue
+        available = _parse_dt(chore.get("available_at"))
+        if available and available > now:
+            continue
         if chore.get(CHORE_KEY_OVERDUE_PENALTY_APPLIED):
             continue
         due = _parse_dt(chore.get("due_date"))
-        if due is None or due >= now:
+        ends = [_parse_dt(chore.get(key)) for key in ("expires_at", "recur_next_due")]
+        checked_at = min([now] + [end for end in ends if end is not None])
+        if due is None or due >= checked_at:
             continue
         penalty = int(chore.get("overdue_penalty") or 0)
         # being away (or covering for someone who is) never costs stars
@@ -1076,7 +1269,9 @@ async def send_nudge(
 
 
 _EDITABLE_FIELDS = (
+    "available_at", "recur_available_time", "expiration_minutes",
     "title",
+    "assigned_to",
     "star_value",
     "due_date",
     "overdue_penalty",
@@ -1110,10 +1305,21 @@ def update_chore(
     fields: dict[str, Any],
     is_user_enabled: Optional[IsUserEnabled] = None,
 ) -> dict[str, Any]:
-    """Edit an open chore's details (never while pending_verification/ approved - re-open it via reset_recurring_chore or create a fresh one instead"""
-    chore = _get_chore(chores, chore_id)
-    if chore["status"] != CHORE_STATUS_OPEN:
-        raise ChoreError("not_open", "Only an open (not-yet-completed) chore can be edited.")
+    """Edit a definition without rewriting a closed occurrence; validate a copy first."""
+    original = _get_chore(chores, chore_id)
+    chore = deepcopy(original)
+    migrate_chore(chore)
+    waiting = chore["status"] in (CHORE_STATUS_APPROVED, CHORE_STATUS_EXPIRED) and bool(
+        chore.get("recur_type") or chore.get("auto_create_trigger"))
+    if chore["status"] not in (CHORE_STATUS_OPEN, CHORE_STATUS_SCHEDULED) and not waiting:
+        raise ChoreError("not_open", "Only open, scheduled or recurring waiting chores can be edited.")
+    scheduling = _scheduling_fields(fields, chore)
+    if "assigned_to" in fields:
+        if not waiting or chore.get("assignment_mode") != CHORE_ASSIGNMENT_MODE_DIRECT:
+            raise ChoreError("not_waiting", "Use assignment actions for active chores.")
+        if fields["assigned_to"] != original.get("assigned_to"):
+            _check_user_enabled(is_user_enabled, fields["assigned_to"])
+        chore["assigned_to"] = fields["assigned_to"]
     if "title" in fields:
         title = str(fields["title"] or "").strip()
         if not title:
@@ -1128,24 +1334,26 @@ def update_chore(
         chore["star_value"] = max(0, int(fields["star_value"] or 0))
     if "overdue_penalty" in fields:
         chore["overdue_penalty"] = max(0, int(fields["overdue_penalty"] or 0))
-        chore[CHORE_KEY_OVERDUE_PENALTY_APPLIED] = False
-    if "due_date" in fields:
+    if "due_date" in fields and not waiting:
         chore["due_date"] = fields["due_date"] or None
         # A new deadline is effectively a new reminder schedule - clear any already-fired lead times so the
         chore[CHORE_KEY_REMINDERS_FIRED] = []
     if CHORE_KEY_REMINDER_MINUTES in fields:
-        chore[CHORE_KEY_REMINDER_MINUTES] = _normalize_reminder_minutes(fields[CHORE_KEY_REMINDER_MINUTES])
-        chore[CHORE_KEY_REMINDERS_FIRED] = []
+        reminders = _normalize_reminder_minutes(fields[CHORE_KEY_REMINDER_MINUTES])
+        if not waiting and reminders != chore.get(CHORE_KEY_REMINDER_MINUTES):
+            chore[CHORE_KEY_REMINDERS_FIRED] = []
+        chore[CHORE_KEY_REMINDER_MINUTES] = reminders
     if "notes" in fields:
         chore["notes"] = str(fields["notes"] or "").strip()
     if CHORE_KEY_QUANTITY_TOTAL in fields:
         new_total = _normalize_quantity_total(fields[CHORE_KEY_QUANTITY_TOTAL])
         chore[CHORE_KEY_QUANTITY_TOTAL] = new_total
         # Editing the count resets progress on the current (still-open, per the guard above) cycle - same "definition changed
-        chore[CHORE_KEY_QUANTITY_REMAINING] = new_total
+        if not waiting and new_total != original.get(CHORE_KEY_QUANTITY_TOTAL):
+            chore[CHORE_KEY_QUANTITY_REMAINING] = new_total
     if "dependencies" in fields:
         dependencies = [str(d) for d in (fields["dependencies"] or []) if d and d != chore_id]
-        unknown = [d for d in dependencies if d not in chores]
+        unknown = [d for d in dependencies if d not in chores and d not in (original.get("dependencies") or [])]
         if unknown:
             raise ChoreError("unknown_dependency", f"Depends on chore(s) that don't exist: {', '.join(unknown)}")
         chore["dependencies"] = dependencies
@@ -1169,8 +1377,6 @@ def update_chore(
         chore["recur_weekdays"] = _normalize_recur_weekdays(fields["recur_weekdays"])
     if CHORE_KEY_RECUR_MONTH_NTH in fields:
         chore[CHORE_KEY_RECUR_MONTH_NTH] = _normalize_recur_month_nth(fields[CHORE_KEY_RECUR_MONTH_NTH])
-    if CHORE_KEY_RECUR_DUE_OFFSET_MINUTES in fields:
-        chore[CHORE_KEY_RECUR_DUE_OFFSET_MINUTES] = _normalize_recur_due_offset_minutes(fields[CHORE_KEY_RECUR_DUE_OFFSET_MINUTES])
     if CHORE_KEY_NO_APPROVAL_REQUIRED in fields:
         chore[CHORE_KEY_NO_APPROVAL_REQUIRED] = bool(fields[CHORE_KEY_NO_APPROVAL_REQUIRED])
     if CHORE_KEY_IMPORTANT in fields:
@@ -1195,14 +1401,125 @@ def update_chore(
             chore[CHORE_KEY_ROTATION_START] = _local_date(_parse_dt(chore.get("due_date"))).isoformat()
         # an open occurrence follows the new turns right away (a done one picks them up when it comes round again)
         if chore["status"] == CHORE_STATUS_OPEN and chore.get("assignment_mode") == CHORE_ASSIGNMENT_MODE_AUTO_ROTATION:
-            block = _block_rotation_assignee(chore, _parse_dt(chore.get("due_date")))
+            block = _block_rotation_assignee(chore, _parse_dt(chore.get("available_at")) or _parse_dt(chore.get("due_date")))
             if block is not None:
                 chore["rotation_pointer"], chore["assigned_to"] = block
+    # Compare effective rules, so saving UI defaults for an absent legacy field
+    # does not silently re-anchor an otherwise unchanged schedule.
+    changed_schedule = ("available_at" in fields and scheduling.get("available_at") != original.get("available_at"))
+    changed_schedule |= chore.get("recur_type") != original.get("recur_type")
+    recur_type = chore.get("recur_type")
+    if recur_type:
+        changed_schedule |= scheduling.get("recur_available_time", chore.get("recur_available_time") or "00:00") != (original.get("recur_available_time") or "00:00")
+    if recur_type == CHORE_RECUR_TYPE_INTERVAL:
+        changed_schedule |= max(1, int(chore.get("recur_interval_days") or 1)) != max(1, int(original.get("recur_interval_days") or 1))
+        changed_schedule |= _normalize_recur_interval_unit(chore.get(CHORE_KEY_RECUR_INTERVAL_UNIT)) != _normalize_recur_interval_unit(original.get(CHORE_KEY_RECUR_INTERVAL_UNIT))
+    if recur_type in (CHORE_RECUR_TYPE_WEEKDAYS, CHORE_RECUR_TYPE_MONTHLY_NTH):
+        changed_schedule |= _normalize_recur_weekdays(chore.get("recur_weekdays")) != _normalize_recur_weekdays(original.get("recur_weekdays"))
+    if recur_type == CHORE_RECUR_TYPE_MONTHLY_NTH:
+        changed_schedule |= chore.get(CHORE_KEY_RECUR_MONTH_NTH) != original.get(CHORE_KEY_RECUR_MONTH_NTH)
+    chore.update(scheduling)
+    if waiting:
+        # available_at/due_date/expires_at describe the closed occurrence. New
+        # definitions apply at the next activation, not retroactively to it.
+        chore["available_at"] = original.get("available_at")
+        if "due_date" in fields:
+            raise ChoreError("invalid_due_date", "Edit the deadline delay for the next occurrence instead.")
+        if changed_schedule and chore.get("recur_type"):
+            now = dt_util.utcnow()
+            start = (_parse_dt(scheduling.get("available_at")) if "available_at" in scheduling
+                     else _parse_dt(original.get(CHORE_KEY_RECUR_NEXT_DUE)))
+            if start is None:
+                raise ChoreError("past_availability", "Choose a future next availability.")
+            chore["recur_anchor"] = _calendar_at(dt_util.as_local(start).date(), chore.get("recur_available_time") or "00:00").isoformat()
+            if _parse_dt(chore["recur_anchor"]) <= now:
+                raise ChoreError("past_availability", "Choose a next availability strictly in the future (Home Assistant timezone).")
+            nxt = _calendar_occurrence(chore, _parse_dt(chore["recur_anchor"]) - timedelta(microseconds=1))
+            if nxt is None:
+                raise ChoreError("invalid_recurrence", "Select valid recurrence days.")
+            chore[CHORE_KEY_RECUR_NEXT_DUE] = nxt.isoformat()
+        elif changed_schedule:
+            chore[CHORE_KEY_RECUR_NEXT_DUE] = None
+    elif changed_schedule:
+        _initialize_schedule(chore, dt_util.utcnow(), require_future=True)
+        _resolve_initial_assignment(chore)
+    else:
+        available = _parse_dt(chore["available_at"])
+        if "recur_due_offset_minutes" in scheduling and scheduling["recur_due_offset_minutes"] != original.get("recur_due_offset_minutes"):
+            delay = chore.get("recur_due_offset_minutes")
+            chore["due_date"] = (available + timedelta(minutes=delay)).isoformat() if delay is not None else None
+        if "expiration_minutes" in scheduling and scheduling["expiration_minutes"] != original.get("expiration_minutes"):
+            expiration = chore.get("expiration_minutes")
+            chore["expires_at"] = (available + timedelta(minutes=expiration)).isoformat() if expiration is not None else None
+    if not waiting and "due_date" in fields and "recur_due_offset_minutes" not in fields:
+        due = _parse_dt(fields["due_date"])
+        if fields["due_date"] and due is None:
+            raise ChoreError("invalid_due_date", "Deadline must be an ISO date/time.")
+        chore["recur_due_offset_minutes"] = max(0, int((due - _parse_dt(chore["available_at"])).total_seconds() / 60)) if due else None
+        chore["due_date"] = due.isoformat() if due else None
+        _scheduling_fields({}, chore)
+    # In particular, migration may preserve a deadline unrelated to available_at.
+    # Validate the actual retained deadline, not merely the old duration field.
+    expiry, deadline = _parse_dt(chore.get("expires_at")), _parse_dt(chore.get("due_date"))
+    if not waiting and expiry and deadline and expiry <= deadline:
+        raise ChoreError("invalid_expiration", "Automatic expiration must be strictly later than the deadline.")
+    if not waiting and (_parse_dt(chore.get("due_date")) != _parse_dt(original.get("due_date")) or
+            chore.get(CHORE_KEY_REMINDER_MINUTES) != original.get(CHORE_KEY_REMINDER_MINUTES)):
+        chore[CHORE_KEY_REMINDERS_FIRED] = []
     chore[CHORE_KEY_UPDATED_AT] = _now_iso()
-    return chore
+    original.clear()
+    original.update(chore)
+    if original["status"] == CHORE_STATUS_EXPIRED and not (original.get("recur_type") or original.get("auto_create_trigger")):
+        _expire_chore(chores, original, dt_util.utcnow())
+    return original
+
+
+def _expire_chore(
+    chores: dict[str, dict[str, Any]], chore: dict[str, Any], when: datetime,
+    hass: Optional[HomeAssistant] = None,
+) -> list[dict[str, Any]]:
+    """Close this occurrence and its unfinished dependents, without rewards/penalties.
+
+    Future scheduled work can wait for a reusable prerequisite's future activation.
+    Missing prerequisite IDs remain unsatisfied on reusable dependents: deleting
+    the record must never silently grant permission to complete a later cycle.
+    """
+    changed, seen, queue = [], set(), [chore]
+    while queue:
+        current = queue.pop(0)
+        chore_id = current["id"]
+        if chore_id in seen:
+            continue
+        seen.add(chore_id)
+        if current["status"] in (CHORE_STATUS_APPROVED, CHORE_STATUS_PENDING_VERIFICATION):
+            continue
+        previous = current["status"]
+        if previous != CHORE_STATUS_EXPIRED:
+            current["status"] = CHORE_STATUS_EXPIRED
+            current["streak_count"] = 0
+            current[CHORE_KEY_IN_PROGRESS] = False
+            current[CHORE_KEY_UPDATED_AT] = _now_iso()
+            changed.append(current)
+            if hass is not None:
+                _fire_chore_event(hass, current, previous_status=previous, extra={"event": "expired"})
+        reusable = bool(current.get("recur_type") or current.get("auto_create_trigger"))
+        for dependent in list(chores.values()):
+            if chore_id not in (dependent.get("dependencies") or []):
+                continue
+            available = _parse_dt(dependent.get("available_at"))
+            if reusable and available and (available > when or
+                    (available == when and _parse_dt(current.get("recur_next_due")) == when)):
+                continue
+            queue.append(dependent)
+        if not reusable and chore_id in chores:
+            del chores[chore_id]
+            if current not in changed:
+                changed.append(current)
+    return changed
 
 
 def delete_chore(chores: dict[str, dict[str, Any]], chore_id: str) -> None:
+    """Manual deletion requires explicit unlinking; expiration closes dependents."""
     if chore_id not in chores:
         raise ChoreError("not_found", f"No chore with id {chore_id!r}")
     still_depended_on = [c["id"] for c in chores.values() if chore_id in (c.get("dependencies") or [])]
@@ -1239,22 +1556,21 @@ def _occurrence_assignee(chore: dict[str, Any], steps_ahead: int, when: Optional
 def project_schedule(
     chores: dict[str, dict[str, Any]], start: datetime, end: datetime, now: Optional[datetime] = None
 ) -> dict[str, Any]:
-    """Every chore's occurrences between start and end, for an overview: the current one as it stands (open,
-    overdue, waiting for approval, or done) and, for repeating chores, the ones still to come, assuming each is
-    done on its day. Uses the same rules the chores themselves follow (_compute_next_recur_due, the due offset,
-    rotation). Sensor-triggered chores can't be predicted, so only their current state shows.
+    """Project the same anchored calendar used at runtime, without mutating chores.
 
-    Returns {"items": [{chore_id, title, assigned_to, due, status, projected, star_value, important, in_progress,
-    rotation}], "undated": [open chores with no due date]}. Times are ISO strings in UTC."""
+    The existing `due` display key falls back to availability when no deadline exists;
+    `due_date` remains null in that case. Future rotation assumes successful approval.
+    """
     now = now or dt_util.utcnow()
     items: list[dict[str, Any]] = []
     undated: list[dict[str, Any]] = []
 
-    def add(chore: dict[str, Any], when: datetime, status: str, projected: bool, assignee: Optional[str]) -> None:
+    def add(chore: dict[str, Any], when: datetime, status: str, projected: bool,
+            assignee: Optional[str], availability: Optional[datetime] = None) -> None:
         if start <= when < end:
             away_for = None
             if projected:
-                outcome, target = _away_outcome(chore, assignee, when)
+                outcome, target = _away_outcome(chore, assignee, availability or when)
                 if outcome != "keep":
                     away_for = assignee
                     if outcome == "skip":
@@ -1277,51 +1593,41 @@ def project_schedule(
                 "rotation": chore.get("assignment_mode") == CHORE_ASSIGNMENT_MODE_AUTO_ROTATION,
             })
 
-    for chore in chores.values():
-        if not isinstance(chore, dict) or chore.get(CHORE_KEY_STAR_REQUEST):
+    for source in chores.values():
+        if not isinstance(source, dict) or source.get(CHORE_KEY_STAR_REQUEST):
             continue
-        status = chore.get("status")
-        offset = timedelta(minutes=int(chore.get(CHORE_KEY_RECUR_DUE_OFFSET_MINUTES) or 0))
+        chore = deepcopy(source)
+        migrate_chore(chore, now)
+        available = _parse_dt(chore.get("available_at"))
         due = _parse_dt(chore.get("due_date"))
-        recurring = bool(chore.get("recur_type"))
-        # the occurrence we're on now, and when it opened (what the next repeat counts from)
-        anchor: Optional[datetime] = None
-        steps = 0
-        if status == CHORE_STATUS_APPROVED:
-            approved = _parse_dt(chore.get(CHORE_KEY_APPROVED_AT))
-            skipped = _parse_dt(chore.get(CHORE_KEY_AWAY_SKIPPED_AT))
-            if approved:
-                add(chore, approved, "done", False, chore.get("assigned_to"))
-            elif skipped and due:
-                add(chore, due, "away", False, chore.get(CHORE_KEY_AWAY_COVER_FOR))
-            nxt = _parse_dt(chore.get(CHORE_KEY_RECUR_NEXT_DUE))
-            if recurring and nxt:
-                # rotation already moved on when it was approved
-                add(chore, nxt + offset, "upcoming", True, _occurrence_assignee(chore, 0, nxt + offset))
-                anchor, steps = nxt, 1
-        else:
-            if due is None:
-                if status in (CHORE_STATUS_OPEN, CHORE_STATUS_PENDING_VERIFICATION):
-                    undated.append({"chore_id": chore.get("id"), "title": chore.get("title") or "",
-                                    "assigned_to": chore.get("assigned_to"), "status": "waiting" if status == CHORE_STATUS_PENDING_VERIFICATION else "open",
-                                    "star_value": int(chore.get("star_value") or 0), "important": bool(chore.get(CHORE_KEY_IMPORTANT))})
-            else:
-                label = "waiting" if status == CHORE_STATUS_PENDING_VERIFICATION else ("overdue" if due < now else "open")
-                add(chore, due, label, False, chore.get("assigned_to"))
-                if recurring:
-                    # steps=1: a rotation's next one goes to the next person in the group
-                    anchor, steps = due - offset, 1
-        if not recurring or anchor is None:
-            continue
-        for _ in range(SCHEDULE_MAX_PER_CHORE):
-            nxt = _compute_next_recur_due(chore, anchor)
-            if nxt is None or nxt <= anchor:
+        status = chore.get("status")
+        when = due or available
+        label = {CHORE_STATUS_APPROVED: "done", CHORE_STATUS_EXPIRED: "expired",
+                 CHORE_STATUS_PENDING_VERIFICATION: "waiting", CHORE_STATUS_SCHEDULED: "upcoming"}.get(status, "open")
+        if status == CHORE_STATUS_OPEN and due and due < now:
+            label = "overdue"
+        if due is None and status in (CHORE_STATUS_OPEN, CHORE_STATUS_PENDING_VERIFICATION):
+            undated.append({"chore_id": chore.get("id"), "title": chore.get("title"),
+                            "assigned_to": chore.get("assigned_to"), "status": label,
+                            "star_value": int(chore.get("star_value") or 0)})
+        elif when:
+            add(chore, when, label, False, chore.get("assigned_to"), available)
+            if start <= when < end:
+                items[-1]["available_at"] = available.isoformat() if available else None
+                items[-1]["due_date"] = chore.get("due_date")
+        nxt = _parse_dt(chore.get(CHORE_KEY_RECUR_NEXT_DUE))
+        for step in range(SCHEDULE_MAX_PER_CHORE):
+            if nxt is None or nxt >= end:
                 break
-            when = nxt + offset
-            if when >= end:
-                break
-            add(chore, when, "upcoming", True, _occurrence_assignee(chore, steps, when))
-            anchor = nxt
-            steps += 1
+            delay = chore.get(CHORE_KEY_RECUR_DUE_OFFSET_MINUTES)
+            when = nxt + timedelta(minutes=delay) if delay is not None else nxt
+            # Successful approvals already advanced the rotation pointer. Other
+            # projected occurrences assume the current task will be approved.
+            turns = step + (0 if status == CHORE_STATUS_APPROVED else 1)
+            add(chore, when, "upcoming", True, _occurrence_assignee(chore, turns, nxt), nxt)
+            if start <= when < end:
+                items[-1]["available_at"] = nxt.isoformat()
+                items[-1]["due_date"] = when.isoformat() if delay is not None else None
+            nxt = _calendar_occurrence(chore, nxt)
     items.sort(key=lambda x: x["due"])
     return {"items": items, "undated": undated}

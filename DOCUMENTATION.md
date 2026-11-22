@@ -197,12 +197,10 @@ a granular per-person permissions system.
   "Awaiting approval"; anyone with verify permission taps **Approve** (pays
   out its star value, extends a 🔥 streak if it was on time) or **Reject**
   ("↩ Sent back", with an optional note, reopens it for a redo).
-- **Recurrence, two independent ways**: a plain schedule (every N days, or
-  specific days of the week) that reopens the chore once it's both
-  approved and due again; and/or a sensor-driven auto-create trigger (an HA
-  entity state change, e.g. "Dryer finished") that cycles it back to open
-  on its own. A separate auto-complete trigger can also mark a chore done
-  automatically from a sensor.
+- **Calendar recurrence and entity triggers**: recurring dates follow the initial
+  calendar schedule, independently of completion or approval. Availability defaults
+  to 00:00 in the Home Assistant timezone, or the chosen time. Sensor-driven
+  auto-create and auto-complete triggers remain available.
 - **Dependencies, rotation groups, and notes**: a chore can require other
   chores be approved first, cycle through an ordered rotation group of
   people, and carry a free-text Notes field.
@@ -219,6 +217,160 @@ a granular per-person permissions system.
 - **The "+" FAB**: a tabbed create modal — **Chore**, **Goal**, and (when
   Routines is on) **Routine** — covers creating a chore, a goal, or
   managing someone's routine items, all from one button.
+
+### Chore scheduling
+
+**Scheduling** separates availability from deadlines. A one-off chore can be
+available immediately or at a future date/time. For recurring chores, choose the
+start date, the existing repeat rule, and an optional availability time (blank is
+00:00 in the Home Assistant timezone). Future chores stay in the waiting column
+and schedule until available; they cannot be completed, claimed or started early.
+The kids view and Companion also use availability, so a 48-hour deadline does not
+hide work that can already be done.
+
+Recurring chores waiting in `approved` or `expired` can use the existing Edit
+form and edit permission; `pending_verification` retains the approval workflow.
+Title, notes, stars, assignment and delay edits update the definition for the next
+activation without changing the closed occurrence's dates, approval, streak,
+penalty markers or next recurrence. Direct reassignment also requires the existing
+assignment permission. The waiting editor displays `recur_next_due`, including its
+local hour, rather than the original anchor. Changing only the hour keeps that
+next day. Explicitly choosing another future date can schedule a second occurrence
+on the same day; it may earn its normal reward when completed. Reprogramming
+anchors the new calendar at that chosen next date, never the approval time.
+Explicit schedules at creation or reprogramming must be strictly future in HA's
+timezone; invalid edits are rejected before mutation. Blank creation availability
+retains the existing immediate/default-calendar behavior. Historical availability
+is not revalidated during unrelated edits. Waiting edits never activate work:
+the ordinary sweep activates it at its next date, applies absence rules, emits HA
+events and persists through the existing callers. Muting events does not mute
+absence handling. The classic board filters stale open records by the same temporal
+availability check as Kid View, while preserving submitted completions. The same
+record/ID and storage remain in use. The form preserves existing dependency links,
+including missing prerequisite IDs, unless explicitly changed.
+
+A known legacy next recurrence keeps its local calendar day when migrated to
+midnight, even if its old timestamp was later that day. Subsequent occurrences
+use the same stable anchor; genuinely missed dates use the normal catch-up path.
+Active chores without deadlines remain in the planning view's **No due date**
+section across date ranges. Future scheduled chores keep their dated upcoming
+placement; future recurrence projections are unchanged.
+Reminder markers survive title, note and expiration-only edits and reloads. They
+reset for a new occurrence or an effective deadline/reminder schedule change.
+
+An intentionally empty Store (`{}`) is saved to both normal storage and the durable
+backup. Restore runs only for missing or invalid data, never for a valid empty
+Store. Editing expiration alone preserves the existing absolute deadline, calendar
+cursor and reminder markers; an expiration not later than that actual deadline
+is rejected atomically, including for migrated chores.
+
+**Delays** are elapsed durations from availability. The form accepts a whole
+number of minutes, hours or days and sends exact minutes to the backend. Existing
+values display as days when divisible by 1440, otherwise hours when divisible by
+60, otherwise minutes (2880 → 2 days; 120 → 2 hours; 90 → 90 minutes). No rounding
+is performed; fractional unit inputs are rejected. Saving an unchanged form keeps
+the exact stored duration. The Store continues to contain minutes only. Leave the deadline delay blank
+for no deadline and no overdue penalty; otherwise enter a whole number of at least
+1 minute. Expiration must be a whole number of at least 15 minutes, or blank.
+When both delays are set, expiration must be strictly greater than the deadline
+delay. Zero, negative and invalid inputs are rejected without rounding or clamping.
+Custom values such as 120 minutes are preserved by Create/Edit. `due_date` remains
+the computed deadline used by reminders, penalties and on-time completion checks.
+An optional expiration delay works even when there is no deadline.
+
+The next recurrence also ends the preceding occurrence. An earlier explicit
+expiration wins for unfinished work. At the next recurrence:
+
+| Previous occurrence | Result before starting the new one |
+|---|---|
+| Approved | Reset the same record for the new occurrence |
+| Open, including in progress | Reset without stars |
+| Completed, awaiting approval | Approve automatically and award stars once |
+| Already expired | Start the new occurrence |
+
+Explicit expiration never discards a submitted completion awaiting approval.
+Punctuality uses `completed_at`, not approval time. Overdue penalties are charged
+at most once per offered occurrence, with the existing absence exemptions. A late
+completion also checks the penalty, so completing between polling ticks cannot
+avoid it. The star ledger is saved for penalties as well as approvals.
+
+Daily/weekly intervals use local calendar days. Month intervals stay anchored to
+the original date: January 31, February 28, March 31. On a DST transition, a
+nonexistent availability time moves forward by the gap (02:30 becomes 03:30); an
+ambiguous time uses its first occurrence, once. Later days return to the configured
+time. Durations are elapsed time: 48 hours across DST can end at a different local
+hour. The board refresh and backend polling still impose their normal latency.
+
+Startup selects the latest relevant scheduled occurrence directly. Intermediate
+missed occurrences are not created, rewarded or penalized. If the selected one has
+already expired, it stays closed until the next recurrence. Only an occurrence
+actually offered before the interruption can acquire a missed overdue penalty.
+Entity-triggered resets use the trigger time as availability but retain the
+calendar anchor. Old countdown timers cannot complete a later occurrence.
+
+#### Stored data and migration
+
+The existing per-chore Store and rewards ledger remain the only storage paths.
+`recur_due_offset_minutes` retains its duration meaning, with `null` now expressing
+no deadline. `recur_next_due` is always the next calendar availability, including
+while a chore is open. New scheduling data consists of:
+
+- `available_at`: current occurrence availability, UTC ISO date/time;
+- `recur_anchor`: calendar baseline, unaffected by approvals or sensor resets;
+- `recur_available_time`: HA local `HH:MM`, default `00:00`;
+- `expiration_minutes` and derived `expires_at`;
+- `schedule_version`: one-time migration marker.
+
+Each recurrence reuses the same record and ID. Previous occurrences are not stored
+or projected after reset. The existing star ledger, penalty flags, streak and
+quantity counters retain their respective roles. `scheduled` prevents actions
+before availability; `expired` lets reusable work wait without being treated as
+approved by dependencies. An expired one-off is removed from the chore Store;
+its star-ledger entries are unaffected. Expiration closes unfinished dependent
+occurrences transitively, without awarding stars or charging an extra penalty for
+propagation. Submitted completions and approvals are preserved. Future work can
+wait for a reusable prerequisite's next activation; recurring records keep their
+calendar and only the affected occurrence closes. A deleted one-off prerequisite
+is permanently unavailable: its ID remains an unsatisfied requirement on retained
+records, so neither this nor later cycles silently become executable. Detail views
+already tolerate missing IDs without treating them as approved.
+Manual deletion still refuses a referenced chore until its links are removed.
+A task with an auto-create entity trigger remains reusable and waits for that trigger, even without a calendar rule.
+
+Existing records are migrated on load, once. Their current status, absolute
+`due_date`, completion/approval information, and assignment settings are preserved.
+Expiration is disabled unless configured. Future availability defaults explicitly to midnight.
+A stored positive delay is retained. An explicitly stored legacy zero is retained
+internally, including when the current deadline is absent: future resets still use
+its original immediate-deadline meaning. The current absolute deadline is preserved.
+Editing an unrelated field does not resubmit that zero; the form explains the
+legacy value. To replace it explicitly, choose blank or a valid positive duration.
+No new migration marker or scheduling mode is introduced.
+
+The original interval phase cannot be recovered reliably from the old model.
+The migration therefore establishes a documented baseline from the stored next
+recurrence if present, otherwise the deadline minus its stored offset, otherwise
+the creation date. Its local date anchors future intervals. This is a new stable
+baseline, **not** a claim to recover the original intended schedule. Editing a title
+or saving unchanged fields does not replace the preserved legacy deadline.
+Changing the recurrence/start date explicitly establishes a new baseline.
+
+The native `create_chore` action exposes the same optional scheduling fields.
+Legacy callers that supply only an absolute `due_date` remain supported: creation
+preserves that deadline and derives a non-negative duration for future occurrences.
+Prefer the duration fields for new callers. The served frontend is
+`custom_components/family_hub/card/family-hub-chores-card.js`; the older file outside
+`card/` is not registered by the integration.
+
+#### Targeted validation
+
+Run `python3 -B -m unittest discover -s tests -v` for real engine regressions with a
+simulated HA clock/bus and selected real adapter functions with simulated IO.
+Run `python3 -B tests/run_chore_schedule_ui.py` with installed Chromium (or set
+`CHROME`) for DOM assertions against the served card. The browser test blocks
+networking and requires no Home Assistant connection or npm dependency.
+These checks do not replace testing setup, notifications, timers and list syncing
+inside a disposable Home Assistant instance. No production deployment is implied.
 
 **Rewards**
 - **Star economy**: stars are earned via chore/goal approval and spent by
