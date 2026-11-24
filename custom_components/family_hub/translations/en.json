@@ -2204,7 +2204,7 @@
       "chore_delays": "Delays",
       "chore_next_available": "Next availability (Home Assistant timezone)",
       "chore_future_availability": "Choose a next availability strictly in the future (Home Assistant timezone).",
-      "chore_available_from": "Available from / recurrence start date (Home Assistant timezone)",
+      "chore_available_from": "Availability",
       "chore_availability_time": "Availability time (Home Assistant timezone; blank = 00:00)",
       "chore_schedule_help": "Blank: immediately for a one-off, today for a recurrence. Recurring dates use the availability time below.",
       "chore_duration_unit": "Duration unit",

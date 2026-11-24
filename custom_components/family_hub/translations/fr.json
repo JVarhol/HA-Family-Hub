@@ -2204,7 +2204,7 @@
       "chore_delays": "Délais",
       "chore_next_available": "Prochaine disponibilité (fuseau Home Assistant)",
       "chore_future_availability": "Choisir une prochaine disponibilité strictement future (fuseau Home Assistant).",
-      "chore_available_from": "Disponible à partir de / début des récurrences (fuseau Home Assistant)",
+      "chore_available_from": "Disponibilité",
       "chore_availability_time": "Heure de disponibilité (fuseau Home Assistant ; vide = 00h00)",
       "chore_schedule_help": "Vide : immédiatement pour une corvée ponctuelle, aujourd’hui pour une récurrence. Les dates récurrentes utilisent l’heure de disponibilité ci-dessous.",
       "chore_duration_unit": "Unité de durée",

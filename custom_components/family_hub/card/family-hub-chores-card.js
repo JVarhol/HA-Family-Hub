@@ -4973,7 +4973,7 @@ class FamilyHubChoresCard extends HTMLElement {
     return `<h3>${__fhT("text.chore_scheduling", "Scheduling", null, "h")}</h3><div class="field">
       <label>${["approved", "expired"].includes(c.status) && c.recur_type
         ? __fhT("text.chore_next_available", "Next availability (Home Assistant timezone)", null, "h")
-        : __fhT("text.chore_available_from", "Available from / recurrence start date (Home Assistant timezone)", null, "h")}</label>
+        : __fhT("text.chore_available_from", "Availability", null, "h")}</label>
       <input type="${c.recur_type ? "date" : "datetime-local"}" class="f-available" value="${c.recur_type ? this._haDatetimeInputValue(start).slice(0, 10) : this._haDatetimeInputValue(start)}">
       <p>${__fhT("text.chore_schedule_help", "Blank: immediately for a one-off, today for a recurrence. Recurring dates use the availability time below.", null, "h")}</p>
     </div>
