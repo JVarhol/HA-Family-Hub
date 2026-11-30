@@ -3550,7 +3550,7 @@ class FamilyHubChoresCard extends HTMLElement {
         </div>
         <div class="waiting-recur-desc">${this._recurDescriptionHtml(chore)}</div>
         ${this._canEditChoreRecord(chore) ? `<button class="chore-edit-btn" data-id="${chore.id}" title="${this._t("common.edit", "Edit")}">&#9998;</button>` : ""}
-        <div class="waiting-recur-owner">${chore.completed_at ? this._t("chores.last_done_by_x", `Last done by ${this._esc(this._userName(chore.completed_by || chore.assigned_to))}`, { x: this._esc(this._userName(chore.completed_by || chore.assigned_to)) }) : this._esc(this._userName(chore.assigned_to))}</div>
+        <div class="waiting-recur-owner">${this._t("chores.last_done_by_x", `Last done by ${this._esc(this._userName(chore.assigned_to))}`, { x: this._esc(this._userName(chore.assigned_to)) })}</div>
       </div>
     `;
   }
@@ -4977,8 +4977,7 @@ class FamilyHubChoresCard extends HTMLElement {
       <input type="${c.recur_type ? "date" : "datetime-local"}" class="f-available" value="${c.recur_type ? this._haDatetimeInputValue(start).slice(0, 10) : this._haDatetimeInputValue(start)}">
       <p>${__fhT("text.chore_schedule_help", "Blank: immediately for a one-off, today for a recurrence. Recurring dates use the availability time below.", null, "h")}</p>
     </div>
-    ${this._recurFieldsHtml(["approved", "expired"].includes(c.status) && c.recur_next_due
-      ? {...c, recur_available_time: this._haDatetimeInputValue(c.recur_next_due).slice(11, 16)} : chore)}
+    ${this._recurFieldsHtml(chore)}
     <h3>${__fhT("text.chore_delays", "Delays", null, "h")}</h3>
     <div class="field"><label>${__fhT("text.chore_deadline_delay", "Time until overdue (blank = never)", null, "h")}</label>
       ${this._durationFieldHtml("f-due-delay", c.recur_due_offset_minutes, 1)}</div>

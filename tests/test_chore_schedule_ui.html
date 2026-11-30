@@ -4,6 +4,13 @@
 <title>Family Hub scheduling regression tests</title>
 <pre id="results">RUNNING</pre>
 <script>
+// Keep dated scheduling fixtures independent of the day this suite is run.
+const RealDate = Date;
+const testNow = RealDate.parse('2026-11-23T09:00:00Z');
+window.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [testNow])); }
+  static now() { return testNow; }
+};
 window.addEventListener('error', e => { document.querySelector('#results').textContent = 'FAIL: ' + e.message; });
 </script>
 <script src="../custom_components/family_hub/card/family-hub-chores-card.js"></script>
@@ -187,11 +194,43 @@ window.addEventListener('error', e => { document.querySelector('#results').textC
   const nextEdit = makeBox({...savedChore, status:'approved', recur_type:'interval', recur_interval_days:1,
     recur_anchor:'2020-01-01T10:00:00+01:00', recur_next_due:'2099-12-24T10:00:00+01:00', recur_available_time:'09:00'});
   check(nextEdit.querySelector('.f-available').value === '2099-12-24', 'Waiting editor uses next availability date');
-  check(nextEdit.querySelector('.f-recur-time').value === '10:00', 'Waiting editor uses next availability hour');
+  check(nextEdit.querySelector('.f-recur-time').value === '09:00', 'Waiting editor preserves configured recurrence hour');
   nextEdit.querySelector('.f-recur-time').value = '18:00';
   const hourEdit = {};
   check(card._applyRecurFieldsToPayload(nextEdit, hourEdit), 'Future hour-only edit accepted');
   check(!('available_at' in hourEdit) && hourEdit.recur_available_time === '18:00', 'Hour-only edit retains next day');
+  // A DST-adjusted occurrence must not become the permanent recurrence hour.
+  for (const status of ['approved', 'expired']) {
+    const dstChore = {...savedChore, id: 'dst-' + status, status, recur_type: 'interval',
+      recur_interval_days: 1, recur_interval_unit: 'days', recur_available_time: '02:30',
+      available_at: '2027-03-27T01:30:00Z', recur_anchor: '2027-03-27T01:30:00Z',
+      recur_next_due: '2027-03-28T01:30:00Z'};
+    check(card._haDatetimeInputValue(dstChore.recur_next_due) === '2027-03-28T03:30', 'DST occurrence keeps its adjusted local time');
+    for (const change of ['title', 'date', 'delay', 'hour']) {
+      card._chores = [dstChore];
+      card._openEditModal(dstChore.id);
+      const overlay = card._root.querySelector('.edit-modal');
+      const box = overlay.querySelector('.modal-box');
+      check(box.querySelector('.f-recur-time').value === '02:30', 'DST editor uses configured wall time');
+      if (change === 'title') box.querySelector('.f-title').value = 'Title only';
+      if (change === 'date') box.querySelector('.f-available').value = '2027-03-29';
+      if (change === 'delay') box.querySelector('.f-expiration').value = '13';
+      if (change === 'hour') box.querySelector('.f-recur-time').value = '04:30';
+      const before = calls.length;
+      await card._submitEdit(dstChore.id, overlay, box);
+      const sent = calls.slice(before).find(c => c.type === 'family_hub/chores/update');
+      check(!!sent, 'DST edit submits ' + change);
+      check(sent.recur_available_time === (change === 'hour' ? '04:30' : '02:30'), 'Only an explicit hour edit changes recurrence wall time');
+      check(change === 'date' ? sent.available_at === '2027-03-29T00:00' : !('available_at' in sent), 'DST edit preserves next date unless explicitly changed');
+    }
+  }
+  card._users = [{id: 'alice', name: 'Alice'}, {id: 'arthur', name: 'Arthur'}, {id: 'tablet', name: 'Kitchen tablet'}];
+  for (const assignedTo of ['alice', 'arthur']) {
+    const label = document.createElement('div');
+    label.innerHTML = card._waitingToRecurCardHtml({...savedChore, status: 'approved',
+      assigned_to: assignedTo, completed_by: 'tablet', completed_at: '2026-11-22T10:00:00Z'});
+    check(label.querySelector('.waiting-recur-owner').textContent === 'Last done by ' + card._userName(assignedTo), 'Last done label names the assignee on a shared tablet');
+  }
   const pastBox = makeBox(null);
   pastBox.querySelector('.f-available').value = '2000-01-01T09:00';
   check(!card._applyRecurFieldsToPayload(pastBox, {}), 'Reject past creation in frontend');

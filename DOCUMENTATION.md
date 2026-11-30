@@ -233,9 +233,9 @@ form and edit permission; `pending_verification` retains the approval workflow.
 Title, notes, stars, assignment and delay edits update the definition for the next
 activation without changing the closed occurrence's dates, approval, streak,
 penalty markers or next recurrence. Direct reassignment also requires the existing
-assignment permission. The waiting editor displays `recur_next_due`, including its
-local hour, rather than the original anchor. Changing only the hour keeps that
-next day. Explicitly choosing another future date can schedule a second occurrence
+assignment permission. The waiting editor displays the date of `recur_next_due`
+and the configured recurrence hour, preserving it across DST adjustments. Changing
+only the hour keeps that next day. Explicitly choosing another future date can schedule a second occurrence
 on the same day; it may earn its normal reward when completed. Reprogramming
 anchors the new calendar at that chosen next date, never the approval time.
 Explicit schedules at creation or reprogramming must be strictly future in HA's
