@@ -81,7 +81,17 @@ async def async_load_chores(store: Store) -> dict[str, dict[str, Any]]:
     """chore_id -> chore record. An empty/missing store is a household that
     has never created a chore yet - not an error."""
     data = await store.async_load()
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    from .chore_engine import migrate_chore
+
+    changed = False
+    for chore in data.values():
+        if isinstance(chore, dict):
+            changed = migrate_chore(chore) or changed
+    if changed:
+        await store.async_save(data)
+    return data
 
 
 async def async_load_goals(store: Store) -> dict[str, dict[str, Any]]:
@@ -265,7 +275,7 @@ def _read_backup_file(path: str) -> dict[str, Any] | None:
 
 async def _backup_data(hass: HomeAssistant, filename: str, data: dict[str, Any], *, label: str) -> None:
     """Best-effort durable copy of one store's current data."""
-    if not data:
+    if not isinstance(data, dict):
         return
     try:
         await hass.async_add_executor_job(_write_backup_file, _backup_file_path(hass, filename), data)
@@ -274,20 +284,20 @@ async def _backup_data(hass: HomeAssistant, filename: str, data: dict[str, Any],
 
 
 async def _maybe_restore_backup(hass: HomeAssistant, store: Store, filename: str, *, label: str) -> None:
-    """If `store` loads completely empty - the signature of a brand-new entry_id that's never been written to"""
+    """Recover missing/invalid data; an intentionally empty dict is authoritative."""
     existing = await store.async_load()
-    if existing:
+    if isinstance(existing, dict):
         return
     try:
         backup = await hass.async_add_executor_job(_read_backup_file, _backup_file_path(hass, filename))
     except Exception as err:  # noqa: BLE001 - never block setup over this
         _LOGGER.warning("Family Hub: could not read %s backup file: %s", label, err)
         return
-    if not backup:
+    if not isinstance(backup, dict):
         return
     await store.async_save(backup)
     _LOGGER.info(
-        "Family Hub: this install's %s store was empty, so it was restored "
+        "Family Hub: this install's %s store was missing or invalid, so it was restored "
         "from the backup at %s (most likely because the Family Hub "
         "integration entry was removed and re-added at some point).",
         label,

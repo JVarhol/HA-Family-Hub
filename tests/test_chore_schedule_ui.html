@@ -1,0 +1,273 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>Family Hub scheduling regression tests</title>
+<pre id="results">RUNNING</pre>
+<script>
+// Keep dated scheduling fixtures independent of the day this suite is run.
+const RealDate = Date;
+const testNow = RealDate.parse('2026-11-23T09:00:00Z');
+window.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [testNow])); }
+  static now() { return testNow; }
+};
+window.addEventListener('error', e => { document.querySelector('#results').textContent = 'FAIL: ' + e.message; });
+</script>
+<script src="../custom_components/family_hub/card/family-hub-chores-card.js"></script>
+<script src="../custom_components/family_hub/card/family-hub-companion-card.js"></script>
+<script>
+(async () => {
+  let count = 0;
+  const check = (value, message) => { if (!value) throw new Error(message); count++; };
+  const card = document.createElement('family-hub-chores-card');
+  card._hass = {config: {time_zone: 'Europe/Paris'}, user: {id: 'alice', is_admin: true}, states: {}};
+  const makeBox = (chore) => {
+    const box = document.createElement('div');
+    box.innerHTML = card._schedulingFieldsHtml(chore) + '<div class="form-error"></div>';
+    card._wireRecurFields(box);
+    return box;
+  };
+  const fresh = makeBox(null);
+  let payload = {};
+  card._applyRecurFieldsToPayload(fresh, payload);
+  check(payload.recur_due_offset_minutes === null, 'Blank deadline means none');
+  check(payload.expiration_minutes === null, 'Blank expiration means none');
+  check(payload.recur_available_time === '00:00', 'Blank recurring time means midnight');
+  check(payload.recur_type === null, 'One-off default');
+  for (const minutes of [0, 120, 720, 2880, 3480]) {
+    const saved = {available_at: '2026-11-28T08:00:12+00:00', recur_type: 'weekdays',
+      recur_weekdays: [5], recur_available_time: '09:00', recur_due_offset_minutes: minutes, expiration_minutes: minutes + 1234};
+    const edit = makeBox(saved);
+    check(edit.querySelector('.f-available').value === '2026-11-28', 'Display HA timezone start date');
+    payload = {};
+    card._applyRecurFieldsToPayload(edit, payload);
+    check(minutes === 0 ? !('recur_due_offset_minutes' in payload) : payload.recur_due_offset_minutes === minutes, 'Preserve custom or untouched legacy deadline ' + minutes);
+    check(payload.expiration_minutes === minutes + 1234, 'Preserve custom expiration');
+    check(!('available_at' in payload), 'Unedited minute-resolution input must preserve stored seconds and phase');
+    check(payload.recur_weekdays.join(',') === '5', 'Preserve selected weekday');
+    check(payload.recur_available_time === '09:00', 'Preserve availability hour');
+    edit.querySelector('.f-available').value = '2026-11-29';
+    card._applyRecurFieldsToPayload(edit, payload);
+    check(payload.available_at === '2026-11-29T00:00', 'Submit edited availability in HA wall time');
+    edit.querySelector('.f-due-delay').value = '';
+    edit.querySelector('.f-expiration').value = '';
+    card._applyRecurFieldsToPayload(edit, payload);
+    check(payload.recur_due_offset_minutes === null && payload.expiration_minutes === null, 'Clear both durations');
+  }
+  check(fresh.querySelector('.f-due-delay').min === '1', 'Deadline minimum 1');
+  check(fresh.querySelector('.f-expiration').min === '15', 'Expiration minimum 15');
+  for (const [delay, expiration] of [['0', ''], ['-1', ''], ['1.5', ''], ['abc', ''],
+                                    ['', '0'], ['', '14'], ['', '15.5'], ['', 'abc'],
+                                    ['60', '60'], ['60', '59']]) {
+    const invalid = makeBox(null);
+    // Text types let the fixture exercise invalid raw text too, before native
+    // number input sanitization; production also checks validity.badInput.
+    invalid.querySelector('.f-due-delay').type = 'text';
+    invalid.querySelector('.f-expiration').type = 'text';
+    invalid.querySelector('.f-due-delay').value = delay;
+    invalid.querySelector('.f-expiration').value = expiration;
+    check(card._applyRecurFieldsToPayload(invalid, {}) === false, 'Reject invalid duration pair');
+    check(invalid.querySelector('.form-error').textContent.length > 0, 'Explain rejected duration');
+  }
+  const boundary = makeBox(null);
+  boundary.querySelector('.f-due-delay').value = '1';
+  boundary.querySelector('.f-expiration').value = '15';
+  payload = {};
+  check(card._applyRecurFieldsToPayload(boundary, payload) === true, 'Accept duration minima');
+  check(payload.recur_due_offset_minutes === 1 && payload.expiration_minutes === 15, 'Submit minima unchanged');
+  fresh.querySelector('.f-recur-preset').value = 'daily';
+  fresh.querySelector('.f-recur-preset').dispatchEvent(new Event('change'));
+  fresh.querySelector('.f-recur-time').value = '09:00';
+  payload = {};
+  card._applyRecurFieldsToPayload(fresh, payload);
+  check(payload.recur_type === 'interval' && payload.recur_interval_days === 1, 'Daily preset retained');
+  check(payload.recur_available_time === '09:00', 'Daily hour submitted');
+  check(card._isWaitingToRecur({status: 'scheduled'}), 'Future one-off kept off active board');
+  check(card._isWaitingToRecur({status: 'expired', recur_type: 'weekdays'}), 'Expired recurring waits');
+  check(!card._isWaitingToRecur({status: 'expired'}), 'Expired one-off is closed');
+  check(card._schedDayKey("2026-11-20T23:30:00Z") === "2026-11-21", 'Planning groups instants by HA local day');
+  check(card._haDatetimeInputValue("2026-11-20T23:30:00Z") === "2026-11-21T00:30", 'Cross-midnight HA display');
+
+  // Exercise the actual Create/Edit modals and outgoing API payloads too.
+  const calls = [];
+  card._hass.connection = {sendMessagePromise: async (message) => {
+    calls.push(message);
+    return {chore: {id: 'created'}, chores: card._chores || [], rewards: {}, permissions: {}};
+  }};
+  card._settingsCache = {memberUserIds: ['alice'], userProfiles: {}};
+  card._users = [{id: 'alice', name: 'Alice'}];
+  card.setConfig({});
+  card._openCreateModal();
+  const createOverlay = card._root.querySelector('.create-modal');
+  const createBox = createOverlay.querySelector('.modal-box');
+  createBox.querySelector('.f-title').value = 'Scheduled test';
+  createBox.querySelector('.f-due-delay').value = '120';
+  createBox.querySelector('.f-expiration').value = '720';
+  createBox.querySelector('.f-available').value = '2026-12-01T09:00';
+  createBox.querySelector('.f-due-delay').value = '0';
+  await card._submitCreate(createOverlay, createBox);
+  check(!calls.some(c => c.type === 'family_hub/chores/create'), 'Invalid Create sends no API request');
+  check(createBox.querySelector('.form-error').textContent.length > 0, 'Create shows validation error');
+  createBox.querySelector('.f-due-delay').value = '120';
+  await card._submitCreate(createOverlay, createBox);
+  const created = calls.find(c => c.type === 'family_hub/chores/create');
+  check(created && created.available_at === '2026-12-01T09:00', 'Real Create modal submits availability');
+  check(created.recur_due_offset_minutes === 120 && created.expiration_minutes === 720, 'Real Create modal submits durations');
+  check(!('due_date' in created), 'Create does not misuse due_date as availability');
+  const savedChore = {id: 'saved', title: 'Saved', status: 'scheduled', assigned_to: 'alice', assignment_mode: 'direct',
+    available_at: '2026-12-01T08:00:12Z', recur_available_time: '00:00', recur_due_offset_minutes: 120,
+    expiration_minutes: 720};
+  card._chores = [savedChore];
+  card._openEditModal('saved');
+  const editOverlay = card._root.querySelector('.edit-modal');
+  const editBox = editOverlay.querySelector('.modal-box');
+  editBox.querySelector('.f-title').value = 'Retitled';
+  editBox.querySelector('.f-expiration').value = '2';
+  await card._submitEdit('saved', editOverlay, editBox);
+  check(!calls.some(c => c.type === 'family_hub/chores/update'), 'Invalid Edit sends no API request');
+  editBox.querySelector('.f-expiration').value = '12';
+  await card._submitEdit('saved', editOverlay, editBox);
+  const edited = calls.find(c => c.type === 'family_hub/chores/update');
+  check(edited && edited.title === 'Retitled', 'Real Edit modal submits title');
+  check(edited.recur_due_offset_minutes === 120 && edited.expiration_minutes === 720, 'Real Edit modal preserves durations');
+  check(!('available_at' in edited) && !('due_date' in edited), 'Title edit preserves exact occurrence dates');
+  for (const [minutes, value, unit] of [[90, '90', '1'], [120, '2', '60'], [2880, '2', '1440'], [3480, '58', '60']]) {
+    const box = makeBox({recur_due_offset_minutes: minutes, expiration_minutes: minutes + 1440});
+    check(box.querySelector('.f-due-delay').value === value, 'Readable duration ' + minutes);
+    check(box.querySelector('.f-due-delay-unit').value === unit, 'Exact preferred unit ' + minutes);
+    const unchanged = {};
+    check(card._applyRecurFieldsToPayload(box, unchanged), 'Accept unchanged units');
+    check(unchanged.recur_due_offset_minutes === minutes && unchanged.expiration_minutes === minutes + 1440, 'Exact round trip');
+  }
+  for (const [unit, value, expected] of [['1', '90', 90], ['60', '2', 120], ['1440', '2', 2880]]) {
+    const box = makeBox(null);
+    box.querySelector('.f-due-delay-unit').value = unit;
+    box.querySelector('.f-due-delay-unit').dispatchEvent(new Event('change'));
+    box.querySelector('.f-due-delay').value = value;
+    const converted = {};
+    check(card._applyRecurFieldsToPayload(box, converted), 'Accept chosen unit');
+    check(converted.recur_due_offset_minutes === expected, 'Convert chosen unit to minutes');
+    check(box.querySelector('.f-due-delay').min === '1', 'Unit minimum updated');
+  }
+  const hours = makeBox(null);
+  hours.querySelector('.f-expiration-unit').value = '60';
+  hours.querySelector('.f-expiration-unit').dispatchEvent(new Event('change'));
+  check(hours.querySelector('.f-expiration').min === '1', 'Expiration minimum in hours');
+  hours.querySelector('.f-expiration').value = '1';
+  const hourPayload = {};
+  check(card._applyRecurFieldsToPayload(hours, hourPayload) && hourPayload.expiration_minutes === 60, 'Hour expiration converts');
+  hours.querySelector('.f-due-delay-unit').value = '1440';
+  hours.querySelector('.f-due-delay').value = '1';
+  check(!card._applyRecurFieldsToPayload(hours, {}), 'Compare delays after conversion across units');
+  hours.querySelector('.f-due-delay').value = '1.5';
+  check(!card._applyRecurFieldsToPayload(hours, {}), 'Never round fractional input');
+  // Reuse the real form for closed recurring definitions and preserve permissions.
+  for (const status of ['approved', 'expired']) {
+    const waiting = {...savedChore, id: 'waiting-' + status, status, recur_type: 'interval',
+      recur_interval_days: 3, recur_anchor: '2026-12-05T00:00:00+01:00',
+      recur_next_due: '2026-12-08T00:00:00+01:00', dependencies: ['missing-required']};
+    card._chores = [waiting];
+    check(card._canEditChoreRecord(waiting), 'Admin can edit waiting ' + status);
+    check(card._waitingToRecurCardHtml(waiting).includes('chore-edit-btn'), 'Waiting card offers edit');
+    card._openChoreDetailModal(waiting.id);
+    check(!!card._root.querySelector('.detail-edit-btn'), 'Detail offers waiting edit');
+    card._openEditModal(waiting.id);
+    const overlay = card._root.querySelector('.edit-modal');
+    const box = overlay.querySelector('.modal-box');
+    check(box.querySelector('.f-available').value === '2026-12-08', 'Show next availability, not original anchor');
+    check(box.querySelector('.f-deps').selectedOptions[0].value === 'missing-required', 'Retain unsatisfied prerequisite');
+    box.querySelector('.f-title').value = 'Waiting edited';
+    await card._submitEdit(waiting.id, overlay, box);
+    const sent = calls.filter(c => c.type === 'family_hub/chores/update' && c.chore_id === waiting.id).pop();
+    check(sent && sent.title === 'Waiting edited', 'Waiting form submits through existing API');
+    check(!('available_at' in sent) && !('due_date' in sent), 'Waiting form preserves occurrence dates');
+    check(sent.dependencies[0] === 'missing-required', 'Unchanged edit retains prerequisite ID');
+    check(waiting.status === status, 'Form itself never reactivates waiting task');
+    card._hass.user.is_admin = false;
+    card._permissions = {};
+    check(!card._canEditChoreRecord(waiting), 'No edit permission hides waiting editor');
+    check(!card._waitingToRecurCardHtml(waiting).includes('chore-edit-btn'), 'No unauthorized waiting button');
+    card._hass.user.is_admin = true;
+  }
+  check(!card._canEditChoreRecord({...savedChore, status:'pending_verification'}), 'Pending approval retains current circuit');
+  check(!card._canEditChoreRecord({...savedChore, status:'approved'}), 'Closed one-off remains uneditable');
+  const nextEdit = makeBox({...savedChore, status:'approved', recur_type:'interval', recur_interval_days:1,
+    recur_anchor:'2020-01-01T10:00:00+01:00', recur_next_due:'2099-12-24T10:00:00+01:00', recur_available_time:'09:00'});
+  check(nextEdit.querySelector('.f-available').value === '2099-12-24', 'Waiting editor uses next availability date');
+  check(nextEdit.querySelector('.f-recur-time').value === '09:00', 'Waiting editor preserves configured recurrence hour');
+  nextEdit.querySelector('.f-recur-time').value = '18:00';
+  const hourEdit = {};
+  check(card._applyRecurFieldsToPayload(nextEdit, hourEdit), 'Future hour-only edit accepted');
+  check(!('available_at' in hourEdit) && hourEdit.recur_available_time === '18:00', 'Hour-only edit retains next day');
+  // A DST-adjusted occurrence must not become the permanent recurrence hour.
+  for (const status of ['approved', 'expired']) {
+    const dstChore = {...savedChore, id: 'dst-' + status, status, recur_type: 'interval',
+      recur_interval_days: 1, recur_interval_unit: 'days', recur_available_time: '02:30',
+      available_at: '2027-03-27T01:30:00Z', recur_anchor: '2027-03-27T01:30:00Z',
+      recur_next_due: '2027-03-28T01:30:00Z'};
+    check(card._haDatetimeInputValue(dstChore.recur_next_due) === '2027-03-28T03:30', 'DST occurrence keeps its adjusted local time');
+    for (const change of ['title', 'date', 'delay', 'hour']) {
+      card._chores = [dstChore];
+      card._openEditModal(dstChore.id);
+      const overlay = card._root.querySelector('.edit-modal');
+      const box = overlay.querySelector('.modal-box');
+      check(box.querySelector('.f-recur-time').value === '02:30', 'DST editor uses configured wall time');
+      if (change === 'title') box.querySelector('.f-title').value = 'Title only';
+      if (change === 'date') box.querySelector('.f-available').value = '2027-03-29';
+      if (change === 'delay') box.querySelector('.f-expiration').value = '13';
+      if (change === 'hour') box.querySelector('.f-recur-time').value = '04:30';
+      const before = calls.length;
+      await card._submitEdit(dstChore.id, overlay, box);
+      const sent = calls.slice(before).find(c => c.type === 'family_hub/chores/update');
+      check(!!sent, 'DST edit submits ' + change);
+      check(sent.recur_available_time === (change === 'hour' ? '04:30' : '02:30'), 'Only an explicit hour edit changes recurrence wall time');
+      check(change === 'date' ? sent.available_at === '2027-03-29T00:00' : !('available_at' in sent), 'DST edit preserves next date unless explicitly changed');
+    }
+  }
+  card._users = [{id: 'alice', name: 'Alice'}, {id: 'arthur', name: 'Arthur'}, {id: 'tablet', name: 'Kitchen tablet'}];
+  for (const assignedTo of ['alice', 'arthur']) {
+    const label = document.createElement('div');
+    label.innerHTML = card._waitingToRecurCardHtml({...savedChore, status: 'approved',
+      assigned_to: assignedTo, completed_by: 'tablet', completed_at: '2026-11-22T10:00:00Z'});
+    check(label.querySelector('.waiting-recur-owner').textContent === 'Last done by ' + card._userName(assignedTo), 'Last done label names the assignee on a shared tablet');
+  }
+  const pastBox = makeBox(null);
+  pastBox.querySelector('.f-available').value = '2000-01-01T09:00';
+  check(!card._applyRecurFieldsToPayload(pastBox, {}), 'Reject past creation in frontend');
+  check(pastBox.querySelector('.form-error').textContent.length > 0, 'Past schedule error is visible');
+  const historical = makeBox({...savedChore, available_at:'2000-01-01T09:00:00Z'});
+  check(card._applyRecurFieldsToPayload(historical, {}), 'Unchanged historical availability remains editable');
+  nextEdit.querySelector('.f-available').value = '2000-01-01';
+  check(!card._applyRecurFieldsToPayload(nextEdit, {}), 'Reject past waiting reprogramming');
+  // Retained records must tolerate a deleted, unsatisfied prerequisite.
+  card._chores = [{id: 'dependent', title: 'Dependent', assigned_to: 'alice', status: 'expired', dependencies: ['deleted-prerequisite']}];
+  card._openChoreDetailModal('dependent');
+  check(card._root.querySelector('.detail-modal .detail-title').textContent === 'Dependent', 'Missing prerequisite leaves detail renderable');
+  check(card._root.querySelector('.detail-dep').textContent.includes('deleted-prerequisite'), 'Missing prerequisite is visible and unsatisfied');
+  check(!card._root.querySelector('.detail-dep').classList.contains('met'), 'Missing prerequisite is never approved');
+  const now = Date.now();
+  const availableJob = {id: 'available', status: 'open', assigned_to: 'alice',
+    available_at: new Date(now - 3600000).toISOString(), due_date: new Date(now + 48 * 3600000).toISOString()};
+  const futureJob = {...availableJob, id: 'future', available_at: new Date(now + 3600000).toISOString()};
+  check(card._choreAvailableNow(availableJob), 'Kids see available chores even with 48h deadline');
+  check(!card._choreAvailableNow(futureJob), 'Kids cannot see future availability');
+  const companion = document.createElement('family-hub-companion-card');
+  companion._uid = () => 'alice';
+  companion._chores = [availableJob, futureJob, {...availableJob, id: 'expired', status: 'expired'}];
+  check(companion._openChores().length === 1 && companion._openChores()[0].id === 'available', 'Companion uses availability rather than deadline');
+  card._chores = [availableJob, {...availableJob, id:'stale-expired', expires_at:new Date(now-1000).toISOString()},
+    {...availableJob, id:'needs-approval', status:'pending_verification', expires_at:new Date(now-1000).toISOString()}];
+  card._columns = () => [{id:'alice',name:'Alice',color:'#000'}];
+  card._routinesBlockHtml = () => '';
+  card._goalsBlockHtml = () => '';
+  card._isAwayOn = () => false;
+  card._showRewardsColumn = () => false;
+  card._scheduleViewEnabled = () => false;
+  card._render();
+  const board = card._root.querySelector('.board');
+  check(!!board.querySelector('[data-id="available"]'), 'Classic view keeps available task with distant deadline');
+  check(!board.querySelector('[data-id="stale-expired"]'), 'Classic view hides stale open expired task');
+  check(!!board.querySelector('[data-id="needs-approval"]'), 'Classic view preserves pending approval beyond expiration');
+  document.querySelector('#results').textContent = `PASS: ${count} scheduling assertions`;
+})().catch(e => { document.querySelector('#results').textContent = 'FAIL: ' + e.stack; });
+</script>

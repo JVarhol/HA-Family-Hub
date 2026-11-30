@@ -58,6 +58,61 @@ create_chore:
       required: false
       selector:
         datetime:
+    available_at:
+      name: Available from / first recurrence
+      description: Optional first date and time in the Home Assistant timezone. Recurring chores use the availability time below.
+      selector:
+        datetime:
+    recur_available_time:
+      name: Recurring availability time
+      description: Optional HH:MM in the Home Assistant timezone; blank means 00:00.
+      example: "09:00"
+      selector:
+        text:
+    recur_due_offset_minutes:
+      name: Time until overdue
+      description: Whole minutes from availability (at least 1). Omit for no deadline. Prefer this over the legacy absolute due_date.
+      selector:
+        number:
+          min: 1
+          mode: box
+    expiration_minutes:
+      name: Automatic expiration
+      description: Optional whole minutes from availability (at least 15, strictly greater than the deadline delay), capped by the next recurrence. Completed chores waiting for approval do not expire.
+      selector:
+        number:
+          min: 15
+          mode: box
+    recur_type:
+      name: Recurrence
+      selector:
+        select:
+          options: [interval, weekdays, monthly_nth]
+    recur_interval_days:
+      name: Repeat every
+      description: Number of days, weeks or months, anchored to the first scheduled date.
+      selector:
+        number:
+          min: 1
+          mode: box
+    recur_interval_unit:
+      name: Interval unit
+      selector:
+        select:
+          options: [days, weeks, months]
+    recur_weekdays:
+      name: Weekdays
+      description: List of weekday numbers, Monday = 0 through Sunday = 6.
+      selector:
+        object:
+    recur_month_nth:
+      name: Monthly occurrence
+      description: 1, 2, 3, 4 or -1 for the last matching weekday in the month.
+      selector:
+        number:
+          min: -1
+          max: 4
+          mode: box
     overdue_penalty:
       name: Overdue penalty
       description: Stars deducted (once) if this chore is still open past its due date.

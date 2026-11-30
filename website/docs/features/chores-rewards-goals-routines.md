@@ -50,15 +50,34 @@ a granular per-person permissions system.
   "Awaiting approval"; anyone with verify permission taps **Approve** (pays
   out its star value, extends a 🔥 streak if it was on time) or **Reject**
   ("↩ Sent back", with an optional note, reopens it for a redo).
-- **Recurrence, two independent ways**: a plain schedule (every N days, or
-  specific days of the week) that reopens the chore once it's both
-  approved and due again. It opens as its due day begins, so it can be
-  done any time that day, and keeps its due time; and/or a sensor-driven auto-create trigger (an HA
-  entity state change, e.g. "Dryer finished") that cycles it back to open
-  on its own. A separate auto-complete trigger can also mark a chore done
-  automatically from a sensor.
-<a id="when-someones-away"></a>
-
+- **Calendar recurrence and entity triggers**: repeat dates stay anchored to the
+  initial schedule, independently of completion and approval. Availability defaults
+  to 00:00 in the Home Assistant timezone, or a chosen time. A sensor-driven
+  auto-create trigger can reopen an approved or expired chore without moving its
+  calendar; an auto-complete trigger can mark available work done.
+- **Availability and delays**: one-off chores can start now or at a future
+  date/time. Recurring chores have a start date and an optional availability time.
+  The deadline delay and optional automatic expiration accept a whole number of
+  minutes, hours or days from availability; storage and validation remain in minutes.
+  Existing durations use days or hours only when exactly divisible, otherwise minutes.
+  Fractional inputs are rejected without rounding. Blank deadline means never overdue; otherwise enter a whole number
+  of at least 1 minute. Expiration is blank or a whole number of at least 15 minutes
+  and must exceed the deadline delay when both are set. Invalid values are rejected.
+  Legacy immediate deadlines are preserved and identified in Edit. Custom durations
+  such as 90 minutes are preserved exactly when editing; 120 minutes display as 2 hours.
+- **At the next recurrence**: unfinished work expires, approved/expired work is
+  replaced, and work awaiting approval is automatically approved once before the
+  next occurrence starts. An explicit expiration can close unfinished work sooner,
+  but never discards a submitted completion. Recurrences reuse the same record
+  without storing previous occurrences. Expiration also closes unfinished dependent
+  occurrences transitively, without additional rewards or propagation penalties.
+  Submitted completions survive. One-offs are deleted; recurring and entity-triggered
+  records retain their future schedule. Future work can wait for a reusable
+  prerequisite. A deleted prerequisite remains unsatisfied on retained records;
+  removing a prerequisite never silently unlocks a dependent. Manual deletion
+  requires explicit unlinking. Reusable
+  entity-triggered tasks wait for their trigger. Stars stay in the existing ledger.
+  Missed offline occurrences are not accumulated.
 - **When someone's away** (2026.11.1.7+): Family Hub knows who's away from
   the day badges on the calendar (a custody schedule, say: see
   [Badges: who's where](/docs/features/calendar-and-layout#badges-whos-where)).
@@ -83,15 +102,16 @@ a granular per-person permissions system.
   people, and carry a free-text Notes field.
 - **The chore form, field by field**: **Pick from library…**, **Title**,
   **Assignment mode** (buttons), **Assigned to** (Direct mode), **Star
-  value**, **Due date**, reminder times and **Overdue penalty**, then three
-  collapsible sections:
-  - **Repeat**: a quick pick of **Does not repeat**, **Daily**, **Weekly on
+  value**, then **Scheduling** (availability and recurrence), **Delays**
+  (deadline and expiration), reminder times and **Overdue penalty**.
+  **Advanced Settings** and **Automate** retain their existing accordions:
+  - **Recurrence**: a quick pick of **Does not repeat**, **Daily**, **Weekly on
     (that day)**, **Monthly on the (third Wednesday)**, **Every weekday
     (Monday to Friday)**, or **Custom…**: every N **days, weeks or
     months**; specific days of the week; or **a specific week each month**
     (the 1st, 2nd, 3rd, 4th or last chosen weekday, or the first weekend of
-    the month). **Due … after it recurs** sets the new due time each time it
-    comes round: immediately, or 1 hour up to 1 week after it recurs.
+    the month). **Availability time** sets when each occurrence becomes available
+    in the Home Assistant timezone; blank means 00:00.
   - **Advanced Settings**: **❗ Mark as important** (always sorts to the
     top, with a ❗ badge); **📅 Show on the calendar on its due date** (see
     below); **Approval** (Requires approval / Doesn't require
@@ -197,11 +217,20 @@ The **📅** button at the top of the Chores card (v1.168.89+) swaps the board f
 
 <img src="/HA-Family-Hub/img/screenshots/chores-schedule-phone.webp" alt="The month schedule on a phone: a count on each day" width="320" />
 
-- **Repeating chores show ahead.** A chore that repeats every few days, on set weekdays, or on the "first Saturday" of the month shows on each day it will come round, assuming each one is done on its day. These are **faded**, since the dates move if one is done late. Auto-rotation chores show whose turn each one will be (marked **↻**). Chores that come round from a sensor (Automate) can't be predicted, so only the current one shows.
+- **Repeating chores show ahead.** A chore that repeats every few days, on set weekdays, or on the "first Saturday" of the month shows on each day it will come round, on its anchored calendar. These are **faded** because they are future occurrences; late completion does not move their dates. Auto-rotation chores show whose turn each one will be (marked **↻**). Chores that come round from a sensor (Automate) can't be predicted, so only the current one shows.
 - **Badges**: **Overdue** (red), **Waiting for approval**, and **✓ Done** for chores already done in that week.
 - **Summary** at the top: how many are left to do, overdue, waiting for approval and done, and the stars still to earn.
 - **No due date**: open chores without a due date are listed at the bottom, so nothing is missed.
 - The **name pills** and the card's **People on this card** setting narrow the schedule the same way they narrow the board, so a kid's dashboard shows only their chores.
+- **Edit while waiting**: recurring chores marked approved or expired remain
+  editable with the existing edit permission. Ordinary edits apply to the next
+  occurrence without reopening the closed one or moving its next date. Changing
+  recurrence days, frequency, time or next date recalculates future availability.
+  The editor shows the next date and hour, not the original start. Changing only
+  the hour keeps that next day; an explicit future date can add a second occurrence
+  today. Past explicit schedules are rejected. Activation at the planned time uses
+  normal absence and HA event handling. Direct reassignment also
+  needs assignment permission. Submitted completions retain their approval workflow.
 - **Tap a chore** to open its details (and **Edit**, if you're allowed). A projected repeat opens the chore as it is now.
 - Star requests aren't shown. It updates whenever a chore changes.
 

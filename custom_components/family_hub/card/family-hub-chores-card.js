@@ -1449,18 +1449,6 @@ const WEEKDAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const WEEKDAY_FULL_LABELS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 // Matches the existing recur_month_nth select's own wording (_recurFieldsHtml's nthOptions
 const RECUR_NTH_WORDS = { "1": "first", "2": "second", "3": "third", "4": "fourth", "-1": "last" };
-// Presets for recur_due_offset_minutes (see chore_engine.CHORE_KEY_RECUR_DUE_OFFSET_ MINUTES) - "0"
-const RECUR_DUE_OFFSET_OPTIONS = [
-  { value: 0, label: " immediately " },
-  { value: 60, label: " 1 hour " },
-  { value: 180, label: " 3 hours " },
-  { value: 360, label: " 6 hours " },
-  { value: 720, label: " 12 hours " },
-  { value: 1440, label: " 1 day " },
-  { value: 2880, label: " 2 days " },
-  { value: 4320, label: " 3 days " },
-  { value: 10080, label: " 1 week " },
-];
 // Fixed order/labels, matching const.py's ROUTINE_CATEGORIES/ ROUTINE_CATEGORY_LABELS exactly
 const ROUTINE_CATEGORIES = ["morning", "afternoon", "night"];
 const ROUTINE_CATEGORY_LABELS = { morning: "Morning Routine", afternoon: "Afternoon Routine", night: "Night Routine" };
@@ -2158,7 +2146,7 @@ class FamilyHubChoresCard extends HTMLElement {
     }
   }
   _fmtTimeOfDay(d) {
-    const opts = { hour: "numeric", minute: "2-digit" };
+    const opts = { hour: "numeric", minute: "2-digit", timeZone: this._hass.config.time_zone };
     const hour12 = this._uiHour12();
     if (hour12 !== undefined) opts.hour12 = hour12;
     try {
@@ -2332,6 +2320,10 @@ class FamilyHubChoresCard extends HTMLElement {
     return this._hasPermission("can_verify");
   }
   // PERMISSION_EDIT_CHORE was split out of PERMISSION_ASSIGN - can_assign alone is only enough to create/assign brand new chores now
+  _canEditChoreRecord(chore) {
+    return this._canEditChore() && (["open", "scheduled"].includes(chore.status) ||
+      (["approved", "expired"].includes(chore.status) && !!(chore.recur_type || chore.auto_create_trigger)));
+  }
   _canEditChore() {
     return this._hasPermission("can_edit_chore");
   }
@@ -3456,7 +3448,7 @@ class FamilyHubChoresCard extends HTMLElement {
 
   // A recurring chore doesn't just sit in its assignee's column once it's done - it moves HERE instead, into a dedicated always-visible column
   _isWaitingToRecur(chore) {
-    return chore.status === "approved" && !!(chore.recur_type || chore.auto_create_trigger);
+    return chore.status === "scheduled" || (["approved", "expired"].includes(chore.status) && !!(chore.recur_type || chore.auto_create_trigger));
   }
   // A one-off approved chore stays visible (in the per-column Completed accordion
   _choreApprovedWithinDays(chore, days) {
@@ -3526,8 +3518,9 @@ class FamilyHubChoresCard extends HTMLElement {
     if (chore.auto_create_trigger) parts.push(this._t("chores.an_automation_trigger", "an automation trigger"));
     const schedule = parts.length ? parts.join(` ${this._t("chores.plus_join", "+")} `) : this._t("chores.waiting", "Waiting");
     // recur_next_due only ever exists for a plain-schedule (recur_type) chore - a purely sensor-triggered one has no predictable date
-    const nextDateStr = chore.recur_next_due ? this._fmtDate(new Date(chore.recur_next_due)) : "";
-    const next = chore.recur_next_due
+    const nextAt = chore.status === "scheduled" ? chore.available_at : chore.recur_next_due;
+    const nextDateStr = nextAt ? new Date(nextAt).toLocaleString(undefined, {timeZone: this._hass.config.time_zone}) : "";
+    const next = nextAt
       ? this._t("chores.next_x", `Next: ${nextDateStr}`, { x: nextDateStr })
       : (chore.auto_create_trigger ? this._t("chores.waiting_for_trigger", "Waiting for the trigger to fire") : "");
     return `${this._esc(schedule)}${next ? ` &middot; ${this._esc(next)}` : ""}`;
@@ -3556,6 +3549,7 @@ class FamilyHubChoresCard extends HTMLElement {
           <span class="chore-stars">&#11088; ${chore.star_value || 0}</span>
         </div>
         <div class="waiting-recur-desc">${this._recurDescriptionHtml(chore)}</div>
+        ${this._canEditChoreRecord(chore) ? `<button class="chore-edit-btn" data-id="${chore.id}" title="${this._t("common.edit", "Edit")}">&#9998;</button>` : ""}
         <div class="waiting-recur-owner">${this._t("chores.last_done_by_x", `Last done by ${this._esc(this._userName(chore.assigned_to))}`, { x: this._esc(this._userName(chore.assigned_to)) })}</div>
       </div>
     `;
@@ -3627,12 +3621,15 @@ class FamilyHubChoresCard extends HTMLElement {
     return d;
   }
   _schedDayKey(d) {
+    // ISO instants belong to HA's calendar; Date objects here represent the
+    // calendar grid's wall dates, constructed locally for navigation.
+    if (typeof d === "string") return this._haDatetimeInputValue(d).slice(0, 10);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
   // {start, end} to fetch (end exclusive) plus, for a month, the month itself - the month grid shows whole weeks around it
   _scheduleRange() {
     const s = this._schedState();
-    const now = this._schedNow ? new Date(this._schedNow) : new Date();
+    const now = new Date(this._haDatetimeInputValue(this._schedNow || new Date().toISOString()));
     if (s.mode === "month") {
       const monthStart = new Date(now.getFullYear(), now.getMonth() + s.offset, 1);
       const monthEnd = new Date(monthStart.getFullYear(), monthStart.getMonth() + 1, 1);
@@ -3657,7 +3654,7 @@ class FamilyHubChoresCard extends HTMLElement {
     s.key = key;
     s.loading = true;
     try {
-      const res = await this._hass.connection.sendMessagePromise({ type: "family_hub/chores/schedule", start: r.start.toISOString(), end: r.end.toISOString() });
+      const res = await this._hass.connection.sendMessagePromise({ type: "family_hub/chores/schedule", start: this._schedDayKey(r.start) + "T00:00", end: this._schedDayKey(r.end) + "T00:00" });
       if (s.key !== key) return; // moved on to another week while this was loading
       s.data = { items: (res && Array.isArray(res.items)) ? res.items : [], undated: (res && Array.isArray(res.undated)) ? res.undated : [] };
       s.error = false;
@@ -3712,7 +3709,7 @@ class FamilyHubChoresCard extends HTMLElement {
     const fresh = s.dataKey === key && s.data;
     const items = fresh ? s.data.items.filter(keep) : [];
     const undated = fresh ? s.data.undated.filter(keep) : [];
-    const todayKey = this._schedDayKey(this._schedNow ? new Date(this._schedNow) : new Date());
+    const todayKey = this._schedDayKey(this._schedNow || new Date().toISOString());
 
     const tabActive = (t) => (t === "month" ? s.mode === "month" : s.mode === "week" && s.offset === (t === "next" ? 1 : 0));
     const tabs = [["this", this._t("chores.schedule_this_week", "This week")], ["next", this._t("chores.schedule_next_week", "Next week")], ["month", this._t("chores.schedule_month", "Month")]]
@@ -3755,7 +3752,7 @@ class FamilyHubChoresCard extends HTMLElement {
 
     const byDay = new Map();
     items.forEach((i) => {
-      const k = this._schedDayKey(new Date(i.due));
+      const k = this._schedDayKey(i.due);
       if (!byDay.has(k)) byDay.set(k, []);
       byDay.get(k).push(i);
     });
@@ -3795,7 +3792,7 @@ class FamilyHubChoresCard extends HTMLElement {
     const empty = !items.length && !undated.length
       ? `<div class="sched-note">${this._esc(this._t("chores.schedule_empty", "No chores are due here. Give a chore a due date (and a repeat) to see it on the schedule."))}</div>`
       : "";
-    const legend = items.some((i) => i.projected) ? `<div class="sched-legend">${this._esc(this._t("chores.schedule_legend", "Faded ones are repeats still to come, if each one is done on time."))}</div>` : "";
+    const legend = items.some((i) => i.projected) ? `<div class="sched-legend">${this._esc(this._t("chores.schedule_legend", "Faded dates follow the calendar; future rotation assumes successful completion."))}</div>` : "";
     const undatedHtml = undated.length
       ? `<div class="sched-day sched-undated"><div class="sched-day-head">${this._esc(this._t("chores.schedule_no_due_date", "No due date"))}</div>${undated.map((i) => this._schedItemHtml(i, false)).join("")}</div>`
       : "";
@@ -3815,14 +3812,15 @@ class FamilyHubChoresCard extends HTMLElement {
   }
   _schedItemHtml(i, withTime) {
     const d = withTime && i.due ? new Date(i.due) : null;
-    const time = d && (d.getHours() !== 0 || d.getMinutes() !== 0) ? this._fmtTimeOfDay(d) : "";
+    const time = d ? this._fmtTimeOfDay(d) : "";
     const who = i.assigned_to === CHORE_BIN_SENTINEL ? this._t("chores.schedule_chore_bin", "Chore Bin") : this._userName(i.assigned_to);
     const badge = i.status === "overdue" ? this._t("chores.schedule_overdue", "Overdue")
       : i.status === "waiting" ? this._t("chores.schedule_waiting", "Waiting for approval")
       : i.status === "done" ? `✓ ${this._t("chores.schedule_done", "Done")}`
+      : i.status === "expired" ? __fhT("text.chore_expired", "Expired")
       : i.status === "away" ? this._t("chores.schedule_away", "Away - skipped") : "";
     const cover = i.away_for && i.status !== "away" ? ` <span class="sched-cover">${this._esc(this._t("chores.schedule_covering", "for %name%", { name: this._userName(i.away_for) }))}</span>` : "";
-    const title = i.projected ? ` title="${this._escAttr(this._t("chores.schedule_projected_title", "A repeat still to come, if the one before is done on time"))}"` : "";
+    const title = i.projected ? ` title="${this._escAttr(this._t("chores.schedule_projected_title", "A scheduled repeat; future rotation assumes successful completion"))}"` : "";
     return `<button type="button" class="sched-item sched-${this._escAttr(i.status)}${i.projected ? " projected" : ""}" data-sched-chore="${this._escAttr(i.chore_id)}"${title}>
         ${(() => { const pic = this._userPicture(i.assigned_to); return `<span class="sched-dot${pic ? " sched-pic" : ""}" style="background:${this._userColor(i.assigned_to)};${this._picStyle(pic)}"></span>`; })()}
         ${time ? `<span class="sched-time">${this._esc(time)}</span>` : ""}
@@ -4134,9 +4132,10 @@ class FamilyHubChoresCard extends HTMLElement {
   // Chore due dates are stored as a single ISO datetime (the Create/Edit modals both use a <input type="datetime-local">
   _formatChoreDueDisplay(dueDateIso) {
     if (!dueDateIso) return "";
-    const d = new Date(dueDateIso);
-    const hasTime = d.getHours() !== 0 || d.getMinutes() !== 0;
-    return hasTime ? this._fmtDateTime(d) : this._fmtDate(d);
+    return new Date(dueDateIso).toLocaleString(this._uiLocale(), {
+      timeZone: this._hass.config.time_zone, year: "numeric", month: "short", day: "numeric",
+      hour: "2-digit", minute: "2-digit",
+    });
   }
   _choreCardHtml(chore) {
     const status = chore.status;
@@ -4176,8 +4175,8 @@ class FamilyHubChoresCard extends HTMLElement {
     } else if (status === "approved") {
       actions += `<span class="chore-approved-label">&#10003; ${this._t("chores.done", "Done")}</span>`;
     }
-    // Editing (title/stars/due date/dependencies/triggers/rotation group) is only ever possible for an open chore
-    if (status === "open" && this._canEditChore()) {
+    // Editing uses the same permission for active, future and recurring waiting chores.
+    if (this._canEditChoreRecord(chore)) {
       actions += `<button class="chore-edit-btn" data-id="${chore.id}" title="${this._t("common.edit", "Edit")}">&#9998;</button>`;
     }
     const dueStr = this._formatChoreDueDisplay(chore.due_date);
@@ -4265,7 +4264,7 @@ class FamilyHubChoresCard extends HTMLElement {
       <div data-fh-t="text.notes" class="detail-section-label">${__fhT("text.notes", "Notes", null, "h")}</div>
       <div class="detail-notes ${notes ? "" : "empty"}">${notes ? this._esc(notes) : __fhT("text.no_notes_added", "No notes added.", null, "h")}</div>
       <div class="modal-actions">
-        ${chore.status === "open" && this._canEditChore() ? `<button data-fh-t="text.edit" type="button" class="detail-edit-btn">${__fhT("text.edit", "Edit", null, "h")}</button>` : ""}
+        ${this._canEditChoreRecord(chore) ? `<button data-fh-t="text.edit" type="button" class="detail-edit-btn">${__fhT("text.edit", "Edit", null, "h")}</button>` : ""}
         ${this._isAdmin() ? `<button data-fh-t="text.delete" type="button" class="detail-delete-btn">${__fhT("text.delete", "Delete", null, "h")}</button>` : ""}
         <button data-fh-t="text.close" type="button" class="detail-close-btn-2">${__fhT("text.close", "Close", null, "h")}</button>
       </div>
@@ -4343,16 +4342,13 @@ class FamilyHubChoresCard extends HTMLElement {
     for (const [re, emoji] of FH_KID_CHORE_EMOJI) if (re.test(t)) return emoji;
     return "✨";
   }
-  // #38: "Today's Jobs" leaves out chores due on a later day (they show on that day in the week strip); no due date or overdue = today
-  _kidDueByToday(chore) {
-    const due = chore && chore.due_date;
-    if (!due) return true;
-    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(due));
-    const d = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(due);
-    if (Number.isNaN(d.getTime())) return true;
-    const end = new Date();
-    end.setHours(23, 59, 59, 999);
-    return d.getTime() <= end.getTime();
+  // Availability controls active work, including jobs whose deadline is days later.
+  _choreAvailableNow(chore) {
+    if (!chore) return false;
+    const now = Date.now();
+    return (!chore.available_at || Date.parse(chore.available_at) <= now)
+      && (!chore.expires_at || Date.parse(chore.expires_at) > now)
+      && (!chore.recur_next_due || Date.parse(chore.recur_next_due) > now);
   }
   _kidIsToday(iso) {
     if (!iso) return false;
@@ -4446,7 +4442,7 @@ class FamilyHubChoresCard extends HTMLElement {
     const uid = col.id;
     const color = col.color || this._userColor(uid);
     const mine = this._chores.filter((c) => c.assigned_to === uid);
-    const open = this._sortChoresForColumn(mine.filter((c) => c.status === "open" && !this._isWaitingToRecur(c) && this._kidDueByToday(c)));
+    const open = this._sortChoresForColumn(mine.filter((c) => c.status === "open" && !this._isWaitingToRecur(c) && this._choreAvailableNow(c)));
     const waiting = mine.filter((c) => c.status === "pending_verification");
     const doneToday = mine.filter((c) => c.status === "approved" && this._kidIsToday(c.approved_at))
       .sort((a, b) => new Date(a.approved_at).getTime() - new Date(b.approved_at).getTime());
@@ -4477,7 +4473,7 @@ class FamilyHubChoresCard extends HTMLElement {
     }
     const routines = !away ? this._routinesBlockHtml(uid) : "";
     const tiles = [...open, ...waiting, ...doneToday].map((c) => this._kidTileHtml(c, color)).join("");
-    const todayKey = this._schedDayKey(new Date());
+    const todayKey = this._schedDayKey(new Date().toISOString());
     const daySel = (this._kidDay && this._kidDay[uid]) || todayKey;
     const otherDay = daySel !== todayKey ? this._kidOtherDayHtml(uid, daySel, color) : "";
     return `
@@ -4500,7 +4496,7 @@ class FamilyHubChoresCard extends HTMLElement {
   _kidBoardHtml(columns) {
     const { kids, grownups } = this._kidSplit(columns.filter((c) => c.id !== CHORE_BIN_SENTINEL));
     const binOpen = columns.some((c) => c.id === CHORE_BIN_SENTINEL)
-      ? this._chores.filter((c) => c.assigned_to === CHORE_BIN_SENTINEL && c.status === "open" && this._kidDueByToday(c)) : [];
+      ? this._chores.filter((c) => c.assigned_to === CHORE_BIN_SENTINEL && c.status === "open" && this._choreAvailableNow(c)) : [];
     const showStars = this._config.show_stars !== false;
     let grabHtml = "";
     if (binOpen.length) {
@@ -4516,7 +4512,7 @@ class FamilyHubChoresCard extends HTMLElement {
     if (grownups.length) {
       const items = [];
       grownups.forEach((g) => {
-        this._sortChoresForColumn(this._chores.filter((c) => c.assigned_to === g.id && c.status === "open" && !this._isWaitingToRecur(c) && this._kidDueByToday(c)))
+        this._sortChoresForColumn(this._chores.filter((c) => c.assigned_to === g.id && c.status === "open" && !this._isWaitingToRecur(c) && this._choreAvailableNow(c)))
           .forEach((c) => items.push(`<div class="kid-mini grown">${this._kidAvatarHtml(g.id, "kid-dot")}<span class="kid-mini-t"><span class="kid-mini-who">${this._esc(g.name)}</span>${this._esc(c.title)}</span><button class="chore-done-btn kid-mini-check" data-id="${c.id}" title="${this._escAttr(this._t("chores.done", "Done"))}">&#10003;</button></div>`));
       });
       grownHtml = `<div class="kid-box kid-grown"><h3>&#128075; ${this._esc(this._t("chores.kid_grownups", "Grown-ups"))}</h3>${items.length ? items.slice(0, 8).join("") : `<div class="kid-mini-none">${this._esc(this._t("chores.kid_grownups_done", "All done for today"))}</div>`}</div>`;
@@ -4623,14 +4619,14 @@ class FamilyHubChoresCard extends HTMLElement {
   _kidEarnedOn(uid, dayKey) {
     const led = (this._kidLedger && this._kidLedger[uid]) || [];
     return led.filter((e) => e && Number(e.delta) > 0 && ["chore_approved", "routine_approved", "goal_achieved", "timer_finished"].includes(e.source)
-      && e.at && this._schedDayKey(new Date(e.at)) === dayKey);
+      && e.at && this._schedDayKey(e.at) === dayKey);
   }
   _kidPlannedOn(uid, dayKey) {
-    return (this._kidSched || []).filter((i) => i && i.assigned_to === uid && i.status !== "away" && i.due && this._schedDayKey(new Date(i.due)) === dayKey);
+    return (this._kidSched || []).filter((i) => i && i.assigned_to === uid && i.status !== "away" && i.due && this._schedDayKey(i.due) === dayKey);
   }
   _kidWeekHtml(uid, today) {
     const start = this._startOfWeek(new Date());
-    const todayKey = this._schedDayKey(new Date());
+    const todayKey = this._schedDayKey(new Date().toISOString());
     const sel = (this._kidDay && this._kidDay[uid]) || todayKey;
     const loc = this._uiLocale();
     const cells = [];
@@ -4661,7 +4657,7 @@ class FamilyHubChoresCard extends HTMLElement {
   }
   // the tiles for a day that isn't today: what they earned (days gone by) or what's coming (days ahead), nothing to tap
   _kidOtherDayHtml(uid, dayKey, color) {
-    const todayKey = this._schedDayKey(new Date());
+    const todayKey = this._schedDayKey(new Date().toISOString());
     const [y, m, dd] = dayKey.split("-").map(Number);
     const d = new Date(y, m - 1, dd);
     let label = "";
@@ -4702,7 +4698,7 @@ class FamilyHubChoresCard extends HTMLElement {
   // the kid view shows the same people as the board: the card's People setting, then the name pills
   _kidColumns(drawPills) {
     const all = this._limitToConfiguredPeople(this._columns(), (col) => col.id);
-    const openCount = (colId) => this._chores.filter((c) => c.assigned_to === colId && !this._isWaitingToRecur(c) && c.status !== "approved").length;
+    const openCount = (colId) => this._chores.filter((c) => c.assigned_to === colId && !this._isWaitingToRecur(c) && (c.status === "pending_verification" || (c.status === "open" && this._choreAvailableNow(c)))).length;
     if (drawPills) this._renderPersonPills(all.map((col) => ({ id: col.id, name: col.name, color: col.color, count: openCount(col.id) })));
     const shown = this._activePersonFilter(all.map((col) => col.id));
     return shown.length ? all.filter((col) => shown.includes(col.id)) : all;
@@ -4765,7 +4761,7 @@ class FamilyHubChoresCard extends HTMLElement {
     const board = this._root.querySelector(".board");
     // person pills - see _renderPersonPills.
     const allColumns = this._limitToConfiguredPeople(this._columns(), (col) => col.id);
-    const openCount = (colId) => this._chores.filter((c) => c.assigned_to === colId && !this._isWaitingToRecur(c) && c.status !== "approved").length;
+    const openCount = (colId) => this._chores.filter((c) => c.assigned_to === colId && !this._isWaitingToRecur(c) && (c.status === "pending_verification" || (c.status === "open" && this._choreAvailableNow(c)))).length;
     // Waiting to Recur is its own pill at the end of the row (household ask: move it "to the pill style") instead of the old ↻ header button
     const waitingEntry = this._config.show_waiting_to_recur
       ? [{ id: WAITING_TO_RECUR_PILL_ID, name: `\u21BB ${this._t("chores.waiting_to_recur_col", "Waiting to Recur")}`, color: "#8fa7b3", count: this._chores.filter((c) => this._isWaitingToRecur(c)).length }]
@@ -4788,7 +4784,7 @@ class FamilyHubChoresCard extends HTMLElement {
       .map((col) => {
         // Excludes anything now sitting in the dedicated Waiting to Recur column (see _isWaitingToRecur)
         const allItems = this._chores.filter((c) => c.assigned_to === col.id && !this._isWaitingToRecur(c));
-        const activeItems = this._sortChoresForColumn(allItems.filter((c) => c.status !== "approved"));
+        const activeItems = this._sortChoresForColumn(allItems.filter((c) => (c.status === "pending_verification" || (c.status === "open" && this._choreAvailableNow(c)))));
         const completedItems = allItems.filter((c) => c.status === "approved" && this._choreApprovedWithinDays(c, 7));
         // Routines never apply to the shared Chore Bin (it isn't a person)
         const awayToday = col.id !== CHORE_BIN_SENTINEL && this._isAwayOn(col.id);
@@ -4941,6 +4937,54 @@ class FamilyHubChoresCard extends HTMLElement {
   }
 
   // -- Plain-schedule recurrence fields, shared by the Create and Edit modals
+  _haDatetimeInputValue(iso) {
+    if (!iso) return "";
+    const fmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone: this._hass.config.time_zone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    });
+    const parts = Object.fromEntries(fmt.formatToParts(new Date(iso)).map((p) => [p.type, p.value]));
+    return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+  }
+  _durationFieldHtml(css, minutes, minimum) {
+    const unit = minutes > 0 && minutes % 1440 === 0 ? 1440 : minutes > 0 && minutes % 60 === 0 ? 60 : 1;
+    const value = minutes == null ? "" : minutes / unit;
+    return `<div style="display:flex;gap:8px;align-items:center">
+      <input type="number" min="${Math.ceil(minimum / unit)}" step="1" class="${css}" value="${value}">
+      <select class="${css}-unit" aria-label="${__fhT("text.chore_duration_unit", "Duration unit", null, "h")}">
+        ${[[1, "chore_unit_minutes", "Minutes"], [60, "chore_unit_hours", "Hours"], [1440, "chore_unit_days", "Days"]].map(([factor, key, label]) =>
+          `<option value="${factor}" ${factor === unit ? "selected" : ""}>${__fhT("text." + key, label, null, "h")}</option>`).join("")}
+      </select></div>`;
+  }
+  _durationMinutes(box, css) {
+    const input = box.querySelector("." + css);
+    const raw = input.value.trim();
+    if (input.validity.badInput) return NaN;
+    if (raw === "") return null;
+    const factor = Number(box.querySelector("." + css + "-unit").value);
+    if (![1, 60, 1440].includes(factor)) return NaN;
+    const value = Number(raw);
+    const minutes = value * factor;
+    return /^\d+$/.test(raw) && Number.isSafeInteger(value) && Number.isSafeInteger(minutes) ? minutes : NaN;
+  }
+  _schedulingFieldsHtml(chore) {
+    const c = chore || {};
+    const start = ["approved", "expired"].includes(c.status) && c.recur_type ? c.recur_next_due || c.available_at : c.available_at;
+    return `<h3>${__fhT("text.chore_scheduling", "Scheduling", null, "h")}</h3><div class="field">
+      <label>${["approved", "expired"].includes(c.status) && c.recur_type
+        ? __fhT("text.chore_next_available", "Next availability (Home Assistant timezone)", null, "h")
+        : __fhT("text.chore_available_from", "Availability", null, "h")}</label>
+      <input type="${c.recur_type ? "date" : "datetime-local"}" class="f-available" value="${c.recur_type ? this._haDatetimeInputValue(start).slice(0, 10) : this._haDatetimeInputValue(start)}">
+      <p>${__fhT("text.chore_schedule_help", "Blank: immediately for a one-off, today for a recurrence. Recurring dates use the availability time below.", null, "h")}</p>
+    </div>
+    ${this._recurFieldsHtml(chore)}
+    <h3>${__fhT("text.chore_delays", "Delays", null, "h")}</h3>
+    <div class="field"><label>${__fhT("text.chore_deadline_delay", "Time until overdue (blank = never)", null, "h")}</label>
+      ${this._durationFieldHtml("f-due-delay", c.recur_due_offset_minutes, 1)}</div>
+    ${c.recur_due_offset_minutes === 0 ? `<p>${__fhT("text.chore_legacy_zero", "Legacy immediate deadline preserved. To replace it, leave the field blank or enter at least 1 minute.", null, "h")}</p>` : ""}
+    <div class="field"><label>${__fhT("text.chore_expiration_delay", "Automatic expiration (from availability; blank = none)", null, "h")}</label>
+      ${this._durationFieldHtml("f-expiration", c.expiration_minutes, 15)}</div>`;
+  }
   _recurFieldsHtml(chore) {
     const recurType = (chore && chore.recur_type) || "";
     const interval = chore && chore.recur_interval_days ? chore.recur_interval_days : 1;
@@ -4960,10 +5004,6 @@ class FamilyHubChoresCard extends HTMLElement {
       { value: "4", label: "The 4th" },
       { value: "-1", label: "The last" },
     ].map((o) => `<option value="${o.value}" ${String(nth) === o.value ? "selected" : ""}>${o.label}</option>`).join("");
-    const dueOffset = chore && chore.recur_due_offset_minutes ? chore.recur_due_offset_minutes : 0;
-    const dueOffsetOptions = RECUR_DUE_OFFSET_OPTIONS.map(
-      (o) => `<option value="${o.value}" ${dueOffset === o.value ? "selected" : ""}>${o.label}</option>`
-    ).join("");
     // A unit select alongside the existing count input - "days" (the pre-existing/default meaning
     const intervalUnit = (chore && chore.recur_interval_unit) || "days";
     const intervalUnitOptions = [
@@ -4972,7 +5012,8 @@ class FamilyHubChoresCard extends HTMLElement {
       { value: "months", label: "month(s)" },
     ].map((o) => `<option value="${o.value}" ${intervalUnit === o.value ? "selected" : ""}>${o.label}</option>`).join("");
     // Anchor date for the preset dropdown's own dynamic labels ("Weekly on Tuesday") - the chore's own due date when editing one that has one
-    const anchor = (chore && chore.due_date && new Date(chore.due_date)) || new Date();
+    const anchorIso = chore && (["approved", "expired"].includes(chore.status) ? chore.recur_next_due || chore.available_at : chore.available_at);
+    const anchor = new Date(this._haDatetimeInputValue(anchorIso || new Date().toISOString()));
     const anchorInfo = this._recurNthWeekdayInfo(anchor);
     const presetValue = this._detectRecurPreset(chore, anchorInfo);
     const weekdayFull = WEEKDAY_FULL_LABELS[anchorInfo.weekday];
@@ -5010,7 +5051,7 @@ class FamilyHubChoresCard extends HTMLElement {
           <button data-fh-t="text.first_weekend_of_the_month" type="button" class="recur-quickpick-btn f-recur-first-weekend">${__fhT("text.first_weekend_of_the_month", "First weekend of the month", null, "h")}</button>
         </div>
       </div>
-      <label class="f-recur-due-offset-field">${__fhT("text.due", "Due", null, "h")}<select class="f-recur-due-offset">${dueOffsetOptions}</select>${__fhT("text.after_it_recurs", "after it recurs", null, "h")}</label>
+      <label class="f-recur-time-field">${__fhT("text.chore_availability_time", "Availability time (Home Assistant timezone; blank = 00:00)", null, "h")}<input type="time" class="f-recur-time" value="${this._escAttr((chore && chore.recur_available_time) || "")}"></label>
     `;
   }
   // Which occurrence-of-the-weekday-in-its-month `date` is (1st/2nd/3rd/ 4th), or -1 ("last") for a 5th occurrence
@@ -5067,21 +5108,40 @@ class FamilyHubChoresCard extends HTMLElement {
     // preset === "custom": deliberately untouched, see this method's own
     // comment above.
   }
+  _scheduleInputState(box) {
+    return JSON.stringify(Array.from(box.querySelectorAll(".f-available, .f-recur-type, .f-recur-interval, .f-recur-interval-unit, .f-recur-time, .f-recur-month-nth, .weekday-btn"))
+      .map((el) => el.classList.contains("weekday-btn") ? el.classList.contains("active") : el.value));
+  }
   _wireRecurFields(box) {
+    for (const [css, minimum] of [["f-due-delay", 1], ["f-expiration", 15]]) {
+      const unit = box.querySelector("." + css + "-unit");
+      unit.addEventListener("change", () => {
+        box.querySelector("." + css).min = String(Math.ceil(minimum / Number(unit.value)));
+      });
+    }
     const presetSel = box.querySelector(".f-recur-preset");
     const customPanel = box.querySelector(".f-recur-custom-panel");
     const typeSel = box.querySelector(".f-recur-type");
     const intervalField = box.querySelector(".f-recur-interval-field");
     const weekdaysField = box.querySelector(".f-recur-weekdays-field");
     const monthlyField = box.querySelector(".f-recur-monthly-field");
-    const dueOffsetField = box.querySelector(".f-recur-due-offset-field");
+    const timeField = box.querySelector(".f-recur-time-field");
     const anchorInfo = { weekday: parseInt(presetSel.dataset.anchorWeekday, 10), nth: parseInt(presetSel.dataset.anchorNth, 10) };
     const syncCustomSubfields = () => {
       intervalField.style.display = typeSel.value === "interval" ? "" : "none";
       weekdaysField.style.display = typeSel.value === "weekdays" ? "" : "none";
       monthlyField.style.display = typeSel.value === "monthly_nth" ? "" : "none";
-      // Only meaningful for a chore that actually recurs on its own schedule - "due X after it recurs" has nothing to anchor to for a one-off
-      if (dueOffsetField) dueOffsetField.style.display = typeSel.value ? "" : "none";
+      if (timeField) timeField.style.display = typeSel.value ? "" : "none";
+      const available = box.querySelector(".f-available");
+      const inputType = typeSel.value ? "date" : "datetime-local";
+      if (available && available.type !== inputType) {
+        const value = available.value;
+        const initial = available.defaultValue;
+        const convert = (v) => !v ? "" : inputType === "date" ? v.slice(0, 10) : v.length === 10 ? v + "T00:00" : v;
+        available.type = inputType;
+        available.defaultValue = convert(initial);
+        available.value = convert(value);
+      }
     };
     const syncPreset = () => {
       customPanel.style.display = presetSel.value === "custom" ? "" : "none";
@@ -5103,9 +5163,27 @@ class FamilyHubChoresCard extends HTMLElement {
         });
       });
     }
+    box._fhInitialSchedule = this._scheduleInputState(box);
   }
   // Reads the recur fields into `payload` in place - always sets every recur_* key
   _applyRecurFieldsToPayload(box, payload) {
+    const delayInput = box.querySelector(".f-due-delay");
+    const expirationInput = box.querySelector(".f-expiration");
+    const delay = this._durationMinutes(box, "f-due-delay");
+    const expiration = this._durationMinutes(box, "f-expiration");
+    const legacyZero = delay === 0 && delayInput.defaultValue === "0";
+    let error = "";
+    if (delayInput.validity.badInput || (!legacyZero && delay !== null && (!Number.isSafeInteger(delay) || delay < 1))) {
+      error = __fhT("text.chore_invalid_deadline", "Enter a whole number of units totaling at least 1 minute, or leave blank.");
+    } else if (expirationInput.validity.badInput || (expiration !== null && (!Number.isSafeInteger(expiration) || expiration < 15))) {
+      error = __fhT("text.chore_invalid_expiration", "Enter a whole number of units totaling at least 15 minutes, or leave blank.");
+    } else if (delay !== null && expiration !== null && expiration <= delay) {
+      error = __fhT("text.chore_expiration_order", "Automatic expiration must be strictly later than the time until overdue.");
+    }
+    if (error) {
+      box.querySelector(".form-error").textContent = error;
+      return false;
+    }
     const recurType = box.querySelector(".f-recur-type").value || null;
     payload.recur_type = recurType;
     payload.recur_interval_days = recurType === "interval" ? Math.max(1, parseInt(box.querySelector(".f-recur-interval").value, 10) || 1) : 0;
@@ -5119,8 +5197,22 @@ class FamilyHubChoresCard extends HTMLElement {
       payload.recur_weekdays = [];
     }
     payload.recur_month_nth = recurType === "monthly_nth" ? (parseInt(box.querySelector(".f-recur-month-nth").value, 10) || null) : null;
-    const dueOffsetSel = box.querySelector(".f-recur-due-offset");
-    payload.recur_due_offset_minutes = recurType && dueOffsetSel ? (parseInt(dueOffsetSel.value, 10) || 0) : 0;
+    payload.recur_available_time = box.querySelector(".f-recur-time").value || "00:00";
+    const available = box.querySelector(".f-available");
+    if (available.value && this._scheduleInputState(box) !== box._fhInitialSchedule) {
+      const selected = available.type === "date" ? available.value + "T" + payload.recur_available_time : available.value;
+      const now = this._haDatetimeInputValue(new Date().toISOString());
+      if (selected <= now) {
+        box.querySelector(".form-error").textContent = __fhT("text.chore_future_availability", "Choose a next availability strictly in the future (Home Assistant timezone).");
+        return false;
+      }
+    }
+    if (available.value !== available.defaultValue) {
+      payload.available_at = available.value ? available.value + (available.type === "date" ? "T00:00" : "") : null;
+    }
+    if (!legacyZero) payload.recur_due_offset_minutes = delay;
+    payload.expiration_minutes = expiration;
+    return true;
   }
 
   _remindFieldsHtml(chore) {
@@ -5140,7 +5232,7 @@ class FamilyHubChoresCard extends HTMLElement {
 
   // Ties the Remind-me checkbox row's visibility to whether a due date is actually set - there's nothing to count down to otherwise
   _wireRemindFields(box) {
-    const dueInput = box.querySelector(".f-due");
+    const dueInput = box.querySelector(".f-due-delay");
     const remindField = box.querySelector(".f-remind-field");
     if (!dueInput || !remindField) return;
     const sync = () => {
@@ -5223,31 +5315,11 @@ class FamilyHubChoresCard extends HTMLElement {
         <div class="f-rotation-field" style="display:none"><label>${__fhT("text.rotation_group_in_order", "Rotation group (in order)", null, "h")}<select class="f-rotation" multiple>${userOptions}</select></label>${this._rotationTurnsHtml(null)}</div>
         <div class="f-away-slot">${this._awayFieldHtml("direct", null)}</div>
         <div class="field"><label>Star value</label><input type="number" class="f-stars" min="0" value="0"></div>
-        <div class="field"><label>Due date</label><input type="datetime-local" class="f-due"></div>
+        ${this._schedulingFieldsHtml(null)}
         ${this._remindFieldsHtml(null)}
         <div class="field"><label>Overdue penalty (stars)</label><input type="number" class="f-penalty" min="0" value="0"></div>
-        <!-- - so
-             Important/No-approval, Quantity, Timer, Notes, Depends on, and
-             Rotation group live inside "Advanced Settings". v198 then also
-             moved Automate under Advanced as a sub-tab there - v211+
-             ) pulled both the recurrence fields AND Automate back
-             OUT into their own top-level accordions instead, so there are
-             now three independent, separately-collapsible accordions -
-             Repeat, Advanced Settings, Automate - rather than Automate
-             nested as a tab inside Advanced. All three share the exact
-             same generic .accordion-toggle/.accordion-body pattern
-             (_wireAccordions already loops over every accordion-toggle in
-             the box, not just one, so no new wiring was needed) - the
-             short-lived .advanced-tabs/.advanced-tab sub-tab UI from v198
-             is gone along with _wireAdvancedTabs, since each pane is now
-             its own accordion instead of a tab inside one. -->
-        <button type="button" class="accordion-toggle" data-target="chore-create-repeat-body">
-          <span class="theme-section-label">Repeat</span>
-          <span class="accordion-chevron">&#9660;</span>
-        </button>
-        <div class="accordion-body" id="chore-create-repeat-body">
-          ${this._recurFieldsHtml(null)}
-        </div>
+        <!-- Advanced settings and entity triggers retain their own accordions. -->
+
         <button type="button" class="accordion-toggle" data-target="chore-create-advanced-body">
           <span class="theme-section-label">Advanced Settings</span>
           <span class="accordion-chevron">&#9660;</span>
@@ -6122,7 +6194,7 @@ class FamilyHubChoresCard extends HTMLElement {
       important: box.querySelector(".f-important").checked,
       show_on_calendar: !!(box.querySelector(".f-show-on-calendar") && box.querySelector(".f-show-on-calendar").checked),
     };
-    this._applyRecurFieldsToPayload(box, payload);
+    if (!this._applyRecurFieldsToPayload(box, payload)) return;
     if (mode === "direct") {
       const multiAssignOn = box.querySelector(".f-multi-assign").checked;
       if (multiAssignOn) {
@@ -6138,8 +6210,7 @@ class FamilyHubChoresCard extends HTMLElement {
     }
     const awaySel = box.querySelector(".f-away-mode");
     if (awaySel && (mode === "direct" || mode === "auto_rotation")) payload.away_mode = awaySel.value;
-    const dueVal = box.querySelector(".f-due").value;
-    if (dueVal) payload.due_date = new Date(dueVal).toISOString();
+
     // Same "omit entirely when there's nothing to say" rule due_date just above already follows on Create
     const remindMinutes = Array.from(box.querySelectorAll(".f-remind-check:checked")).map((cb) => parseInt(cb.value, 10));
     if (remindMinutes.length) payload.reminder_minutes = remindMinutes;
@@ -6177,7 +6248,7 @@ class FamilyHubChoresCard extends HTMLElement {
   // -- Edit Chore modal --- Same field set as the Create modal minus what's permanently fixed once a chore exists
   _openEditModal(choreId) {
     const chore = this._chores.find((c) => c.id === choreId);
-    if (!chore) return;
+    if (!chore || !this._canEditChoreRecord(chore)) return;
     const overlay = this._root.querySelector(".edit-modal");
     const box = overlay.querySelector(".modal-box");
     const rotationGroup = chore.rotation_group || [];
@@ -6186,9 +6257,10 @@ class FamilyHubChoresCard extends HTMLElement {
       .map((u) => `<option value="${u.id}" ${rotationGroup.includes(u.id) ? "selected" : ""}>${this._esc(u.name)}</option>`)
       .join("");
     const depOptions = this._chores
-      .filter((c) => c.status !== "approved" && c.id !== choreId)
+      .filter((c) => (c.status !== "approved" || dependencies.includes(c.id)) && c.id !== choreId)
       .map((c) => `<option value="${c.id}" ${dependencies.includes(c.id) ? "selected" : ""}>${this._esc(c.title)}</option>`)
-      .join("");
+      .join("") + dependencies.filter((id) => !this._chores.some((c) => c.id === id))
+        .map((id) => `<option value="${this._escAttr(id)}" selected>${this._esc(id)}</option>`).join("");
     const createTrigger = chore.auto_create_trigger || {};
     const completeTrigger = chore.auto_complete_trigger || {};
     // Rotation only means anything for an auto_rotation chore - since assignment_mode itself can't be changed from this modal
@@ -6199,23 +6271,16 @@ class FamilyHubChoresCard extends HTMLElement {
       <button data-fh-aria="text.close" type="button" class="modal-close edit-modal-close" aria-label="${__fhT("text.close", "Close", null, "h")}">&#10005;</button>
       <h2 data-fh-t="text.edit_chore">${__fhT("text.edit_chore", "Edit chore", null, "h")}</h2>
       <div class="field"><label data-fh-t="text.title">${__fhT("text.title", "Title", null, "h")}</label><input type="text" class="f-title" value="${this._escAttr(chore.title)}"></div>
+      ${["approved", "expired"].includes(chore.status) && chore.assignment_mode === "direct" && this._canAssign()
+        ? `<div class="field"><label>${__fhT("text.assigned_to", "Assigned to", null, "h")}<select class="f-assigned">${!this._memberUsers().some((u) => u.id === chore.assigned_to) ? `<option value="${this._escAttr(chore.assigned_to)}" selected>${this._esc(this._userName(chore.assigned_to))}</option>` : ""}${this._memberUsers().map((u) => `<option value="${u.id}" ${u.id === chore.assigned_to ? "selected" : ""}>${this._esc(u.name)}</option>`).join("")}</select></label></div>` : ""}
       ${rotationFieldHtml}
       ${chore.assignment_mode === "direct" || chore.assignment_mode === "auto_rotation" ? this._awayFieldHtml(chore.assignment_mode, chore.away_mode) : ""}
       <div class="field"><label data-fh-t="text.star_value">${__fhT("text.star_value", "Star value", null, "h")}</label><input type="number" class="f-stars" min="0" value="${chore.star_value || 0}"></div>
-      <div class="field"><label data-fh-t="text.due_date">${__fhT("text.due_date", "Due date", null, "h")}</label><input type="datetime-local" class="f-due" value="${this._isoToLocalDatetimeInputValue(chore.due_date)}"></div>
+      ${this._schedulingFieldsHtml(chore)}
       ${this._remindFieldsHtml(chore)}
       <div class="field"><label data-fh-t="text.overdue_penalty_stars">${__fhT("text.overdue_penalty_stars", "Overdue penalty (stars)", null, "h")}</label><input type="number" class="f-penalty" min="0" value="${chore.overdue_penalty || 0}"></div>
-      <!-- - see the
-           create modal's own copy of this comment for the full history
-           (v198's Automate sub-tab, then v211's split into three sibling
-           accordions - Repeat, Advanced Settings, Automate). -->
-      <button type="button" class="accordion-toggle" data-target="chore-edit-repeat-body">
-        <span class="theme-section-label">Repeat</span>
-        <span class="accordion-chevron">&#9660;</span>
-      </button>
-      <div class="accordion-body" id="chore-edit-repeat-body">
-        ${this._recurFieldsHtml(chore)}
-      </div>
+      <!-- Advanced settings and entity triggers retain their own accordions. -->
+
       <button type="button" class="accordion-toggle" data-target="chore-edit-advanced-body">
         <span class="theme-section-label">Advanced Settings</span>
         <span class="accordion-chevron">&#9660;</span>
@@ -6301,12 +6366,12 @@ class FamilyHubChoresCard extends HTMLElement {
       // same null-on-blank shape as quantity_total just above - the backend normalizes/clamps
       timer_minutes: parseInt(box.querySelector(".f-timer-minutes").value, 10) || null,
     };
-    const dueVal = box.querySelector(".f-due").value;
-    // Unlike Create (which just omits due_date entirely when left blank), this always includes the key
-    payload.due_date = dueVal ? new Date(dueVal).toISOString() : null;
+
     // Same "always send explicitly" reasoning as due_date just above - unlike Create (which omits the key entirely when nothing's checked
     payload.reminder_minutes = Array.from(box.querySelectorAll(".f-remind-check:checked")).map((cb) => parseInt(cb.value, 10));
-    this._applyRecurFieldsToPayload(box, payload);
+    if (!this._applyRecurFieldsToPayload(box, payload)) return;
+    const assignee = box.querySelector(".f-assigned");
+    if (assignee) payload.assigned_to = assignee.value;
     const rotationSelect = box.querySelector(".f-rotation");
     if (rotationSelect) {
       payload.rotation_group = Array.from(rotationSelect.selectedOptions).map((o) => o.value);

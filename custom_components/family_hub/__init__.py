@@ -10501,6 +10501,7 @@ async def _async_handle_chore_sensor_trigger(
     not to matter, and it means a chore's trigger fields take effect the
     moment they're saved with no separate "apply" step.
     """
+    await chores_ws_api.async_update_chore_schedule(hass, entry_data)
     chores = entry_data["chores"]
     changed = False
     rewards_changed = False
@@ -10526,16 +10527,15 @@ async def _async_handle_chore_sensor_trigger(
                     permissions=entry_data.get("permissions"),
                 )
                 changed = True
-                if completed.get("status") == CHORE_STATUS_APPROVED:
-                    rewards_changed = True
+                rewards_changed = True
             except chore_engine.ChoreError as err:
                 _LOGGER.debug("Family Hub: auto_complete_trigger fired for chore %s but couldn't complete it: %s", chore_id, err)
     if changed:
         await entry_data["chores_store"].async_save(chores)
         await chores_store.backup_chores(hass, chores)
         if rewards_changed:
-            # Auto-approved on completion (chore_skips_verification) - stars were disbursed into entry_data["rewards"] in memory; persist that too
             await entry_data["rewards_store"].async_save(entry_data["rewards"])
+            await chores_store.backup_rewards(hass, entry_data["rewards"])
         from .todo import async_sync_person_chore_lists
 
         await async_sync_person_chore_lists(hass, entry_data)
@@ -10692,6 +10692,7 @@ async def _async_register_chore_services(hass: HomeAssistant) -> None:
         if entry_data is None:
             _LOGGER.warning("Family Hub: %s called but Family Hub isn't set up", SERVICE_COMPLETE_CHORE)
             return
+        await chores_ws_api.async_update_chore_schedule(hass, entry_data)
         chore = entry_data["chores"].get(call.data.get("chore_id"))
         try:
             completed = chore_engine.complete_chore(
@@ -10704,15 +10705,16 @@ async def _async_register_chore_services(hass: HomeAssistant) -> None:
             return
         await entry_data["chores_store"].async_save(entry_data["chores"])
         await chores_store.backup_chores(hass, entry_data["chores"])
-        if completed.get("status") == CHORE_STATUS_APPROVED:
-            # Auto-approved on completion (chore_skips_verification) - stars were disbursed into entry_data["rewards"] in memory; persist that too
-            await entry_data["rewards_store"].async_save(entry_data["rewards"])
+        # Also persist any penalty applied by a late completion pending approval.
+        await entry_data["rewards_store"].async_save(entry_data["rewards"])
+        await chores_store.backup_rewards(hass, entry_data["rewards"])
 
     async def _handle_approve_chore(call: ServiceCall) -> None:
         entry_data = _get_family_hub_entry_data(hass)
         if entry_data is None:
             _LOGGER.warning("Family Hub: %s called but Family Hub isn't set up", SERVICE_APPROVE_CHORE)
             return
+        await chores_ws_api.async_update_chore_schedule(hass, entry_data)
         try:
             chore = chore_engine.approve_chore(entry_data["chores"], entry_data["rewards"], hass, call.data["chore_id"], None)
         except chore_engine.ChoreError as err:
@@ -10730,6 +10732,7 @@ async def _async_register_chore_services(hass: HomeAssistant) -> None:
         if entry_data is None:
             _LOGGER.warning("Family Hub: %s called but Family Hub isn't set up", SERVICE_REJECT_CHORE)
             return
+        await chores_ws_api.async_update_chore_schedule(hass, entry_data)
         try:
             chore = chore_engine.reject_chore(
                 entry_data["chores"], hass, call.data["chore_id"], None, call.data.get("reason")
@@ -11512,7 +11515,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if poll_presence_data is not None:
             await _refresh_presence(hass, poll_presence_data, sweep=False)
             await _refresh_days_off(hass, poll_presence_data)
-        recurred = chore_engine.sweep_due_recurrences(chores, hass)
+        recurred = chore_engine.sweep_due_recurrences(chores, hass, rewards=rewards)
         # who's home: a chore whose person is away today goes to the next person who's home, the Chore Bin, or is skipped
         away_changed = chore_engine.sweep_away(chores, hass)
         penalized = chore_engine.sweep_overdue_chores(chores, rewards, hass)
@@ -11526,7 +11529,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 from .todo import async_sync_person_chore_lists
 
                 await async_sync_person_chore_lists(hass, poll_entry_data)
-        if penalized:
+        if penalized or recurred:
             await rewards_store_obj.async_save(rewards)
             await chores_store.backup_rewards(hass, rewards)
         if routine_engine.maybe_reset_daily(routines):
