@@ -2443,7 +2443,7 @@ class FamilyHubTodoCard extends HTMLElement {
     }
     this._fetchAllLists();
   }
-  async _addItem(key, summary, dueDate, wishlistExtra) {
+  async _addItem(key, summary, dueDate, wishlistExtra, description) {
     if (!summary || !summary.trim()) return;
     const descriptor = this._descriptorByKey(key);
     try {
@@ -2453,9 +2453,13 @@ class FamilyHubTodoCard extends HTMLElement {
       } else {
         const data = { item: summary.trim() };
         if (dueDate && this._todoEntitySupportsDueDate(key)) data.due_date = dueDate;
-        // Wish Lists - link/image typed in the Add modal (see _renderAddItemTab) get folded straight into the new item's own description at creation
-        if (wishlistExtra && (wishlistExtra.link || wishlistExtra.image) && this._todoEntitySupportsDescription(key)) {
-          data.description = _buildWishlistDescription("", { link: wishlistExtra.link, image: wishlistExtra.image });
+        // Wish Lists - link/image typed in the Add modal (see _renderAddItemTab) get folded straight into the new item's own description at creation;
+        // the typed description is the wish's note, the same plain-text part the row and the detail dialog show (#49)
+        const note = typeof description === "string" ? description.trim() : "";
+        if (wishlistExtra && (note || wishlistExtra.link || wishlistExtra.image) && this._todoEntitySupportsDescription(key)) {
+          data.description = _buildWishlistDescription(note, { link: wishlistExtra.link, image: wishlistExtra.image });
+        } else if (note && this._todoEntitySupportsDescription(key)) {
+          data.description = note;
         }
         await this._hass.callService("todo", "add_item", data, { entity_id: key });
       }
@@ -2763,11 +2767,17 @@ class FamilyHubTodoCard extends HTMLElement {
     if (this._isWishlistList(key) && descriptor && descriptor.kind !== "grocy") {
       return this._wishlistItemHtml(key, item, completed);
     }
+    // the item's description (a Grocy row's note) as a muted second line, so a quantity like "2 litres" shows without opening the item (#49);
+    // only the plain-text part - an item that came from a wish list keeps its encoded link/image data after the marker
+    const descriptionText = String(
+      descriptor && descriptor.kind === "grocy" ? item.note || "" : _parseWishlistDescription(item.description || "").note
+    ).trim();
     return `
       <div class="todo-item${completed ? " completed" : ""}" data-list-key="${this._escAttr(key)}" data-uid="${this._escAttr(item.uid)}" draggable="${completed ? "false" : "true"}">
         <input type="checkbox" class="todo-check" ${completed ? "checked" : ""} data-list-key="${this._escAttr(key)}" data-uid="${this._escAttr(item.uid)}">
         <div class="todo-item-text">
           <div class="todo-item-summary">${this._esc(item.summary || this._t("todo.item.untitled", "(untitled)"))}</div>
+          ${descriptionText ? `<div class="todo-item-description">${this._esc(descriptionText)}</div>` : ""}
           ${item.due ? `<div class="todo-item-due">${this._esc(item.due)}</div>` : ""}
         </div>
         ${putawayBtn}
@@ -3541,6 +3551,7 @@ class FamilyHubTodoCard extends HTMLElement {
     panel.innerHTML = `
       <label>${this._t("todo.add_item.list_label", "List")}<select class="f-list">${listOptions}</select></label>
       <label>${this._t("todo.add_item.summary_label", "What do you need to do/get?")}<input data-fh-placeholder="text.e_g_milk" type="text" class="f-summary" placeholder="${__fhT("text.e_g_milk", "e.g. Milk", null, "h")}" autofocus></label>
+      <label class="f-description-label">${this._t("todo.add_item.description_label", "Description (optional)")}<input type="text" class="f-description" placeholder="${this._escAttr(this._t("todo.add_item.description_placeholder", "e.g. 2 litres"))}"></label>
       <label class="f-wishlist-link-label">${this._t("todo.add_item.link_label", "Link (optional)")}<input type="url" class="f-wishlist-link" placeholder="https://…"></label>
       <label class="f-wishlist-image-label">${this._t("todo.add_item.image_label", "Image URL (optional)")}<input type="url" class="f-wishlist-image" placeholder="https://…"></label>
       <div class="f-wishlist-image-controls-wrap wishlist-image-controls">
@@ -3559,6 +3570,7 @@ class FamilyHubTodoCard extends HTMLElement {
     if (this._dragState && this._dragState.sourceKey) listSelect.value = this._dragState.sourceKey;
     else if (this._fullKey) listSelect.value = this._fullKey;
     const dueLabel = panel.querySelector(".f-due-label");
+    const descriptionLabel = panel.querySelector(".f-description-label");
     const wishlistLinkLabel = panel.querySelector(".f-wishlist-link-label");
     const wishlistImageLabel = panel.querySelector(".f-wishlist-image-label");
     const wishlistImageControlsWrap = panel.querySelector(".f-wishlist-image-controls-wrap");
@@ -3568,6 +3580,8 @@ class FamilyHubTodoCard extends HTMLElement {
       const key = selected && selected.value;
       const isGrocy = !!(selected && selected.dataset.kind === "grocy");
       dueLabel.hidden = isGrocy || !(key && this._todoEntitySupportsDueDate(key));
+      // only lists whose integration stores a description (SET_DESCRIPTION_ON_ITEM) - Grocy rows have their own note instead (#49)
+      descriptionLabel.hidden = isGrocy || !(key && this._todoEntitySupportsDescription(key));
       const showWishlistFields = !isGrocy && key && this._isWishlistList(key) && this._todoEntitySupportsDescription(key);
       wishlistLinkLabel.hidden = !showWishlistFields;
       wishlistImageLabel.hidden = !showWishlistFields;
@@ -3597,7 +3611,8 @@ class FamilyHubTodoCard extends HTMLElement {
         link: panel.querySelector(".f-wishlist-link").value.trim(),
         image: panel.querySelector(".f-wishlist-image").value.trim(),
       };
-      this._addItem(listKey, summary, due || null, wishlistExtra);
+      const description = descriptionLabel.hidden ? "" : panel.querySelector(".f-description").value.trim();
+      this._addItem(listKey, summary, due || null, wishlistExtra, description);
       overlay.classList.remove("open");
     };
     panel.querySelector(".cancel-btn").addEventListener("click", () => overlay.classList.remove("open"));
@@ -4209,6 +4224,7 @@ class FamilyHubTodoCard extends HTMLElement {
       .todo-item-text { flex: 1 1 auto; min-width: 0; }
       .todo-item-summary { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
       .todo-item.completed .todo-item-summary { text-decoration: line-through; }
+      .todo-item-description { font-size: 11px; color: var(--fc-text-secondary); overflow-wrap: anywhere; white-space: pre-line; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
       .todo-item-due { font-size: 10px; color: var(--fc-text-secondary); margin-top: 1px; }
       .todo-delete-btn { flex: 0 0 auto; border: none; background: transparent; color: var(--fc-text-secondary); font-size: 12px; cursor: pointer; padding: 2px 4px; border-radius: 6px; }
       .todo-delete-btn:hover { color: var(--fc-accent3); }

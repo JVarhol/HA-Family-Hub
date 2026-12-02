@@ -1790,6 +1790,8 @@
     },
     "todo": {
       "add_item": {
+        "description_label": "Beschreibung (optional)",
+        "description_placeholder": "z. B. 2 Liter",
         "due_label": "Fälligkeitsdatum (optional)",
         "image_label": "Bild-URL (optional)",
         "link_label": "Link (optional)",

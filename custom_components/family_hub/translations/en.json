@@ -1790,6 +1790,8 @@
     },
     "todo": {
       "add_item": {
+        "description_label": "Description (optional)",
+        "description_placeholder": "e.g. 2 litres",
         "due_label": "Due date (optional)",
         "image_label": "Image URL (optional)",
         "link_label": "Link (optional)",
