@@ -18170,6 +18170,9 @@ colorLockedToProfile: saved.colorLockedToProfile !== false,
 countdown: !!saved.countdown,
 badges: Array.isArray(saved.badges) ? saved.badges : [],
 remindersEntity: typeof saved.remindersEntity === "string" ? saved.remindersEntity : "",
+// its saved "What this calendar holds" too, or the picker falls back to the name guess and the next Save drops it (#48)
+...(typeof saved.holiday === "boolean" ? { holiday: saved.holiday } : {}),
+...(FH_SPECIAL_DAY_KINDS.includes(saved.kind) ? { kind: saved.kind } : {}),
 additionalRemindersEntities: [],
 extraEntities: [],
 });
@@ -21577,6 +21580,10 @@ who: Array.isArray(b.who) ? b.who.filter((u) => typeof u === "string" && u) : []
 }))
 .filter((b) => b.text || b.match || b.hideMatch),
 remindersEntity: (p.remindersEntity || "").trim(),
+// "What this calendar holds" (Events / Holidays / Birthdays / Special days) - same two fields _getPeople reads back;
+// without them the picker reset to the name guess after every Save (#48)
+...(typeof p.holiday === "boolean" ? { holiday: p.holiday } : {}),
+...(FH_SPECIAL_DAY_KINDS.includes(p.kind) ? { kind: p.kind } : {}),
 }));
 // Per-user notification profiles - edited live in _settingsUserProfilesDraft by the Users tab and its nested modals
 const userProfiles = this._settingsUserProfilesDraft || {};
