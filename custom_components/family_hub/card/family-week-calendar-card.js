@@ -10167,6 +10167,10 @@ preventDuplicateEvents: false,
 // shown as ONE event rendered as a multi-person collage (all their colors), instead of a single
 // pill in the first person's column. Requires/works together with preventDuplicateEvents.
 mergeSharedEvents: false,
+// When on, an event that's the exact same name at the same time on several people's calendars is
+// shown as ONE event rendered as a multi-person collage (all their colors), instead of a single
+// pill in the first person's column. Requires/works together with preventDuplicateEvents.
+mergeSharedEvents: false,
 eventCategories: [],
 bottomPadding: 0,
 theme: this._defaultTheme(),
@@ -15838,6 +15842,14 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 </div>
 <div class="remind-hint" data-i18n="settings.merge_shared_events_hint">With Prevent duplicate events on, an event with exactly the same name at the same time on several people's calendars shows once, in everyone's colors, instead of only in the first person's column. Off by default.</div>
 </div>
+<div class="field admin-only-setting">
+<label data-i18n="settings.merge_shared_events_label">Merge shared events into one</label>
+<div class="size-btn-row">
+<button type="button" class="size-btn merge-shared-events-btn" data-value="off" data-i18n="common.off">Off</button>
+<button type="button" class="size-btn merge-shared-events-btn" data-value="on" data-i18n="common.on">On</button>
+</div>
+<div class="remind-hint" data-i18n="settings.merge_shared_events_hint">With “Prevent duplicate events” on, an event that's the exact same name at the same time on several people's calendars is shown once as a single event rendered as a multi-person collage (everyone's colors) instead of only in the first person's column. Off by default.</div>
+</div>
 <div class="field">
 <label data-i18n="settings.name_pills_label">Name pills — this device only</label>
 <div class="size-btn-row">
@@ -21298,6 +21310,9 @@ btn.classList.toggle("active", btn.dataset.value === (settings.greyOutPastEvents
 });
 root.querySelectorAll(".prevent-duplicate-events-btn").forEach((btn) => {
 btn.classList.toggle("active", btn.dataset.value === (settings.preventDuplicateEvents === true ? "on" : "off"));
+});
+root.querySelectorAll(".merge-shared-events-btn").forEach((btn) => {
+btn.classList.toggle("active", btn.dataset.value === (settings.mergeSharedEvents === true ? "on" : "off"));
 });
 root.querySelectorAll(".merge-shared-events-btn").forEach((btn) => {
 btn.classList.toggle("active", btn.dataset.value === (settings.mergeSharedEvents === true ? "on" : "off"));
