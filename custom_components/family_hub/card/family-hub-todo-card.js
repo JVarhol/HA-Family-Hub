@@ -790,6 +790,171 @@ setTimeout(() => { if (host.isConnected && !host.__fhAdopted) resume(host); }, 3
 };
 window.__familyHubKeepAlive = { connected: (h) => connected(h), disconnected, modalOpen, parked, snapshot, resume, track };
 })();
+// 2026.11.3: dates and times the way the signed-in person set them in their Home Assistant profile (window.__fhDates).
+// Language (or the browser's, for "system"), Time format (12 / 24 hours / language / system), Date format
+// (language / system / DMY / MDY / YMD - like Home Assistant, it reorders the numbers of a numeric date only; dates with
+// a month name follow the language) and First day of the week. Every card's date helpers go through this.
+(function () {
+if (window.__fhDates && window.__fhDates.v >= 1) return;
+const cache = new Map();
+const loc = (h) => (h && h.locale) || {};
+const language = (h) => loc(h).language || (h && h.language) || undefined;
+const hour12 = (h) => {
+const tf = loc(h).time_format;
+if (tf === "12") return true;
+if (tf === "24") return false;
+if (tf === "system") {
+try { return new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12; } catch (e) { return undefined; }
+}
+return undefined;
+};
+const fmtr = (l, o) => {
+const key = (l || "") + "|" + JSON.stringify(o);
+let f = cache.get(key);
+if (!f) {
+f = new Intl.DateTimeFormat(l, o);
+if (cache.size > 400) cache.clear();
+cache.set(key, f);
+}
+return f;
+};
+const DATE_KEYS = ["weekday", "era", "year", "month", "day", "dateStyle"];
+const TIME_KEYS = ["hour", "minute", "second", "dayPeriod", "timeStyle", "fractionalSecondDigits"];
+const ORDER = { DMY: ["day", "month", "year"], MDY: ["month", "day", "year"], YMD: ["year", "month", "day"] };
+const NUM = (v) => v === "numeric" || v === "2-digit";
+// kind: "date" (like toLocaleDateString), "time" (toLocaleTimeString) or "datetime" (toLocaleString)
+function format(h, d, opts, kind) {
+if (!(d instanceof Date)) d = new Date(d);
+if (isNaN(d.getTime())) return "";
+const o = Object.assign({}, opts || {});
+const hasDate = DATE_KEYS.some((k) => k in o);
+const hasTime = TIME_KEYS.some((k) => k in o);
+if (!hasDate && !hasTime) {
+if (kind !== "time") Object.assign(o, { year: "numeric", month: "numeric", day: "numeric" });
+if (kind !== "date") Object.assign(o, { hour: "numeric", minute: "2-digit" });
+}
+if ("hour" in o && o.hour12 === undefined && o.hourCycle === undefined) {
+const h12 = hour12(h);
+if (h12 !== undefined) o.hour12 = h12;
+}
+const df = loc(h).date_format;
+const numeric = NUM(o.month) && ("day" in o || "year" in o) && !o.dateStyle;
+let l = language(h);
+if (numeric && df === "system") l = undefined;
+let f;
+try { f = fmtr(l, o); } catch (e) { try { f = fmtr(undefined, o); } catch (e2) { return d.toLocaleString(); } }
+if (!numeric || !ORDER[df] || typeof f.formatToParts !== "function") return f.format(d);
+const parts = f.formatToParts(d);
+const idx = [];
+parts.forEach((p, i) => { if (p.type === "day" || p.type === "month" || p.type === "year") idx.push(i); });
+if (idx.length < 2) return f.format(d);
+const val = {};
+idx.forEach((i) => { val[parts[i].type] = parts[i].value; });
+const sep = parts.slice(idx[0] + 1, idx[1]).map((p) => p.value).join("") || "/";
+const mid = ORDER[df].filter((k) => k in val).map((k) => val[k]).join(sep);
+const join = (a) => a.map((p) => p.value).join("");
+return join(parts.slice(0, idx[0])) + mid + join(parts.slice(idx[idx.length - 1] + 1));
+}
+// 0 = Sunday ... 6 = Saturday; "language" follows the language's region (Sunday when that's unknown)
+function firstWeekday(h) {
+const setting = loc(h).first_weekday;
+const names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+if (setting && names.indexOf(setting) >= 0) return names.indexOf(setting);
+if (!setting) return 0;
+try {
+const lang = language(h);
+if (lang && typeof Intl !== "undefined" && Intl.Locale) {
+const l = new Intl.Locale(lang);
+const info = typeof l.getWeekInfo === "function" ? l.getWeekInfo() : l.weekInfo;
+if (info && info.firstDay) return info.firstDay % 7;
+}
+} catch (e) { /* Sunday */ }
+return 0;
+}
+window.__fhDates = {
+v: 1,
+format,
+date: (h, d, opts) => format(h, d, opts, "date"),
+time: (h, d, opts) => format(h, d, opts || { hour: "numeric", minute: "2-digit" }, "time"),
+dateTime: (h, d, opts) => format(h, d, opts, "datetime"),
+hour12,
+language,
+firstWeekday,
+};
+})();
+// 2026.11.3: event descriptions (GitHub #46). Plain text gets its web links, emails and line breaks made clickable; a description
+// that already has HTML in it (Google and Outlook calendars send some) keeps only safe formatting and safe links.
+(function () {
+if (window.__fhText && window.__fhText.v >= 1) return;
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+const LINK = /\b((?:https?:\/\/|www\.)[^\s<>"']+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi;
+const safeHref = (h) => {
+  const v = String(h || "").trim();
+  if (/^(https?:|mailto:|tel:)/i.test(v)) return v;
+  if (/^www\./i.test(v)) return "https://" + v;
+  return "";
+};
+const linkAttrs = (href) => `href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="fh-link"`;
+// one run of plain text -> escaped html with links
+const linkify = (text) => {
+  const t = String(text == null ? "" : text);
+  let out = "", last = 0, m;
+  LINK.lastIndex = 0;
+  while ((m = LINK.exec(t))) {
+    let word = m[0], tail = "";
+    // leave sentence punctuation and an unmatched closing bracket outside the link
+    while (/[.,;:!?)\]'"]$/.test(word)) {
+      const c = word.slice(-1);
+      if (c === ")" && (word.split("(").length > word.split(")").length - 1)) break;
+      tail = c + tail; word = word.slice(0, -1);
+    }
+    const href = word.includes("@") && !/^(https?:|www\.)/i.test(word) ? "mailto:" + word : safeHref(word);
+    out += esc(t.slice(last, m.index));
+    out += href ? `<a ${linkAttrs(href)}>${esc(word)}</a>` : esc(word);
+    out += esc(tail);
+    last = m.index + m[0].length;
+  }
+  return out + esc(t.slice(last));
+};
+const KEEP = new Set(["B", "STRONG", "I", "EM", "U", "BR", "P", "DIV", "SPAN", "UL", "OL", "LI", "A"]);
+const DROP = new Set(["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "NOSCRIPT", "TITLE", "HEAD", "META", "LINK", "SVG", "MATH"]);
+const walk = (node, inLink) => {
+  let out = "";
+  node.childNodes.forEach((n) => {
+    if (n.nodeType === 3) { out += inLink ? esc(n.nodeValue) : linkify(n.nodeValue); return; }
+    if (n.nodeType !== 1) return;
+    const tag = n.tagName.toUpperCase();
+    if (DROP.has(tag)) return;
+    if (tag === "BR") { out += "<br>"; return; }
+    if (tag === "A") {
+      const href = safeHref(n.getAttribute("href"));
+      const inner = walk(n, true);
+      out += href && !inLink ? `<a ${linkAttrs(href)}>${inner || esc(href)}</a>` : inner;
+      return;
+    }
+    const inner = walk(n, inLink);
+    if (!KEEP.has(tag)) { out += inner; return; }
+    const t = tag.toLowerCase();
+    out += `<${t}>${inner}</${t}>`;
+  });
+  return out;
+};
+window.__fhText = {
+  v: 1,
+  linkify,
+  // text -> safe html for a description: links clickable, line breaks kept
+  descriptionHtml(text) {
+    const t = String(text == null ? "" : text).trim();
+    if (!t) return "";
+    if (/<\/?[a-z][\s\S]*?>/i.test(t) && typeof document !== "undefined") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = t;
+      return walk(tpl.content, false).trim();
+    }
+    return linkify(t).replace(/\r\n|\r|\n/g, "<br>");
+  },
+};
+})();
 // FH-EINK END
 // FH-MODAL-SCROLL START - source: tools/modal_scroll_guard.js, copied into each card by tools/sync_modal_scroll_guard.py
 // 2026.11.1.13: the page behind a card's open popup doesn't scroll. Home Assistant's dashboard layout can make a card's
@@ -1465,6 +1630,11 @@ class FamilyHubTodoCard extends HTMLElement {
         { name: "include_grocy_shopping_lists", selector: { boolean: {} } },
         { name: "kid_view", selector: { boolean: {} } },
         { name: "hide_prices", selector: { boolean: {} } },
+        { name: "hide_descriptions", selector: { boolean: {} } },
+        { name: "shopping_lists", selector: { entity: { domain: "todo", multiple: true } } },
+        { name: "quantity_buttons", selector: { boolean: {} } },
+        { name: "saved_lists", selector: { boolean: {} } },
+        { name: "woolies_lists", selector: { entity: { domain: "todo", multiple: true } } },
         {
           name: "fab_position",
           selector: { select: { mode: "dropdown", options: [
@@ -1474,7 +1644,7 @@ class FamilyHubTodoCard extends HTMLElement {
         },
       ],
       computeLabel: (s) =>
-        s.name === "title" ? "Title" : s.name === "entities" ? "Lists to show" : s.name === "include_grocy_shopping_lists" ? "Also show Grocy shopping list(s)" : s.name === "fab_position" ? "+ button position" : s.name === "kid_view" ? "Kid-friendly wish lists" : s.name === "hide_prices" ? "Hide prices on wish lists" : undefined,
+        s.name === "title" ? "Title" : s.name === "entities" ? "Lists to show" : s.name === "include_grocy_shopping_lists" ? "Also show Grocy shopping list(s)" : s.name === "fab_position" ? "+ button position" : s.name === "kid_view" ? "Kid-friendly wish lists" : s.name === "hide_prices" ? "Hide prices on wish lists" : s.name === "hide_descriptions" ? "Hide item descriptions" : s.name === "woolies_lists" ? "Woolworths prices on these lists" : s.name === "shopping_lists" ? "Shopping lists" : s.name === "quantity_buttons" ? "- / + buttons for how many" : s.name === "saved_lists" ? "Saved lists and clear buttons" : undefined,
     };
   }
   // A custom editor element rather than letting Home Assistant auto-build one straight from getConfigForm's own schema.
@@ -1532,6 +1702,15 @@ class FamilyHubTodoCard extends HTMLElement {
       kid_view: !!(config && config.kid_view),
       // wish lists without prices (a linked GoWish / Amazon wish's price), on this card only
       hide_prices: !!(config && config.hide_prices),
+      // GitHub #49: an item's description shows under its name (e.g. "2 x 500 g" on a Bring! list) unless this is on
+      hide_descriptions: !!(config && (config.hide_descriptions || config.show_description === false)),
+      // 2026.11.3.15: Woolworths prices from the "woolies" integration, when it's installed (see _wooliesOn)
+      woolies_lists: Array.isArray(config && config.woolies_lists) ? config.woolies_lists : null,
+      woolies: !(config && config.woolies === false),
+      // 2026.11.3.16: - / + buttons for how many on shopping lists (see _isShoppingList)
+      shopping_lists: Array.isArray(config && config.shopping_lists) ? config.shopping_lists : null,
+      quantity_buttons: !(config && config.quantity_buttons === false),
+      saved_lists: !(config && config.saved_lists === false),
     };
     this._registerFabCoordinator();
     if (!(config && config.card_id === cardId)) {
@@ -1587,6 +1766,7 @@ class FamilyHubTodoCard extends HTMLElement {
     await this._fetchGlobalThemes();
     await this._fetchTodoCardConfig();
     await this._fetchWishlistConfig();
+    await this._fetchListTypes();
     await this._fetchAllLists();
     // who (if anyone) can kiosk-PIN-login on this card - decides whether the Login button even shows at all (see _updateKioskLoginUi).
     await this._fetchKioskLoginUsers();
@@ -1926,6 +2106,28 @@ class FamilyHubTodoCard extends HTMLElement {
     }
   }
   // Wish Lists - which todo.* entities are flagged as wish lists, household-wide (family_hub/get_wishlist_config
+  // 2026.11.3.18: the household's "Shopping list" type ({entity_id: true/false}; a list not in it is guessed from its name)
+  async _fetchListTypes() {
+    if (!this._hass) return;
+    try {
+      const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/list_types/get" });
+      this._listTypes = (r && r.types && typeof r.types === "object") ? r.types : {};
+      // a 2026.11.3.18 Family Hub only answers {shopping: {entity: bool}}
+      if (!(r && r.types) && r && r.shopping) Object.keys(r.shopping).forEach((k) => { this._listTypes[k] = r.shopping[k] ? "shopping" : "other"; });
+    } catch (e) { this._listTypes = this._listTypes || {}; }
+    this._shopTypes = {};
+    Object.keys(this._listTypes).forEach((k) => { this._shopTypes[k] = this._listTypes[k] === "shopping"; });
+  }
+  // 2026.11.3.19: what kind of list this is - "wish", "shopping", "event" or "other" (Grocy lists are always Grocy)
+  _listTypeOf(entity, name) {
+    if (this._isWishlistList(entity)) return "wish";
+    const t = (this._listTypes || {})[entity];
+    if (t) return t;
+    return this._shopGuess({ entity, name }) ? "shopping" : "other";
+  }
+  _shopGuess(d) {
+    return d.entity === "todo.shopping_list" || /shop|grocer|einkauf|courses|compra|spesa|boodschap|zakup/i.test(d.entity + " " + (d.name || ""));
+  }
   async _fetchWishlistConfig() {
     if (!this._hass) return;
     try {
@@ -1982,6 +2184,9 @@ class FamilyHubTodoCard extends HTMLElement {
   disconnectedCallback() {
     if (window.__familyHubEink) window.__familyHubEink.detach(this);
     if (window.__familyHubModalScroll) window.__familyHubModalScroll.unwatch(this);
+    this._wooliesRelease();
+    if (this._wooliesUnsub) { try { this._wooliesUnsub(); } catch (e) { /* gone */ } this._wooliesUnsub = null; }
+    if (this._slUnsub) { try { this._slUnsub(); } catch (e) { /* gone */ } this._slUnsub = null; }
     if (this._interval) clearInterval(this._interval);
     this._interval = null;
     if (window.__familyHubFabCoordinator) window.__familyHubFabCoordinator.unregisterClient(this);
@@ -2330,6 +2535,7 @@ class FamilyHubTodoCard extends HTMLElement {
       rawName: row.name,
       productId: row.product_id != null ? row.product_id : null,
       amount: typeof row.amount === "number" && row.amount > 0 ? row.amount : 1,
+      amountDisplay: row.amount_display || "",
       // note: the shopping-list row's own free-text note field - the closest Grocy equivalent to a todo.* item's description
       note: row.note || "",
       defaultLocationId: row.default_location_id != null ? row.default_location_id : null,
@@ -2367,6 +2573,7 @@ class FamilyHubTodoCard extends HTMLElement {
     if (this._hasAnyWishlist()) fetches.push(this._fetchRewardsCatalog());
     await Promise.all(fetches);
     this._render();
+    this._wooliesLoad();
   }
   _listName(descriptor) {
     if (descriptor.kind === "grocy") return descriptor.name || `Grocy list #${descriptor.listId}`;
@@ -2443,7 +2650,7 @@ class FamilyHubTodoCard extends HTMLElement {
     }
     this._fetchAllLists();
   }
-  async _addItem(key, summary, dueDate, wishlistExtra) {
+  async _addItem(key, summary, dueDate, wishlistExtra, note) {
     if (!summary || !summary.trim()) return;
     const descriptor = this._descriptorByKey(key);
     try {
@@ -2455,7 +2662,10 @@ class FamilyHubTodoCard extends HTMLElement {
         if (dueDate && this._todoEntitySupportsDueDate(key)) data.due_date = dueDate;
         // Wish Lists - link/image typed in the Add modal (see _renderAddItemTab) get folded straight into the new item's own description at creation
         if (wishlistExtra && (wishlistExtra.link || wishlistExtra.image) && this._todoEntitySupportsDescription(key)) {
-          data.description = _buildWishlistDescription("", { link: wishlistExtra.link, image: wishlistExtra.image });
+          data.description = _buildWishlistDescription(note || "", { link: wishlistExtra.link, image: wishlistExtra.image });
+        } else if (note && this._todoEntitySupportsDescription(key)) {
+          // GitHub #49: the Description typed in the Add dialog, straight to todo.add_item (Bring! gets it as the item's specification)
+          data.description = note;
         }
         await this._hass.callService("todo", "add_item", data, { entity_id: key });
       }
@@ -2763,17 +2973,572 @@ class FamilyHubTodoCard extends HTMLElement {
     if (this._isWishlistList(key) && descriptor && descriptor.kind !== "grocy") {
       return this._wishlistItemHtml(key, item, completed);
     }
+    const qtyOn = !completed && this._qtyButtonsOn(key);
+    const qty = qtyOn ? this._qtyOf(key, item) : null;
     return `
       <div class="todo-item${completed ? " completed" : ""}" data-list-key="${this._escAttr(key)}" data-uid="${this._escAttr(item.uid)}" draggable="${completed ? "false" : "true"}">
         <input type="checkbox" class="todo-check" ${completed ? "checked" : ""} data-list-key="${this._escAttr(key)}" data-uid="${this._escAttr(item.uid)}">
+        ${this._wooliesThumbHtml(key, item)}
         <div class="todo-item-text">
-          <div class="todo-item-summary">${this._esc(item.summary || this._t("todo.item.untitled", "(untitled)"))}</div>
+          <div class="todo-item-summary">${this._esc((qtyOn ? qty.name : item.summary) || this._t("todo.item.untitled", "(untitled)"))}</div>
+          ${qtyOn && (qty.grocy || /^[x×]?\s*\d{1,3}\s*[x×]?$/i.test(String(item.description || "").trim())) ? "" : this._itemDescriptionHtml(item)}
           ${item.due ? `<div class="todo-item-due">${this._esc(item.due)}</div>` : ""}
         </div>
         ${putawayBtn}
+        ${qtyOn ? `<div class="todo-qty"><button type="button" class="todo-qty-btn" data-d="-1" data-list-key="${this._escAttr(key)}" data-uid="${this._escAttr(item.uid)}" title="${this._escAttr(this._t("todo.item.qty_less", "One less"))}"${qty.qty <= 1 ? " disabled" : ""}>&minus;</button><span>${this._esc(qty.label)}</span><button type="button" class="todo-qty-btn" data-d="1" data-list-key="${this._escAttr(key)}" data-uid="${this._escAttr(item.uid)}" title="${this._escAttr(this._t("todo.item.qty_more", "One more"))}">+</button></div>` : ""}
+        ${this._wooliesChipHtml(key, item)}
         <button class="todo-delete-btn" title="${this._escAttr(this._t("todo.item.delete", "Delete"))}" data-list-key="${this._escAttr(key)}" data-uid="${this._escAttr(item.uid)}">&#10005;</button>
       </div>
     `;
+  }
+  // -- Saved lists (2026.11.3.17) -----------------------------------------------------------------------------------
+  // Lists you buy again and again, kept by Family Hub (family_hub/saved_lists/*). From any shopping list or Grocy list:
+  // add a saved list to it, save it as a new saved list, or shop straight from a saved list ("Open & tick off") without
+  // touching the list - those ticks are shared live with every screen. Plus Clear ticked / Clear list.
+  _savedOn(key) {
+    return !!(this._config && this._config.saved_lists !== false && this._isShopKey(key));
+  }
+  async _slSubscribe() {
+    if (this._slUnsub || this._slSubbing || !this._hass || !this._hass.connection) return;
+    this._slSubbing = true;
+    try {
+      this._slUnsub = await this._hass.connection.subscribeMessage((m) => {
+        this._sl = m || { lists: [], ticks: {} };
+        this._slRender();
+      }, { type: "family_hub/saved_lists/subscribe" });
+    } catch (e) { this._sl = this._sl || { lists: [], ticks: {} }; /* an older Family Hub: no saved lists */ }
+    this._slSubbing = false;
+  }
+  async _slSend(msg) {
+    try {
+      const r = await this._hass.connection.sendMessagePromise(msg);
+      if (r && Array.isArray(r.lists)) this._sl = { lists: r.lists, ticks: r.ticks || {} };
+      return r;
+    } catch (e) {
+      this._slToast((e && e.message) || this._t("todo.saved.failed", "That didn't work. Try again."));
+      return null;
+    }
+  }
+  _slLines(key) {
+    return this._activeItems(key).map((it) => {
+      const q = this._qtyOf(key, it);
+      return q.qty > 1 ? `${q.name} x${q.qty}` : q.name;
+    }).filter(Boolean);
+  }
+  _slSplit(line) {
+    const m = String(line).match(/^(.*?)\s*[x×]\s*(\d{1,3})\s*$/i);
+    return m ? { name: m[1].trim(), qty: Math.max(1, +m[2]) } : { name: String(line).trim(), qty: 1 };
+  }
+  _slOpen(key, view) {
+    this._slState = { key, view: view || "home" };
+    this._slSubscribe();
+    const overlay = this._root.querySelector(".saved-modal");
+    if (overlay) overlay.classList.add("open");
+    this._slRender();
+  }
+  _slClose() {
+    this._slState = null;
+    const overlay = this._root && this._root.querySelector(".saved-modal");
+    if (overlay) overlay.classList.remove("open");
+  }
+  _slToast(text) {
+    this._slMsg = text;
+    clearTimeout(this._slMsgT);
+    this._slMsgT = setTimeout(() => { this._slMsg = ""; this._slRender(); }, 2800);
+    this._slRender();
+  }
+  // Adds the saved list's items to a shopping/Grocy list. Something already on the list (open) is skipped.
+  async _slAddTo(key, list) {
+    const d = this._descriptorByKey(key);
+    if (!d || !list) return;
+    const have = new Set(this._activeItems(key).map((it) => this._qtyOf(key, it).name.toLowerCase()));
+    let added = 0, skipped = 0;
+    for (const line of list.items) {
+      const p = this._slSplit(line);
+      if (!p.name) continue;
+      if (have.has(p.name.toLowerCase())) { skipped += 1; continue; }
+      have.add(p.name.toLowerCase());
+      try {
+        if (d.kind === "grocy") {
+          await this._hass.connection.sendMessagePromise({ type: "family_hub/add_grocy_shopping_list_item", text: p.name, amount: p.qty, list_id: d.listId });
+        } else {
+          await this._hass.callService("todo", "add_item", { item: line }, { entity_id: key });
+        }
+        added += 1;
+      } catch (e) { /* the rest still go on */ }
+    }
+    this._fetchAllLists();
+    this._slToast(skipped
+      ? this._t("todo.saved.added_skipped", "Added %n%. %m% already on the list.", { n: added, m: skipped })
+      : this._t("todo.saved.added", "Added %n% to %list%.", { n: added, list: this._listName(d) }));
+  }
+  async _slClearTicked(key) {
+    const d = this._descriptorByKey(key);
+    if (!d) return;
+    const done = this._completedItems(key);
+    try {
+      if (d.kind === "grocy") {
+        for (const it of done) await this._hass.connection.sendMessagePromise({ type: "family_hub/remove_grocy_shopping_list_item", item_id: parseInt(it.uid, 10) });
+      } else {
+        await this._hass.callService("todo", "remove_completed_items", {}, { entity_id: key });
+      }
+    } catch (e) { /* the next refresh shows what's left */ }
+    this._fetchAllLists();
+  }
+  async _slClearAll(key) {
+    const d = this._descriptorByKey(key);
+    if (!d) return;
+    const all = this._itemsFor(key);
+    try {
+      if (d.kind === "grocy") {
+        for (const it of all) await this._hass.connection.sendMessagePromise({ type: "family_hub/remove_grocy_shopping_list_item", item_id: parseInt(it.uid, 10) });
+      } else if (all.length) {
+        await this._hass.callService("todo", "remove_item", { item: all.map((it) => it.uid) }, { entity_id: key });
+      }
+    } catch (e) { /* the next refresh shows what's left */ }
+    this._fetchAllLists();
+  }
+  _slAsk(key, opts) {
+    this._slState = { key, view: "ask", ask: opts };
+    const overlay = this._root.querySelector(".saved-modal");
+    if (overlay) overlay.classList.add("open");
+    this._slRender();
+  }
+  // 2026.11.3.17: one ⋯ button in the list's header; the shopping tools only show when it's opened
+  _slMenuBtnHtml(key) {
+    if (!this._savedOn(key)) return "";
+    const open = this._slMenuKey === key;
+    return `<button type="button" class="sl-more${open ? " on" : ""}" data-list-key="${this._escAttr(key)}" aria-expanded="${open}" title="${this._escAttr(this._t("todo.saved.more", "More"))}">&#8943;</button>`;
+  }
+  _slToolsHtml(key) {
+    if (!this._savedOn(key) || this._slMenuKey !== key) return "";
+    const open = this._activeItems(key).length, done = this._completedItems(key).length;
+    const k = this._escAttr(key);
+    const b = (a, ico, txt, cls) => `<button type="button" class="sl-tool${cls ? " " + cls : ""}" data-sl="${a}" data-list-key="${k}"><span class="sl-ico">${ico}</span>${this._esc(txt)}</button>`;
+    return `<div class="sl-menu" role="menu">${b("open", "&#128203;", this._t("todo.saved.saved_lists", "Saved lists"))}`
+      + (open ? b("savecur", "&#128190;", this._t("todo.saved.save_as", "Save as a list")) : "")
+      + (done || open ? `<div class="sl-sep"></div>` : "")
+      + (done ? b("clear", "&#9989;", this._t("todo.saved.clear_ticked", "Clear ticked"), "red") : "")
+      + (open + done ? b("clearall", "&#129529;", this._t("todo.saved.clear_all", "Clear list"), "red") : "")
+      + `</div>`;
+  }
+  _slRender() {
+    const st = this._slState;
+    const box = this._root && this._root.querySelector(".saved-modal .modal-box");
+    if (!st || !box) return;
+    const sl = this._sl || { lists: [], ticks: {} };
+    const d = this._descriptorByKey(st.key);
+    const listName = d ? this._listName(d) : "";
+    const close = `<button type="button" class="detail-close-btn" data-sla="close" title="${this._escAttr(this._t("common.close", "Close"))}">&#10005;</button>`;
+    const toast = `<div class="sl-toast">${this._esc(this._slMsg || "")}</div>`;
+    let html = "";
+    if (st.view === "ask") {
+      const a = st.ask;
+      html = `${close}<h2>${a.icon || ""} ${this._esc(a.title)}</h2><p class="sl-text">${this._esc(a.text)}</p>
+        <div class="modal-actions"><button type="button" class="cancel-btn" data-sla="close">${this._esc(this._t("common.cancel", "Cancel"))}</button>
+        <button type="button" class="save-btn${a.danger ? " danger" : ""}" data-sla="askok">${this._esc(a.ok)}</button></div>`;
+    } else if (st.view === "edit") {
+      const e = st.edit;
+      html = `${close}<h2>${this._esc(e.id ? this._t("todo.saved.edit_title", "Edit saved list") : this._t("todo.saved.new_title", "New saved list"))}</h2>
+        <label class="sl-label">${this._esc(this._t("todo.saved.name", "Name"))}<input type="text" class="sl-name" maxlength="80" value="${this._escAttr(e.name)}" placeholder="${this._escAttr(this._t("todo.saved.name_ph", "Weekly basics"))}"></label>
+        <label class="sl-label">${this._esc(this._t("todo.saved.items", "Items, one per line (Milk x2 for two)"))}<textarea class="sl-items" rows="10">${this._esc(e.items.join("\n"))}</textarea></label>
+        <label class="sl-label">${this._esc(this._t("todo.saved.events", "Show under calendar events called (optional)"))}<input type="text" class="sl-events" maxlength="80" value="${this._escAttr(e.eventMatch || "")}" placeholder="${this._escAttr(this._t("todo.saved.events_ph", "Baseball"))}"></label>
+        ${e.err ? `<div class="sl-err">${this._esc(e.err)}</div>` : ""}
+        <div class="modal-actions">${e.id ? `<button type="button" class="cancel-btn red" data-sla="del" data-id="${this._escAttr(e.id)}">&#128465;&#65039; ${this._esc(this._t("todo.saved.delete", "Delete"))}</button>` : ""}
+        <button type="button" class="cancel-btn" data-sla="home">${this._esc(this._t("common.cancel", "Cancel"))}</button>
+        <button type="button" class="save-btn" data-sla="esave">${this._esc(this._t("common.save", "Save"))}</button></div>`;
+    } else if (st.view === "shop") {
+      const s = sl.lists.find((x) => x.id === st.id);
+      if (!s) { st.view = "home"; return this._slRender(); }
+      const tk = new Set((sl.ticks[s.id] || []).map((x) => x.toLowerCase()));
+      const n = s.items.filter((x) => tk.has(x.toLowerCase())).length;
+      const rows = s.items.map((line, i) => {
+        const on = tk.has(line.toLowerCase()), p = this._slSplit(line);
+        return `<button type="button" class="sl-row${on ? " on" : ""}" data-sla="tick" data-n="${i}"><span class="sl-ck">${on ? "&#10003;" : ""}</span><span class="sl-nm">${this._esc(p.name)}${p.qty > 1 ? ` <b>&times;${p.qty}</b>` : ""}</span></button>`;
+      }).join("");
+      html = `${close}<h2>${this._esc(s.name)}</h2>
+        <div class="sl-prog"><i style="width:${s.items.length ? Math.round(100 * n / s.items.length) : 0}%"></i></div>
+        <div class="sl-sub">${this._esc(this._t("todo.saved.ticked_of", "%n% of %m% ticked", { n, m: s.items.length }))}${n && n === s.items.length ? " &#127881;" : ""} · ${this._esc(this._t("todo.saved.not_changed", "the shopping list isn't changed"))}</div>
+        <div class="sl-rows">${rows || `<div class="empty-state">${this._esc(this._t("todo.saved.empty_list", "No items yet."))}</div>`}</div>
+        <div class="modal-actions"><button type="button" class="cancel-btn" data-sla="home">&#8592; ${this._esc(this._t("todo.saved.back", "Back"))}</button>
+        ${n ? `<button type="button" class="cancel-btn" data-sla="reset">&#8634; ${this._esc(this._t("todo.saved.untick", "Untick all"))}</button>` : ""}
+        <button type="button" class="save-btn" data-sla="add" data-id="${this._escAttr(s.id)}">&#10133; ${this._esc(this._t("todo.saved.add_to", "Add to %list%", { list: listName }))}</button></div>`;
+    } else {
+      const last = sl.lists.length - 1;
+      const cards = sl.lists.map((s, i) => {
+        const tk = (sl.ticks[s.id] || []).length;
+        const preview = s.items.slice(0, 4).map((x) => this._slSplit(x).name).join(", ") + (s.items.length > 4 ? "…" : "");
+        return `<div class="sl-card"><div class="sl-hd"><b>${this._esc(s.name)}</b>${last > 0 ? `<span class="sl-mv"><button type="button" data-sla="up" data-id="${this._escAttr(s.id)}" ${i === 0 ? "disabled" : ""} title="${this._escAttr(this._t("todo.saved.up", "Move up"))}">&#9650;</button><button type="button" data-sla="down" data-id="${this._escAttr(s.id)}" ${i === last ? "disabled" : ""} title="${this._escAttr(this._t("todo.saved.down", "Move down"))}">&#9660;</button></span>` : ""}</div>
+          <div class="sl-sub">${this._esc(this._t(s.items.length === 1 ? "todo.saved.one_item" : "todo.saved.n_items", s.items.length === 1 ? "1 item" : "%n% items", { n: s.items.length }))}${tk ? " · " + this._esc(this._t("todo.saved.n_ticked", "%n% ticked", { n: tk })) : ""}${preview ? " · " + this._esc(preview) : ""}${s.event_match ? ` · &#128197; ${this._esc(s.event_match)}` : ""}</div>
+          <div class="sl-acts"><button type="button" class="save-btn" data-sla="add" data-id="${this._escAttr(s.id)}">&#10133; ${this._esc(this._t("todo.saved.add_to", "Add to %list%", { list: listName }))}</button>
+          <button type="button" class="cancel-btn" data-sla="shop" data-id="${this._escAttr(s.id)}">&#9989; ${this._esc(this._t("todo.saved.shop", "Open & tick off"))}</button>
+          <button type="button" class="cancel-btn" data-sla="edit" data-id="${this._escAttr(s.id)}">&#9999;&#65039; ${this._esc(this._t("todo.saved.edit", "Edit"))}</button></div></div>`;
+      }).join("");
+      html = `${close}<h2>&#128203; ${this._esc(this._t("todo.saved.saved_lists", "Saved lists"))}</h2>
+        <div class="sl-cards">${cards || `<div class="empty-state">${this._esc(this._t("todo.saved.none", "No saved lists yet. Make one for the things you buy every week."))}</div>`}</div>
+        <div class="modal-actions"><button type="button" class="cancel-btn" data-sla="savecur">&#128190; ${this._esc(this._t("todo.saved.save_as", "Save as a list"))}</button>
+        <button type="button" class="save-btn" data-sla="new">&#10133; ${this._esc(this._t("todo.saved.new", "New list"))}</button></div>`;
+    }
+    box.innerHTML = html + toast;
+    box.querySelectorAll("[data-sla]").forEach((b) => b.addEventListener("click", () => this._slAction(b.dataset.sla, b.dataset)));
+  }
+  async _slAction(a, ds) {
+    const st = this._slState;
+    if (!st) return;
+    const sl = this._sl || { lists: [], ticks: {} };
+    const box = this._root.querySelector(".saved-modal .modal-box");
+    const find = (id) => sl.lists.find((x) => x.id === id);
+    if (a === "close") return this._slClose();
+    if (a === "home") { st.view = "home"; return this._slRender(); }
+    if (a === "askok") { const run = st.ask && st.ask.run; this._slClose(); if (run) await run(); return; }
+    if (a === "new") { st.view = "edit"; st.edit = { id: null, name: "", items: [] }; return this._slRender(); }
+    if (a === "savecur") {
+      st.view = "edit";
+      const d = this._descriptorByKey(st.key);
+      st.edit = { id: null, name: "", items: this._slLines(st.key), from: d ? this._listName(d) : "" };
+      return this._slRender();
+    }
+    if (a === "edit") { const s = find(ds.id); if (!s) return; st.view = "edit"; st.edit = { id: s.id, name: s.name, items: s.items.slice(), eventMatch: s.event_match || "" }; return this._slRender(); }
+    if (a === "esave") {
+      const name = box.querySelector(".sl-name").value.trim();
+      const items = box.querySelector(".sl-items").value.split("\n").map((x) => x.trim()).filter(Boolean);
+      const eventMatch = box.querySelector(".sl-events").value.trim();
+      st.edit.name = name; st.edit.items = items; st.edit.eventMatch = eventMatch;
+      if (!name) { st.edit.err = this._t("todo.saved.need_name", "Give it a name."); return this._slRender(); }
+      const r = await this._slSend({ type: "family_hub/saved_lists/save", list_id: st.edit.id || null, name, items, event_match: eventMatch });
+      if (!r) return;
+      st.view = "home"; st.edit = null;
+      return this._slToast(this._t("todo.saved.saved", "Saved %name%.", { name }));
+    }
+    if (a === "del") {
+      const s = find(ds.id); if (!s) return;
+      const key = st.key;
+      return this._slAsk(key, { danger: true, icon: "&#128465;&#65039;", title: this._t("todo.saved.delete_q", "Delete %name%?", { name: s.name }),
+        text: this._t("todo.saved.delete_text", "The saved list is gone for everyone. Your shopping lists aren't changed."), ok: this._t("todo.saved.delete", "Delete"),
+        run: async () => { await this._slSend({ type: "family_hub/saved_lists/delete", list_id: s.id }); this._slOpen(key); } });
+    }
+    if (a === "up" || a === "down") {
+      const i = sl.lists.findIndex((x) => x.id === ds.id);
+      if (i < 0) return;
+      const to = i + (a === "up" ? -1 : 1);
+      const arr = sl.lists; const [m] = arr.splice(i, 1); arr.splice(to, 0, m); this._slRender();
+      await this._slSend({ type: "family_hub/saved_lists/move", list_id: ds.id, to });
+      return this._slRender();
+    }
+    if (a === "add") { const s = find(ds.id); if (s) await this._slAddTo(st.key, s); return; }
+    if (a === "shop") { st.view = "shop"; st.id = ds.id; return this._slRender(); }
+    if (a === "tick") {
+      const s = find(st.id); if (!s) return;
+      const line = s.items[+ds.n]; if (!line) return;
+      const t = (sl.ticks[s.id] || []).filter((x) => x.toLowerCase() !== line.toLowerCase());
+      const on = t.length === (sl.ticks[s.id] || []).length;
+      if (on) t.push(line);
+      sl.ticks[s.id] = t; this._slRender();
+      await this._slSend({ type: "family_hub/saved_lists/tick", list_id: s.id, line, on });
+      return this._slRender();
+    }
+    if (a === "reset") {
+      sl.ticks[st.id] = []; this._slRender();
+      await this._slSend({ type: "family_hub/saved_lists/tick", list_id: st.id, reset: true });
+      return this._slRender();
+    }
+  }
+  _slToolClick(btn) {
+    const key = btn.dataset.listKey, a = btn.dataset.sl;
+    const d = this._descriptorByKey(key);
+    if (!d) return;
+    if (a === "open") return this._slOpen(key);
+    if (a === "savecur") { this._slOpen(key); return this._slAction("savecur", {}); }
+    if (a === "clear") {
+      const n = this._completedItems(key).length;
+      return this._slAsk(key, { danger: true, icon: "&#9989;", title: this._t("todo.saved.clear_ticked_q", "Clear %n% ticked?", { n }),
+        text: this._t("todo.saved.clear_ticked_text", "Everything ticked off on %list% is removed.", { list: this._listName(d) }), ok: this._t("todo.saved.clear_ticked", "Clear ticked"),
+        run: () => this._slClearTicked(key) });
+    }
+    if (a === "clearall") {
+      const n = this._itemsFor(key).length;
+      return this._slAsk(key, { danger: true, icon: "&#129529;", title: this._t("todo.saved.clear_all_q", "Clear all %n% items?", { n }),
+        text: this._t("todo.saved.clear_all_text", "This empties %list%. Tip: tap Save as a list first if you want to keep them.", { list: this._listName(d) }), ok: this._t("todo.saved.clear_all", "Clear list"),
+        run: () => this._slClearAll(key) });
+    }
+  }
+  // -- Woolworths prices (2026.11.3.15) ------------------------------------------------------------------------------
+  // Works with the separate "woolies" integration (custom_components/woolies) when it's installed: a price on each
+  // item (x how many), specials, an estimated total under the list, and tap a price to pick the exact product. The pick
+  // is shared with everyone (woolies/pick) and keyed by the item's name; the item is NOT renamed, so Bring! and other
+  // lists keep their own matching. While someone is picking for an item it's locked for everyone else (woolies/lock).
+  _wooliesOn(key) {
+    if (!this._config || this._config.woolies === false || !this._hass) return false;
+    const comps = (this._hass.config && this._hass.config.components) || [];
+    if (!comps.includes("woolies")) return false;
+    const d = this._descriptorByKey(key);
+    if (!d || d.kind === "grocy" || this._isWishlistList(key)) return false;
+    const chosen = this._config.woolies_lists;
+    if (chosen && chosen.length) return chosen.includes(d.entity);
+    return this._isShoppingList(key);
+  }
+  // Shopping lists: the ones in shopping_lists, else todo.shopping_list and any list whose id or name says shopping/groceries
+  _isShoppingList(key) {
+    const d = this._descriptorByKey(key);
+    if (!d || d.kind === "grocy" || this._isWishlistList(key)) return false;
+    return this._isShoppingEntity(d.entity, this._listName(d));
+  }
+  // card's own shopping_lists first, then the household's Shopping type, then a guess from the id and name
+  _isShoppingEntity(entity, name) {
+    if (!entity || this._isWishlistList(entity)) return false;
+    const chosen = this._config && this._config.shopping_lists;
+    if (chosen && chosen.length) return chosen.includes(entity);
+    const t = this._shopTypes || {};
+    if (Object.prototype.hasOwnProperty.call(t, entity)) return !!t[entity];
+    return this._shopGuess({ entity, name });
+  }
+  _qtyButtonsOn(key) {
+    return !!(this._config && this._config.quantity_buttons !== false && this._isShopKey(key));
+  }
+  // 2026.11.3.17: shopping lists and Grocy lists get - / +, saved lists and the clear buttons
+  _isShopKey(key) {
+    const d = this._descriptorByKey(key);
+    return !!d && (d.kind === "grocy" || this._isShoppingList(key));
+  }
+  // How many, for any shopping-type list: Grocy keeps its own amount (and unit), the others "Milk x2" / a number description
+  _qtyOf(key, item) {
+    const d = this._descriptorByKey(key);
+    if (d && d.kind === "grocy") {
+      const qty = Number(item.amount) > 0 ? Number(item.amount) : 1;
+      return { name: item.rawName || item.summary || "", qty, label: item.amountDisplay || "\u00d7" + qty, grocy: true };
+    }
+    const q = this._wooliesQty(item);
+    return { name: q.name, qty: q.qty, label: "\u00d7" + q.qty };
+  }
+  // - / + : the amount goes where the list already keeps it. "Milk x2" stays in the name; otherwise it's the description
+  // (just the number, so Bring! reads it as the item's specification and keeps its own matching), unless the list can't
+  // hold a description or the description already says something else - then it's " x2" on the name.
+  async _setQty(key, uid, n) {
+    const item = this._itemsFor(key).find((it) => it.uid === uid);
+    if (!item) return;
+    const d = this._descriptorByKey(key);
+    if (d && d.kind === "grocy") {
+      const old = Number(item.amount) > 0 ? Number(item.amount) : 1;
+      n = Math.max(1, Math.min(999, Math.round(n * 100) / 100));
+      if (n === old) return;
+      item.amount = n;
+      // "2 lb" -> "3 lb": the unit stays, only the number changes (Grocy sends the real text on the next refresh)
+      if (item.amountDisplay) item.amountDisplay = item.amountDisplay.replace(/^[\d.,]+/, String(n));
+      item.summary = item.amountDisplay ? `${item.rawName} (${item.amountDisplay})` : item.rawName;
+      this._render();
+      clearTimeout(this._qtyT);
+      try { await this._hass.connection.sendMessagePromise({ type: "family_hub/update_grocy_shopping_list_item", item_id: parseInt(uid, 10), amount: n }); } catch (e) { /* the next refresh puts it right */ }
+      this._qtyT = setTimeout(() => this._fetchAllLists(), 1500);
+      return;
+    }
+    n = Math.max(1, Math.min(99, n | 0));
+    const q = this._wooliesQty(item);
+    if (n === q.qty) return;
+    const inName = /\s*[x×]\s*\d{1,3}\s*$/i.test(item.summary || "");
+    const desc = String(item.description || "").trim();
+    const descIsQty = !desc || /^[x×]?\s*\d{1,3}\s*[x×]?$/i.test(desc);
+    const data = { item: uid };
+    if (!inName && descIsQty && this._todoEntitySupportsDescription(key)) {
+      data.description = n > 1 ? String(n) : "";
+      item.description = data.description;
+    } else {
+      data.rename = n > 1 ? `${q.name} x${n}` : q.name;
+      item.summary = data.rename;
+    }
+    this._render();
+    clearTimeout(this._qtyT);
+    try { await this._hass.callService("todo", "update_item", data, { entity_id: key }); } catch (e) { /* the next refresh puts it right */ }
+    this._qtyT = setTimeout(() => this._fetchAllLists(), 1500);
+  }
+  // "Milk x3" in the name, or a description that's just a number ("3", "x3", "3x")
+  _wooliesQty(item) {
+    const m = String(item.summary || "").match(/\s*[x×]\s*(\d{1,3})\s*$/i);
+    if (m) return { name: String(item.summary).replace(/\s*[x×]\s*\d{1,3}\s*$/i, "").trim(), qty: Math.max(1, +m[1]) };
+    const d = String(_parseWishlistDescription(item.description || "").note || "").trim().match(/^[x×]?\s*(\d{1,3})\s*[x×]?$/i);
+    return { name: String(item.summary || "").trim(), qty: d ? Math.max(1, +d[1]) : 1 };
+  }
+  _wooliesMoney(v) {
+    if (v == null) return "";
+    // Woolworths is in Australia, so always Australian dollars written the Australian way ($3.10, not A$3.10)
+    try { return new Intl.NumberFormat("en-AU", { style: "currency", currency: "AUD" }).format(v); }
+    catch (e) { return "$" + Number(v).toFixed(2); }
+  }
+  _wooliesLockedBy(name) {
+    const st = this._wooliesState || {};
+    const l = st.locks && st.locks[String(name).toLowerCase()];
+    const me = this._hass && this._hass.user && this._hass.user.id;
+    return l && l.user !== me ? (l.name || "Someone") : null;
+  }
+  _wooliesChipHtml(key, item) {
+    if (item.status === "completed" || !this._wooliesOn(key)) return "";
+    const q = this._wooliesQty(item);
+    const attrs = `data-list-key="${this._escAttr(key)}" data-uid="${this._escAttr(item.uid)}"`;
+    const by = this._wooliesLockedBy(q.name);
+    if (by) return `<span class="woolies-px lock" ${attrs} title="${this._escAttr(this._t("todo.woolies.locked_title", "%name% is picking a product for this", { name: by }))}">&#128274; ${this._esc(by)}</span>`;
+    const p = (this._wooliesPx || {})[q.name.toLowerCase()];
+    if (!p) return `<button class="woolies-px none" ${attrs}>&hellip;</button>`;
+    const pr = p.product;
+    if (!pr || pr.price == null) return `<button class="woolies-px none" ${attrs}>${this._esc(this._t("todo.woolies.find_price", "Find price"))}</button>`;
+    const each = q.qty > 1 ? " - " + this._t("todo.woolies.each", "%price% each", { price: this._wooliesMoney(pr.price) }) : "";
+    return `<button class="woolies-px${pr.special ? " sp" : ""}${p.picked ? " picked" : ""}" ${attrs} title="${this._escAttr(pr.name + each)}">${pr.special ? "&#128293; " : ""}${this._esc(this._wooliesMoney(pr.price * q.qty))}</button>`;
+  }
+  _wooliesThumbHtml(key, item) {
+    if (item.status === "completed" || !this._wooliesOn(key)) return "";
+    const p = (this._wooliesPx || {})[this._wooliesQty(item).name.toLowerCase()];
+    const pr = p && p.picked && p.product;
+    if (!pr || !pr.image) return "";
+    return `<a class="woolies-thumb" href="https://www.woolworths.com.au/shop/productdetails/${encodeURIComponent(pr.stockcode)}" target="_blank" rel="noopener noreferrer" title="${this._escAttr(pr.name)}"><img src="${this._escAttr(pr.image)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.parentNode.style.display='none'"></a>`;
+  }
+  _wooliesTotalHtml(key, active) {
+    if (!this._wooliesOn(key) || !active.length) return "";
+    let sum = 0, n = 0, miss = 0, sp = 0;
+    active.forEach((it) => {
+      const q = this._wooliesQty(it), p = (this._wooliesPx || {})[q.name.toLowerCase()], pr = p && p.product;
+      if (pr && pr.price != null) { sum += pr.price * q.qty; n += 1; if (pr.special) sp += 1; } else if (p) miss += 1;
+    });
+    if (!n && !miss) return "";
+    const bits = [this._t("todo.woolies.priced", "%n% priced", { n })];
+    if (miss) bits.push(this._t("todo.woolies.not_found", "%n% not found", { n: miss }));
+    if (sp) bits.push(this._t("todo.woolies.on_special", "%n% on special", { n: sp }) + " \u{1F525}");
+    return `<div class="woolies-total"><span>${this._esc(this._t("todo.woolies.total", "About at Woolworths"))}<small>${this._esc(bits.join(" · "))}</small></span><b>${this._esc(this._wooliesMoney(sum))}</b></div>`;
+  }
+  async _wooliesSubscribe() {
+    if (this._wooliesUnsub || this._wooliesSubbing || !this._hass || !this._hass.connection) return;
+    this._wooliesSubbing = true;
+    try {
+      this._wooliesUnsub = await this._hass.connection.subscribeMessage((m) => {
+        this._wooliesState = m || { locks: {}, ticks: {} };
+        this._render();
+      }, { type: "woolies/subscribe" });
+    } catch (e) { /* an older woolies: no live locks */ }
+    this._wooliesSubbing = false;
+  }
+  _wooliesLoad(force) {
+    const keys = this._listDescriptors().map((d) => d.key).filter((k) => this._wooliesOn(k));
+    if (!keys.length) return;
+    this._wooliesPx = this._wooliesPx || {};
+    this._wooliesSubscribe();
+    const names = [...new Set([].concat(...keys.map((k) => this._activeItems(k).map((it) => this._wooliesQty(it).name))).filter(Boolean))];
+    // prices change (specials start and end), so everything is asked again every half hour
+    if (!force && Date.now() - (this._wooliesFull || 0) > 30 * 60000) force = true;
+    if (force) this._wooliesFull = Date.now();
+    const need = force ? names : names.filter((n) => !this._wooliesPx[n.toLowerCase()]);
+    if (!need.length) return;
+    clearTimeout(this._wooliesT);
+    this._wooliesT = setTimeout(async () => {
+      try {
+        const r = await this._hass.connection.sendMessagePromise({ type: "woolies/prices", items: need.slice(0, 80) });
+        ((r && r.prices) || []).forEach((p) => { this._wooliesPx[String(p.item).toLowerCase()] = p; });
+      } catch (e) { /* Woolworths didn't answer: no prices, the list still works */ }
+      this._render();
+    }, 300);
+  }
+  async _wooliesLock(name) {
+    try {
+      const r = await this._hass.connection.sendMessagePromise({ type: "woolies/lock", item: name.toLowerCase(), on: true });
+      if (r && r.ok === false) return r.by || "Someone";
+    } catch (e) { /* no locks in this woolies */ }
+    this._wooliesMine = name.toLowerCase();
+    clearInterval(this._wooliesHb);
+    this._wooliesHb = setInterval(() => {
+      if (this._wooliesMine) this._hass.connection.sendMessagePromise({ type: "woolies/lock", item: this._wooliesMine, on: true }).catch(() => {});
+    }, 30000);
+    return null;
+  }
+  _wooliesRelease() {
+    clearInterval(this._wooliesHb);
+    if (!this._wooliesMine || !this._hass) return;
+    const k = this._wooliesMine;
+    this._wooliesMine = null;
+    this._hass.connection.sendMessagePromise({ type: "woolies/lock", item: k, on: false }).catch(() => {});
+  }
+  async _wooliesOpenPicker(key, uid) {
+    const item = this._itemsFor(key).find((it) => it.uid === uid);
+    if (!item) return;
+    const q = this._wooliesQty(item);
+    const by = await this._wooliesLock(q.name);
+    if (by) { this._wooliesState = this._wooliesState || { locks: {} }; this._render(); return; }
+    const term = q.name.replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+    this._wooliesPick = { key, uid, name: q.name, qty: q.qty, term, page: 1, results: [], loading: true };
+    const overlay = this._root.querySelector(".woolies-modal");
+    overlay.classList.add("open");
+    this._wooliesRenderPicker();
+    this._wooliesSearch(term);
+  }
+  _wooliesClosePicker() {
+    this._wooliesRelease();
+    this._wooliesPick = null;
+    const overlay = this._root && this._root.querySelector(".woolies-modal");
+    if (overlay) overlay.classList.remove("open");
+    this._render();
+  }
+  async _wooliesSearch(term, more) {
+    const k = this._wooliesPick;
+    if (!k) return;
+    if (!more) { k.term = term; k.page = 1; k.results = []; k.loading = true; k.err = null; } else { k.moreLoading = true; }
+    this._wooliesRenderPicker();
+    try {
+      const r = await this._hass.connection.sendMessagePromise({ type: "woolies/search", term: k.term, page: more ? k.page + 1 : 1 });
+      const got = (r && r.products) || [];
+      const add = got.filter((p) => !k.results.some((x) => x.stockcode === p.stockcode));
+      if (more) k.page += 1;
+      k.results = k.results.concat(add);
+      k.more = got.length >= 30 && add.length > 0;
+    } catch (e) { k.err = (e && e.message) || this._t("todo.woolies.search_failed", "Woolworths didn't answer. Try again in a bit."); k.more = false; }
+    k.loading = false; k.moreLoading = false;
+    if (this._wooliesPick === k) this._wooliesRenderPicker();
+  }
+  _wooliesRenderPicker() {
+    const k = this._wooliesPick;
+    const box = this._root.querySelector(".woolies-modal .modal-box");
+    if (!k || !box) return;
+    const cur = (this._wooliesPx || {})[k.name.toLowerCase()];
+    const curCode = cur && cur.picked && cur.product ? cur.product.stockcode : null;
+    const rows = k.results.map((p) => `
+      <button type="button" class="woolies-prod${p.stockcode === curCode ? " on" : ""}" data-code="${this._escAttr(p.stockcode)}">
+        ${p.image ? `<img src="${this._escAttr(p.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">` : `<span class="woolies-noimg"></span>`}
+        <span class="woolies-pn">${this._esc(p.name)}${p.special ? ` <span class="woolies-badge">${this._esc(this._t("todo.woolies.special", "Special"))}</span>` : ""}<small>${this._esc(p.cup || "")}${p.available === false ? " · " + this._esc(this._t("todo.woolies.unavailable", "unavailable online")) : ""}</small></span>
+        <span class="woolies-pp">${this._esc(this._wooliesMoney(p.price))}${p.special && p.was && p.was > p.price ? `<s>${this._esc(this._wooliesMoney(p.was))}</s>` : ""}</span>
+      </button>`).join("");
+    const listHtml = k.loading ? `<div class="empty-state">${this._esc(this._t("todo.woolies.searching", "Searching Woolworths..."))}</div>`
+      : k.err ? `<div class="empty-state">&#9888;&#65039; ${this._esc(k.err)}</div>`
+      : rows || `<div class="empty-state">${this._esc(this._t("todo.woolies.none_found", "Nothing found. Try other words."))}</div>`;
+    box.innerHTML = `
+      <button type="button" class="detail-close-btn woolies-close" title="${this._escAttr(this._t("common.close", "Close"))}">&#10005;</button>
+      <h2>${this._esc(k.name)}${k.qty > 1 ? ` <small>&times;${k.qty}</small>` : ""}</h2>
+      <div class="woolies-search"><input type="search" class="woolies-term" value="${this._escAttr(k.term)}" placeholder="${this._escAttr(this._t("todo.woolies.search_ph", "Search Woolworths..."))}"><button type="button" class="save-btn woolies-go">${this._esc(this._t("todo.woolies.search", "Search"))}</button></div>
+      <div class="woolies-results">${listHtml}${!k.loading && k.more ? `<button type="button" class="cancel-btn woolies-more">${this._esc(k.moreLoading ? this._t("todo.woolies.loading", "Loading...") : this._t("todo.woolies.more", "Show more"))}</button>` : ""}</div>
+      <div class="woolies-hint">${this._esc(this._t("todo.woolies.hint", "Tap the product you buy. It's remembered for this item on every screen. Others can't pick for it while you're here."))}</div>
+      ${curCode ? `<div class="modal-actions"><button type="button" class="cancel-btn woolies-forget">${this._esc(this._t("todo.woolies.forget", "Forget my choice"))}</button></div>` : ""}`;
+    const term = box.querySelector(".woolies-term");
+    const go = () => { const v = term.value.trim(); if (v) this._wooliesSearch(v); };
+    box.querySelector(".woolies-go").addEventListener("click", go);
+    term.addEventListener("keydown", (ev) => { if (ev.key === "Enter") go(); });
+    box.querySelector(".woolies-close").addEventListener("click", () => this._wooliesClosePicker());
+    const more = box.querySelector(".woolies-more");
+    if (more) more.addEventListener("click", () => { if (!k.moreLoading) this._wooliesSearch(k.term, true); });
+    box.querySelectorAll(".woolies-prod").forEach((b) => b.addEventListener("click", async () => {
+      const p = k.results.find((x) => String(x.stockcode) === b.dataset.code);
+      if (!p) return;
+      try { await this._hass.connection.sendMessagePromise({ type: "woolies/pick", item: k.name, stockcode: p.stockcode }); } catch (e) { /* kept here anyway */ }
+      this._wooliesPx[k.name.toLowerCase()] = { item: k.name, picked: true, product: p };
+      this._wooliesClosePicker();
+    }));
+    const forget = box.querySelector(".woolies-forget");
+    if (forget) forget.addEventListener("click", async () => {
+      try { await this._hass.connection.sendMessagePromise({ type: "woolies/pick", item: k.name, stockcode: null }); } catch (e) { /* ignore */ }
+      delete this._wooliesPx[k.name.toLowerCase()];
+      this._wooliesClosePicker();
+      this._wooliesLoad();
+    });
+  }
+  // GitHub #49: the description as a smaller, muted line under the name (two lines at most; tap the item for all of it)
+  _itemDescriptionHtml(item) {
+    if (this._config && this._config.hide_descriptions) return "";
+    const note = String(_parseWishlistDescription(item.description || "").note || "").trim();
+    if (!note) return "";
+    const html = window.__fhText ? window.__fhText.descriptionHtml(note) : this._esc(note);
+    return `<div class="todo-item-desc">${html}</div>`;
   }
   // See _itemHtml's own comment.
   _wishlistItemHtml(key, item, completed) {
@@ -2957,17 +3722,24 @@ class FamilyHubTodoCard extends HTMLElement {
     const grocyTag = descriptor.kind === "grocy" ? `<span class="todo-column-source-tag">${this._t("todo.column.grocy_tag", "Grocy")}</span>` : "";
     // Wish Lists: same small tag treatment as the Grocy one above
     const wishlistTag = this._isWishlistList(key) ? `<span class="todo-column-source-tag wishlist-column-tag">${this._t("todo.column.wishlist_tag", "Wish List")}</span>` : "";
+    const shopTag = descriptor.kind !== "grocy" && this._isShoppingList(key) ? `<span class="todo-column-source-tag shopping-column-tag">${this._t("todo.column.shopping_tag", "Shopping")}</span>` : "";
+    const eventTag = descriptor.kind !== "grocy" && (this._listTypes || {})[descriptor.entity] === "event" ? `<span class="todo-column-source-tag event-column-tag">${this._t("todo.column.event_tag", "Event")}</span>` : "";
     return `
       <div class="todo-column" data-list-key="${this._escAttr(key)}">
         <div class="todo-column-header" style="border-top-color:${color}">
           <span class="todo-column-title" data-list-key="${this._escAttr(key)}">${this._esc(this._listName(descriptor))}</span>
           ${grocyTag}
           ${wishlistTag}
+          ${shopTag}
+          ${eventTag}
           <span class="todo-column-count">${active.length}</span>
+          ${this._slMenuBtnHtml(key)}
           ${this._fullScreenBtnHtml(key)}
         </div>
+        ${this._slToolsHtml(key)}
         <div class="todo-column-items" data-list-key="${this._escAttr(key)}">${itemsHtml}</div>
         ${linkedHtml}
+        ${this._wooliesTotalHtml(key, active)}
         ${this._completedAccordionHtml(key)}
       </div>
     `;
@@ -3192,6 +3964,8 @@ class FamilyHubTodoCard extends HTMLElement {
       <div class="modal-overlay putaway-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay item-detail-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay tie-reward-modal"><div class="modal-box"></div></div>
+      <div class="modal-overlay woolies-modal"><div class="modal-box"></div></div>
+      <div class="modal-overlay saved-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay kiosk-login-overlay">
         <div class="modal-box kiosk-login-box">
           <button type="button" class="detail-close-btn kiosk-login-close" data-i18n-title="common.close" title="Close">&#10005;</button>
@@ -3290,6 +4064,36 @@ class FamilyHubTodoCard extends HTMLElement {
     const putawayBtn = e.target.closest(".todo-putaway-btn");
     if (putawayBtn) {
       this._openPutAwayModal(putawayBtn.dataset.listKey, putawayBtn.dataset.uid);
+      return;
+    }
+    const moreBtn = e.target.closest(".sl-more");
+    if (moreBtn) {
+      e.stopPropagation();
+      this._slMenuKey = this._slMenuKey === moreBtn.dataset.listKey ? null : moreBtn.dataset.listKey;
+      this._render();
+      return;
+    }
+    const slBtn = e.target.closest(".sl-tool");
+    if (slBtn) {
+      e.stopPropagation();
+      this._slMenuKey = null;
+      this._render();
+      this._slToolClick(slBtn);
+      return;
+    }
+    // a tap anywhere else closes the ⋯ menu
+    if (this._slMenuKey && !e.target.closest(".sl-menu")) { this._slMenuKey = null; this._render(); }
+    const qtyBtn = e.target.closest(".todo-qty-btn");
+    if (qtyBtn) {
+      e.stopPropagation();
+      const it = this._itemsFor(qtyBtn.dataset.listKey).find((x) => x.uid === qtyBtn.dataset.uid);
+      if (it) this._setQty(qtyBtn.dataset.listKey, qtyBtn.dataset.uid, this._qtyOf(qtyBtn.dataset.listKey, it).qty + Number(qtyBtn.dataset.d));
+      return;
+    }
+    const pxBtn = e.target.closest(".woolies-px");
+    if (pxBtn) {
+      e.stopPropagation();
+      if (!pxBtn.classList.contains("lock")) this._wooliesOpenPicker(pxBtn.dataset.listKey, pxBtn.dataset.uid);
       return;
     }
     const deleteBtn = e.target.closest(".todo-delete-btn");
@@ -3541,6 +4345,7 @@ class FamilyHubTodoCard extends HTMLElement {
     panel.innerHTML = `
       <label>${this._t("todo.add_item.list_label", "List")}<select class="f-list">${listOptions}</select></label>
       <label>${this._t("todo.add_item.summary_label", "What do you need to do/get?")}<input data-fh-placeholder="text.e_g_milk" type="text" class="f-summary" placeholder="${__fhT("text.e_g_milk", "e.g. Milk", null, "h")}" autofocus></label>
+      <label class="f-desc-label">${this._t("todo.add_item.description_label", "Description (optional)")}<textarea class="f-desc" rows="2" placeholder="${this._escAttr(this._t("todo.add_item.description_placeholder", "e.g. 2 x 500 g"))}"></textarea></label>
       <label class="f-wishlist-link-label">${this._t("todo.add_item.link_label", "Link (optional)")}<input type="url" class="f-wishlist-link" placeholder="https://…"></label>
       <label class="f-wishlist-image-label">${this._t("todo.add_item.image_label", "Image URL (optional)")}<input type="url" class="f-wishlist-image" placeholder="https://…"></label>
       <div class="f-wishlist-image-controls-wrap wishlist-image-controls">
@@ -3559,6 +4364,7 @@ class FamilyHubTodoCard extends HTMLElement {
     if (this._dragState && this._dragState.sourceKey) listSelect.value = this._dragState.sourceKey;
     else if (this._fullKey) listSelect.value = this._fullKey;
     const dueLabel = panel.querySelector(".f-due-label");
+    const descLabel = panel.querySelector(".f-desc-label");
     const wishlistLinkLabel = panel.querySelector(".f-wishlist-link-label");
     const wishlistImageLabel = panel.querySelector(".f-wishlist-image-label");
     const wishlistImageControlsWrap = panel.querySelector(".f-wishlist-image-controls-wrap");
@@ -3568,6 +4374,8 @@ class FamilyHubTodoCard extends HTMLElement {
       const key = selected && selected.value;
       const isGrocy = !!(selected && selected.dataset.kind === "grocy");
       dueLabel.hidden = isGrocy || !(key && this._todoEntitySupportsDueDate(key));
+      // GitHub #49: only lists whose integration takes a description on an item (SET_DESCRIPTION_ON_ITEM)
+      descLabel.hidden = isGrocy || !(key && this._todoEntitySupportsDescription(key));
       const showWishlistFields = !isGrocy && key && this._isWishlistList(key) && this._todoEntitySupportsDescription(key);
       wishlistLinkLabel.hidden = !showWishlistFields;
       wishlistImageLabel.hidden = !showWishlistFields;
@@ -3597,7 +4405,8 @@ class FamilyHubTodoCard extends HTMLElement {
         link: panel.querySelector(".f-wishlist-link").value.trim(),
         image: panel.querySelector(".f-wishlist-image").value.trim(),
       };
-      this._addItem(listKey, summary, due || null, wishlistExtra);
+      const note = descLabel.hidden ? "" : panel.querySelector(".f-desc").value.trim();
+      this._addItem(listKey, summary, due || null, wishlistExtra, note);
       overlay.classList.remove("open");
     };
     panel.querySelector(".cancel-btn").addEventListener("click", () => overlay.classList.remove("open"));
@@ -3608,49 +4417,19 @@ class FamilyHubTodoCard extends HTMLElement {
   }
   // List selection - the household ticks which todo.* entities and which specific Grocy shopping lists to show
   _renderListsTab(panel, overlay) {
-    const todoEntityIds = Object.keys((this._hass && this._hass.states) || {})
-      .filter((id) => id.startsWith("todo."))
-      .sort((a, b) => this._todoEntityLabel(a).localeCompare(this._todoEntityLabel(b)));
-    const selectedEntities = new Set(this._selectedTodoEntities());
-    const todoRowsHtml = todoEntityIds.length
-      ? todoEntityIds
-          .map(
-            (id) => `
-        <div class="settings-check-row settings-todo-row">
-          <label class="settings-check-row-main">
-            <input type="checkbox" class="settings-todo-check" value="${this._escAttr(id)}" ${selectedEntities.has(id) ? "checked" : ""}>
-            <span>${this._esc(this._todoEntityLabel(id))}</span>
-          </label>
-          <label class="settings-wishlist-check-wrap" title="${this._escAttr(this._t("todo.lists_tab.wishlist_check_title", "Show this list as a wish list - image, link and description per item, with claiming."))}">
-            <input type="checkbox" class="settings-wishlist-check" value="${this._escAttr(id)}" ${this._isWishlistList(id) ? "checked" : ""}>
-            <span>${this._t("todo.lists_tab.wishlist_label", "Wish list")}</span>
-          </label>
-        </div>`
-          )
-          .join("")
-      : `<div class="empty-state">${this._t("todo.lists_tab.no_todo_lists", "No to-do lists found on this Home Assistant instance yet.")}</div>`;
-
+    // 2026.11.3.19: search, then groups by type (Shopping, Wish lists, Event lists, Other, Grocy, All lists). Every
+    // list can be marked as a type here - a list another integration made (Bring!, OurGroceries...) included.
+    const todoIds = Object.keys((this._hass && this._hass.states) || {}).filter((id) => id.startsWith("todo."));
     const grocySelected = this._grocySelectedListIds();
-    let grocySectionHtml;
-    if (this._grocyConfigured === false) {
-      grocySectionHtml = `<div class="empty-state">${this._t("todo.lists_tab.grocy_not_set_up", "Grocy isn't set up in Family Hub yet - add it under Settings &rarr; Devices &amp; Services &rarr; Family Hub &rarr; Configure &rarr; Grocy to show its shopping lists here.")}</div>`;
-    } else if (this._grocyConfigured === undefined) {
-      grocySectionHtml = `<div class="settings-loading">${this._t("todo.lists_tab.loading", "Loading…")}</div>`;
-    } else if (!(this._grocyLists || []).length) {
-      grocySectionHtml = `<div class="empty-state">${this._t("todo.lists_tab.no_grocy_lists", "No Grocy shopping lists found yet.")}</div>`;
-    } else {
-      grocySectionHtml = this._grocyLists
-        .map((l) => {
-          const checked = grocySelected === null || grocySelected.includes(l.id);
-          return `
-        <label class="settings-check-row">
-          <input type="checkbox" class="settings-grocy-check" value="${l.id}" ${checked ? "checked" : ""}>
-          <span>${this._esc(l.name)}</span>
-        </label>`;
-        })
-        .join("");
-    }
-
+    this._ltDraft = {
+      checked: new Set(this._selectedTodoEntities()),
+      grocy: new Set((this._grocyLists || []).filter((l) => grocySelected === null || grocySelected.includes(l.id)).map((l) => l.id)),
+      types: {},
+      q: "",
+      open: null,
+    };
+    todoIds.forEach((id) => { this._ltDraft.types[id] = this._listTypeOf(id, this._todoEntityLabel(id)); });
+    this._ltTodoIds = todoIds.sort((x, y) => this._todoEntityLabel(x).localeCompare(this._todoEntityLabel(y)));
     const currentRows = this._boardRows();
     const layoutBtnsHtml = Array.from({ length: TODO_CARD_MAX_BOARD_ROWS }, (_, i) => i + 1)
       .map(
@@ -3660,13 +4439,9 @@ class FamilyHubTodoCard extends HTMLElement {
       .join("");
 
     panel.innerHTML = `
-      <div class="settings-section">
-        <div class="settings-section-title">${this._t("todo.lists_tab.todo_lists_heading", "To-Do Lists")}</div>
-        <div class="settings-check-list">${todoRowsHtml}</div>
-      </div>
-      <div class="settings-section">
-        <div class="settings-section-title">${this._t("todo.lists_tab.grocy_lists_heading", "Grocy Shopping Lists")}</div>
-        <div class="settings-check-list">${grocySectionHtml}</div>
+      <div class="settings-section lt-section">
+        <input type="search" class="lt-search" placeholder="${this._escAttr(this._t("todo.lists_tab.search_ph", "Search all lists"))}">
+        <div class="lt-area"></div>
       </div>
       <div class="settings-section layout-section">
         <div class="settings-section-title">${this._t("todo.lists_tab.layout_heading", "Layout")}</div>
@@ -3711,6 +4486,95 @@ class FamilyHubTodoCard extends HTMLElement {
     syncLayoutUi();
     panel.querySelector(".lists-cancel-btn").addEventListener("click", () => overlay.classList.remove("open"));
     panel.querySelector(".lists-save-btn").addEventListener("click", () => this._saveListsTab(panel, overlay));
+    const search = panel.querySelector(".lt-search");
+    search.addEventListener("input", () => { this._ltDraft.q = search.value; this._ltRenderArea(panel); });
+    const area = panel.querySelector(".lt-area");
+    area.addEventListener("change", (e) => {
+      const el = e.target;
+      if (el.classList.contains("settings-todo-check")) {
+        if (el.checked) this._ltDraft.checked.add(el.value); else this._ltDraft.checked.delete(el.value);
+      } else if (el.classList.contains("settings-grocy-check")) {
+        const id = parseInt(el.value, 10);
+        if (el.checked) this._ltDraft.grocy.add(id); else this._ltDraft.grocy.delete(id);
+      } else if (el.classList.contains("lt-type")) {
+        this._ltDraft.types[el.dataset.entity] = el.value;
+      } else return;
+      this._ltRenderArea(panel);
+    });
+    area.addEventListener("toggle", (e) => {
+      const d = e.target;
+      if (!d.dataset || !d.dataset.group) return;
+      if (!this._ltDraft.open) this._ltDraft.open = new Set();
+      if (d.open) this._ltDraft.open.add(d.dataset.group); else this._ltDraft.open.delete(d.dataset.group);
+    }, true);
+    this._ltRenderArea(panel);
+  }
+  _ltTypeLabel(t) {
+    return t === "wish" ? this._t("todo.lists_tab.type_wish", "Wish list")
+      : t === "shopping" ? this._t("todo.lists_tab.type_shopping", "Shopping")
+      : t === "event" ? this._t("todo.lists_tab.type_event", "Event")
+      : t === "grocy" ? "Grocy" : this._t("todo.lists_tab.type_other", "Other");
+  }
+  _ltTodoRow(id) {
+    const d = this._ltDraft, t = d.types[id] || "other";
+    const opts = ["other", "shopping", "wish", "event"].map((v) => `<option value="${v}" ${v === t ? "selected" : ""}>${this._esc(this._ltTypeLabel(v))}</option>`).join("");
+    return `<div class="settings-check-row settings-todo-row lt-row">
+        <label class="settings-check-row-main">
+          <input type="checkbox" class="settings-todo-check" value="${this._escAttr(id)}" ${d.checked.has(id) ? "checked" : ""}>
+          <span>${this._esc(this._todoEntityLabel(id))}<small class="lt-id">${this._esc(id)}</small></span>
+        </label>
+        <select class="lt-type" data-entity="${this._escAttr(id)}" title="${this._escAttr(this._t("todo.lists_tab.type_title", "What kind of list this is, on every screen"))}">${opts}</select>
+      </div>`;
+  }
+  _ltGrocyRow(l) {
+    return `<label class="settings-check-row lt-row">
+        <input type="checkbox" class="settings-grocy-check" value="${l.id}" ${this._ltDraft.grocy.has(l.id) ? "checked" : ""}>
+        <span>${this._esc(l.name)}</span><span class="lt-chip">Grocy</span>
+      </label>`;
+  }
+  _ltRenderArea(panel) {
+    const area = panel.querySelector(".lt-area");
+    if (!area) return;
+    const d = this._ltDraft;
+    const q = d.q.trim().toLowerCase();
+    const ids = this._ltTodoIds || [];
+    const grocy = this._grocyLists || [];
+    const match = (txt) => !q || String(txt).toLowerCase().includes(q);
+    if (q) {
+      const rows = ids.filter((id) => match(this._todoEntityLabel(id) + " " + id)).map((id) => this._ltTodoRow(id))
+        .concat(grocy.filter((l) => match(l.name + " grocy")).map((l) => this._ltGrocyRow(l)));
+      area.innerHTML = `<div class="settings-check-list">${rows.join("") || `<div class="empty-state">${this._esc(this._t("todo.lists_tab.search_none", "No lists match."))}</div>`}</div>`;
+      return;
+    }
+    const groups = [
+      ["shopping", this._t("todo.lists_tab.group_shopping", "Shopping lists"), ids.filter((id) => d.types[id] === "shopping")],
+      ["wish", this._t("todo.lists_tab.group_wish", "Wish lists"), ids.filter((id) => d.types[id] === "wish")],
+      ["event", this._t("todo.lists_tab.group_event", "Event lists"), ids.filter((id) => d.types[id] === "event")],
+      ["other", this._t("todo.lists_tab.group_other", "Other lists"), ids.filter((id) => !["shopping", "wish", "event"].includes(d.types[id]))],
+      ["grocy", this._t("todo.lists_tab.group_grocy", "Grocy lists"), null],
+      ["all", this._t("todo.lists_tab.group_all", "All lists"), ids],
+    ];
+    // first time: open the groups that have a list on this card
+    if (!d.open) {
+      d.open = new Set(groups.filter(([g, , arr]) => g !== "all" && (g === "grocy" ? grocy.some((l) => d.grocy.has(l.id)) : arr.some((id) => d.checked.has(id)))).map(([g]) => g));
+    }
+    area.innerHTML = groups.map(([g, title, arr]) => {
+      let body, total, on;
+      if (g === "grocy") {
+        total = grocy.length; on = grocy.filter((l) => d.grocy.has(l.id)).length;
+        body = this._grocyConfigured === false
+          ? `<div class="empty-state">${this._t("todo.lists_tab.grocy_not_set_up", "Grocy isn't set up in Family Hub yet - add it under Settings &rarr; Devices &amp; Services &rarr; Family Hub &rarr; Configure &rarr; Grocy to show its shopping lists here.")}</div>`
+          : this._grocyConfigured === undefined ? `<div class="settings-loading">${this._t("todo.lists_tab.loading", "Loading…")}</div>`
+          : grocy.map((l) => this._ltGrocyRow(l)).join("") || `<div class="empty-state">${this._t("todo.lists_tab.no_grocy_lists", "No Grocy shopping lists found yet.")}</div>`;
+        if (g === "grocy" && this._grocyConfigured === false && !d.open.has("grocy")) return "";
+      } else {
+        total = arr.length; on = arr.filter((id) => d.checked.has(id)).length;
+        body = arr.map((id) => this._ltTodoRow(id)).join("") || `<div class="empty-state lt-empty">${this._esc(this._t("todo.lists_tab.group_empty", "None yet. Pick a type for any list to put it here."))}</div>`;
+        if (g === "all") body += grocy.map((l) => this._ltGrocyRow(l)).join("");
+        if (g === "all") { total += grocy.length; on += grocy.filter((l) => d.grocy.has(l.id)).length; }
+      }
+      return `<details class="lt-group" data-group="${g}" ${d.open.has(g) ? "open" : ""}><summary><span class="lt-title">${this._esc(title)}</span><span class="lt-count">${this._esc(this._t("todo.lists_tab.on_card", "%n% of %m% on this card", { n: on, m: total }))}</span></summary><div class="settings-check-list">${body}</div></details>`;
+    }).join("");
   }
   // Describes the chosen layout in terms of the lists actually selected right now ("6 lists across 2 rows - 3 per row")
   _fitScreenHintText(rows) {
@@ -3747,10 +4611,13 @@ class FamilyHubTodoCard extends HTMLElement {
   }
   // Persists straight to the backend (family_hub/ set_todo_card_config) rather than through setConfig + a config-changed event
   async _saveListsTab(panel, overlay) {
-    const entities = Array.from(panel.querySelectorAll(".settings-todo-check:checked")).map((el) => el.value);
+    const draft = this._ltDraft;
+    const entities = draft ? (this._ltTodoIds || []).filter((id) => draft.checked.has(id)).concat(Array.from(draft.checked).filter((id) => !(this._ltTodoIds || []).includes(id)))
+      : Array.from(panel.querySelectorAll(".settings-todo-check:checked")).map((el) => el.value);
     // Only meaningful when the Grocy section actually rendered checkboxes (Grocy configured and at least one list exists)
     const grocyCheckboxes = panel.querySelectorAll(".settings-grocy-check");
-    const grocyListIds = grocyCheckboxes.length
+    const grocyListIds = draft && (this._grocyLists || []).length ? (this._grocyLists || []).map((l) => l.id).filter((id) => draft.grocy.has(id))
+      : grocyCheckboxes.length
       ? Array.from(grocyCheckboxes)
           .filter((el) => el.checked)
           .map((el) => parseInt(el.value, 10))
@@ -3758,12 +4625,15 @@ class FamilyHubTodoCard extends HTMLElement {
     // board layout, saved through the very same store as the list selection (and in the same round trip)
     const rows = Math.max(1, Math.min(TODO_CARD_MAX_BOARD_ROWS, this._listsTabRowsDraft || 1));
     // Wish Lists - only the entities whose checkbox actually CHANGED get a family_hub/set_wishlist_flag call
-    const wishlistChecked = new Set(Array.from(panel.querySelectorAll(".settings-wishlist-check:checked")).map((el) => el.value));
+    // 2026.11.3.19: the type picker - Wish list keeps its own flag, the rest are list types
     const wishlistChanges = [];
-    panel.querySelectorAll(".settings-wishlist-check").forEach((el) => {
-      const id = el.value;
-      const isWishlist = wishlistChecked.has(id);
-      if (isWishlist !== this._isWishlistList(id)) wishlistChanges.push({ entity_id: id, is_wishlist: isWishlist });
+    const typeChanges = [];
+    Object.keys((draft && draft.types) || {}).forEach((id) => {
+      const want = draft.types[id];
+      const was = this._listTypeOf(id, this._todoEntityLabel(id));
+      if (want === was) return;
+      if ((want === "wish") !== this._isWishlistList(id)) wishlistChanges.push({ entity_id: id, is_wishlist: want === "wish" });
+      if (want !== "wish") typeChanges.push({ entity_id: id, list_type: want });
     });
     wishlistChanges.forEach(({ entity_id, is_wishlist }) => {
       if (is_wishlist) {
@@ -3772,6 +4642,9 @@ class FamilyHubTodoCard extends HTMLElement {
         delete this._wishlistConfig[entity_id];
       }
     });
+    this._listTypes = this._listTypes || {};
+    this._shopTypes = this._shopTypes || {};
+    typeChanges.forEach((c) => { this._listTypes[c.entity_id] = c.list_type; this._shopTypes[c.entity_id] = c.list_type === "shopping"; });
     const fitToScreen = !!this._listsTabFitScreenDraft;
     if (rows !== this._backendBoardRows) this._backendRowHeights = null;
     this._backendEntities = entities;
@@ -3797,6 +4670,8 @@ class FamilyHubTodoCard extends HTMLElement {
       )
     );
     if (wishlistChanges.length) await this._fetchWishlistConfig();
+    await Promise.all(typeChanges.map((c) => this._hass.connection.sendMessagePromise({ type: "family_hub/list_types/set", entity_id: c.entity_id, list_type: c.list_type }).catch(() => {})));
+    if (typeChanges.length) await this._fetchListTypes();
     this._fetchAllLists();
   }
 
@@ -4195,6 +5070,23 @@ class FamilyHubTodoCard extends HTMLElement {
          tag's, so the two are never confused at a glance when a board has
          both kinds of tagged column. */
       .wishlist-column-tag { background: var(--fc-accent3); }
+      .shopping-column-tag { background: #2f7d4f; }
+      .event-column-tag { background: #3b6ea8; }
+      .modal-box .lt-search { width: 100%; margin-top: 0; box-sizing: border-box; font: inherit; font-size: 15px; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(0,0,0,.18); background: var(--fc-surface, #fff); color: inherit; margin-bottom: 10px; }
+      .lt-group { border-radius: 12px; background: var(--fc-surface, rgba(0,0,0,.03)); margin-bottom: 8px; }
+      .lt-group > summary { display: flex; align-items: center; gap: 8px; padding: 10px 12px; cursor: pointer; font-weight: 700; list-style: none; }
+      .lt-group > summary::-webkit-details-marker { display: none; }
+      .lt-group > summary::before { content: "▸"; font-size: 12px; opacity: .6; transition: transform .15s; }
+      .lt-group[open] > summary::before { transform: rotate(90deg); }
+      .lt-count { margin-left: auto; font-size: 12px; font-weight: 600; opacity: .6; }
+      .lt-group .settings-check-list { padding: 0 8px 8px; }
+      .lt-row { align-items: center; }
+      .lt-row .settings-check-row-main span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+      .lt-id { display: block; font-size: 11px; opacity: .5; font-weight: 400; }
+      .modal-box .lt-type { width: auto; max-width: 42%; margin: 0; font: inherit; font-size: 12px; font-weight: 700; padding: 4px 6px; border-radius: 8px; border: 1px solid rgba(0,0,0,.18); background: var(--fc-surface, #fff); color: inherit; flex: 0 0 auto; }
+      label.lt-row > span:not(.lt-chip) { flex: 1 1 auto; }
+      .lt-chip { margin-left: auto; flex: 0 0 auto; font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 99px; background: #2c5e45; color: #fff; }
+      .lt-empty { font-size: 13px; }
       .todo-column-count { flex: 0 0 auto; background: var(--fc-surface-alt); color: var(--fc-accent2); border-radius: 8px; padding: 1px 7px; font-size: 11px; font-weight: 700; }
       .todo-column-items { display: flex; flex-direction: column; gap: 6px; min-height: 40px; border-radius: 8px; transition: background-color 0.1s ease; }
       .todo-column-items.drag-over { background: var(--fc-surface-alt); outline: 2px dashed var(--fc-accent); outline-offset: 2px; }
@@ -4208,6 +5100,69 @@ class FamilyHubTodoCard extends HTMLElement {
       .todo-check { flex: 0 0 auto; width: 18px; height: 18px; cursor: pointer; accent-color: var(--fc-accent); }
       .todo-item-text { flex: 1 1 auto; min-width: 0; }
       .todo-item-summary { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+      .todo-qty { display: flex; align-items: center; flex: none; align-self: center; background: var(--fc-surface-alt, rgba(0,0,0,.05)); border-radius: 10px; }
+      .todo-qty-btn { border: none; background: none; width: 28px; height: 30px; font: inherit; font-size: 17px; font-weight: 800; color: var(--fc-accent, #6a5ae0); cursor: pointer; padding: 0; }
+      .todo-qty-btn:disabled { opacity: .3; cursor: default; }
+      .todo-qty span { min-width: 22px; text-align: center; font-size: 13px; font-weight: 800; }
+      .woolies-px { flex: none; border: none; cursor: pointer; border-radius: 10px; padding: 3px 8px; font: inherit; font-size: 12px; font-weight: 800; background: rgba(22,163,74,.12); color: #15803d; white-space: nowrap; align-self: center; }
+      .woolies-px.none { background: rgba(0,0,0,.06); color: var(--fc-text-secondary, #888); font-weight: 600; }
+      .woolies-px.sp { background: #fee2e2; color: #b91c1c; }
+      .woolies-px.lock { background: #fef3c7; color: #92400e; cursor: default; }
+      .woolies-thumb { flex: none; display: inline-flex; align-self: center; }
+      .woolies-thumb img { width: 30px; height: 30px; border-radius: 6px; object-fit: contain; background: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.08); }
+      .todo-column { position: relative; }
+      .sl-more { border: none; background: none; color: var(--fc-text-secondary); font-size: 18px; font-weight: 800; line-height: 1; padding: 0 6px 4px; border-radius: 8px; cursor: pointer; }
+      .sl-more.on { background: var(--fc-surface-alt, rgba(0,0,0,.08)); color: var(--fc-text); }
+      .sl-menu { position: absolute; z-index: 5; top: 40px; right: 8px; min-width: 190px; display: flex; flex-direction: column; padding: 6px; border-radius: 12px; background: var(--fc-surface, #fff); box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+      .sl-tool { display: flex; align-items: center; gap: 10px; border: none; background: none; text-align: left; border-radius: 8px; padding: 9px 10px; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; color: var(--fc-text, #3d3529); }
+      .sl-tool:hover { background: var(--fc-surface-alt, rgba(0,0,0,.06)); }
+      .sl-tool.red { color: #b42318; }
+      .sl-ico { width: 20px; text-align: center; }
+      .sl-sep { height: 1px; margin: 4px 6px; background: rgba(0,0,0,.1); }
+      .saved-modal .modal-box { max-width: 520px; }
+      .sl-cards { display: flex; flex-direction: column; gap: 10px; max-height: 55vh; overflow: auto; }
+      .sl-card { border-radius: 12px; padding: 10px 12px; background: var(--fc-surface, rgba(0,0,0,.04)); }
+      .sl-hd { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 16px; }
+      .sl-mv button { border: none; background: none; cursor: pointer; font-size: 13px; padding: 2px 6px; color: inherit; }
+      .sl-mv button[disabled] { opacity: .3; cursor: default; }
+      .sl-sub { font-size: 12.5px; opacity: .7; margin: 3px 0 8px; }
+      .sl-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+      .sl-acts button { border: none; border-radius: 10px; font-weight: 700; cursor: pointer; }
+      .sl-acts button, .saved-modal .modal-actions button { font-size: 13px; padding: 7px 12px; }
+      .sl-acts .cancel-btn { background: var(--fc-surface-alt, rgba(0,0,0,.07)); }
+      .sl-label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 700; margin-bottom: 10px; }
+      .sl-label input, .sl-label textarea { font: inherit; font-weight: 400; font-size: 15px; padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(0,0,0,.2); background: var(--fc-surface, #fff); color: inherit; }
+      .sl-err { color: #b42318; font-size: 13px; margin-bottom: 6px; }
+      .sl-text { font-size: 14px; line-height: 1.4; }
+      .save-btn.danger, .cancel-btn.red { background: #b42318; color: #fff; }
+      .sl-prog { height: 8px; border-radius: 99px; background: rgba(0,0,0,.08); overflow: hidden; }
+      .sl-prog i { display: block; height: 100%; background: #16a34a; transition: width .25s; }
+      .sl-rows { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow: auto; }
+      .sl-row { display: flex; align-items: center; gap: 10px; border: none; text-align: left; font: inherit; font-size: 15px; padding: 9px 10px; border-radius: 10px; background: var(--fc-surface, rgba(0,0,0,.04)); color: inherit; cursor: pointer; }
+      .sl-row.on .sl-nm { text-decoration: line-through; opacity: .55; }
+      .sl-ck { width: 22px; height: 22px; flex: none; border-radius: 6px; border: 2px solid currentColor; display: flex; align-items: center; justify-content: center; font-weight: 800; opacity: .8; }
+      .sl-row.on .sl-ck { background: #16a34a; border-color: #16a34a; color: #fff; }
+      .sl-toast { min-height: 18px; margin-top: 8px; text-align: center; font-size: 13px; font-weight: 700; color: #16a34a; }
+      .woolies-total { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 6px 0 2px; padding: 8px 10px; border-radius: 10px; background: var(--fc-surface, rgba(255,255,255,.8)); font-size: 13px; }
+      .woolies-total small { display: block; color: var(--fc-text-secondary, #888); font-size: 11px; }
+      .woolies-total b { font-size: 16px; }
+      .woolies-search { display: flex; gap: 8px; margin: 8px 0; }
+      .woolies-search .woolies-go { border: none; border-radius: 10px; padding: 8px 14px; font: inherit; font-weight: 700; cursor: pointer; }
+      .woolies-hint { font-size: 12px; color: var(--fc-text-secondary, #888); margin: 8px 2px 0; line-height: 1.35; }
+      .woolies-results .woolies-more { align-self: center; margin-top: 4px; }
+      .woolies-search input { flex: 1; min-width: 0; font: inherit; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--fc-border, #ddd); background: var(--fc-surface, #fff); color: inherit; }
+      .woolies-results { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow-y: auto; }
+      .woolies-prod { display: flex; align-items: center; gap: 10px; text-align: left; font: inherit; color: inherit; background: var(--fc-surface, #fff); border: 2px solid transparent; border-radius: 12px; padding: 6px 8px; cursor: pointer; }
+      .woolies-prod.on { border-color: #16a34a; }
+      .woolies-prod img, .woolies-noimg { width: 44px; height: 44px; object-fit: contain; border-radius: 8px; background: #fff; flex: none; }
+      .woolies-pn { flex: 1; min-width: 0; font-size: 13px; }
+      .woolies-pn small { display: block; color: var(--fc-text-secondary, #888); font-size: 11px; margin-top: 2px; }
+      .woolies-pp { font-weight: 800; white-space: nowrap; text-align: right; }
+      .woolies-pp s { display: block; font-weight: 400; font-size: 11px; color: var(--fc-text-secondary, #888); }
+      .woolies-badge { display: inline-block; background: #ef4444; color: #fff; font-size: 10px; font-weight: 800; border-radius: 6px; padding: 1px 5px; vertical-align: middle; }
+      .todo-item-desc { font-size: 12px; color: var(--fc-text-secondary, #666); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin-top: 1px; }
+      .todo-item-desc a.fh-link { color: inherit; text-decoration: underline; }
+      .todo-item.completed .todo-item-desc { opacity: 0.6; }
       .todo-item.completed .todo-item-summary { text-decoration: line-through; }
       .todo-item-due { font-size: 10px; color: var(--fc-text-secondary); margin-top: 1px; }
       .todo-delete-btn { flex: 0 0 auto; border: none; background: transparent; color: var(--fc-text-secondary); font-size: 12px; cursor: pointer; padding: 2px 4px; border-radius: 6px; }
@@ -4309,6 +5264,8 @@ class FamilyHubTodoCard extends HTMLElement {
       /* Upload a photo - the Add/item detail modals' Upload
          photo control, see _wireWishlistImageUpload. */
       .wishlist-image-controls { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+      /* an ordinary list's Add dialog had "Upload photo..." showing (display:flex beat [hidden]) though nothing used the photo */
+      .wishlist-image-controls[hidden] { display: none; }
       .wishlist-upload-btn { display: inline-flex; align-items: center; margin: 0; border: 2px dashed var(--fc-border, rgba(0,0,0,0.2)); border-radius: 10px; padding: 6px 12px; font-size: 12px; font-weight: 700; color: var(--fc-text-secondary); cursor: pointer; }
       .wishlist-upload-btn:hover { border-color: var(--fc-accent); color: var(--fc-accent); }
       .wishlist-image-preview { width: 44px; height: 44px; border-radius: 8px; object-fit: cover; background: var(--fc-surface-alt); }
@@ -4412,6 +5369,12 @@ class FamilyHubTodoCardEditor extends HTMLElement {
       theme_override: (typeof this._config.theme_override === "string") ? this._config.theme_override : "",
       kid_view: !!this._config.kid_view,
       hide_prices: !!this._config.hide_prices,
+      hide_descriptions: !!this._config.hide_descriptions,
+      ...(this._config.woolies_lists ? { woolies_lists: this._config.woolies_lists } : {}),
+      ...(this._config.woolies === false ? { woolies: false } : {}),
+      ...(this._config.shopping_lists ? { shopping_lists: this._config.shopping_lists } : {}),
+      ...(this._config.quantity_buttons === false ? { quantity_buttons: false } : {}),
+      ...(this._config.saved_lists === false ? { saved_lists: false } : {}),
     };
   }
   _schema() {
@@ -4440,6 +5403,16 @@ class FamilyHubTodoCardEditor extends HTMLElement {
         ? "Wish lists show as big pictures with 1 to 3 hearts for how much they want each one. Prices and claims are hidden, so surprises stay safe on any screen. Turn this off for the normal lists."
         : s.name === "hide_prices"
         ? "Wish lists on this card don't show what anything costs."
+        : s.name === "hide_descriptions"
+        ? "Items show only their name, not the description under it (like a quantity from Bring!)."
+        : s.name === "shopping_lists"
+        ? "Which lists are shopping lists. Leave empty for todo.shopping_list and any list with shopping or groceries in its name."
+        : s.name === "quantity_buttons"
+        ? "On shopping lists, each item gets - x2 + to change how many."
+        : s.name === "saved_lists"
+        ? "Under shopping and Grocy lists: Saved lists (lists you buy again and again), Save as a list, Clear ticked and Clear list."
+        : s.name === "woolies_lists"
+        ? "Needs the Woolworths prices (woolies) integration. Leave empty to price your shopping lists (todo.shopping_list, or any list with shopping or groceries in its name)."
         : s.name === "theme_override"
         ? "Pin this one card to a specific theme, or leave on \"Use device settings\" to follow whatever this device/household normally shows."
         : undefined

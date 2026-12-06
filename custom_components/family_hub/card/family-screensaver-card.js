@@ -103,7 +103,8 @@ function hour12For(hass, fmt) {
   const tf = hass && hass.locale && hass.locale.time_format;
   if (tf === "24") return false;
   if (tf === "12") return true;
-  try { return new Intl.DateTimeFormat(locale(hass), { hour: "numeric" }).resolvedOptions().hour12 !== false; } catch (e) { return true; }
+  // "system" = the browser's own clock (2026.11.3)
+  try { return new Intl.DateTimeFormat(tf === "system" ? undefined : locale(hass), { hour: "numeric" }).resolvedOptions().hour12 !== false; } catch (e) { return true; }
 }
 function timeParts(hass, date, fmt, seconds) {
   const opts = { hour: "numeric", minute: "2-digit", hour12: hour12For(hass, fmt) };
@@ -125,6 +126,8 @@ function fmtTime(hass, date) {
   try { return new Intl.DateTimeFormat(locale(hass), { hour: "numeric", minute: "2-digit", hour12: hour12For(hass, "auto") }).format(date); } catch (e) { return date.toLocaleTimeString(); }
 }
 function fmtDate(hass, date, opts) {
+  // the Date format in their Home Assistant profile too (see __fhDates)
+  if (typeof window !== "undefined" && window.__fhDates) return window.__fhDates.date(hass, date, opts);
   try { return new Intl.DateTimeFormat(locale(hass), opts).format(date); } catch (e) { return date.toDateString(); }
 }
 const WEATHER_ICONS = {

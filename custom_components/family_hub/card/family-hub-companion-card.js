@@ -790,6 +790,171 @@ setTimeout(() => { if (host.isConnected && !host.__fhAdopted) resume(host); }, 3
 };
 window.__familyHubKeepAlive = { connected: (h) => connected(h), disconnected, modalOpen, parked, snapshot, resume, track };
 })();
+// 2026.11.3: dates and times the way the signed-in person set them in their Home Assistant profile (window.__fhDates).
+// Language (or the browser's, for "system"), Time format (12 / 24 hours / language / system), Date format
+// (language / system / DMY / MDY / YMD - like Home Assistant, it reorders the numbers of a numeric date only; dates with
+// a month name follow the language) and First day of the week. Every card's date helpers go through this.
+(function () {
+if (window.__fhDates && window.__fhDates.v >= 1) return;
+const cache = new Map();
+const loc = (h) => (h && h.locale) || {};
+const language = (h) => loc(h).language || (h && h.language) || undefined;
+const hour12 = (h) => {
+const tf = loc(h).time_format;
+if (tf === "12") return true;
+if (tf === "24") return false;
+if (tf === "system") {
+try { return new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12; } catch (e) { return undefined; }
+}
+return undefined;
+};
+const fmtr = (l, o) => {
+const key = (l || "") + "|" + JSON.stringify(o);
+let f = cache.get(key);
+if (!f) {
+f = new Intl.DateTimeFormat(l, o);
+if (cache.size > 400) cache.clear();
+cache.set(key, f);
+}
+return f;
+};
+const DATE_KEYS = ["weekday", "era", "year", "month", "day", "dateStyle"];
+const TIME_KEYS = ["hour", "minute", "second", "dayPeriod", "timeStyle", "fractionalSecondDigits"];
+const ORDER = { DMY: ["day", "month", "year"], MDY: ["month", "day", "year"], YMD: ["year", "month", "day"] };
+const NUM = (v) => v === "numeric" || v === "2-digit";
+// kind: "date" (like toLocaleDateString), "time" (toLocaleTimeString) or "datetime" (toLocaleString)
+function format(h, d, opts, kind) {
+if (!(d instanceof Date)) d = new Date(d);
+if (isNaN(d.getTime())) return "";
+const o = Object.assign({}, opts || {});
+const hasDate = DATE_KEYS.some((k) => k in o);
+const hasTime = TIME_KEYS.some((k) => k in o);
+if (!hasDate && !hasTime) {
+if (kind !== "time") Object.assign(o, { year: "numeric", month: "numeric", day: "numeric" });
+if (kind !== "date") Object.assign(o, { hour: "numeric", minute: "2-digit" });
+}
+if ("hour" in o && o.hour12 === undefined && o.hourCycle === undefined) {
+const h12 = hour12(h);
+if (h12 !== undefined) o.hour12 = h12;
+}
+const df = loc(h).date_format;
+const numeric = NUM(o.month) && ("day" in o || "year" in o) && !o.dateStyle;
+let l = language(h);
+if (numeric && df === "system") l = undefined;
+let f;
+try { f = fmtr(l, o); } catch (e) { try { f = fmtr(undefined, o); } catch (e2) { return d.toLocaleString(); } }
+if (!numeric || !ORDER[df] || typeof f.formatToParts !== "function") return f.format(d);
+const parts = f.formatToParts(d);
+const idx = [];
+parts.forEach((p, i) => { if (p.type === "day" || p.type === "month" || p.type === "year") idx.push(i); });
+if (idx.length < 2) return f.format(d);
+const val = {};
+idx.forEach((i) => { val[parts[i].type] = parts[i].value; });
+const sep = parts.slice(idx[0] + 1, idx[1]).map((p) => p.value).join("") || "/";
+const mid = ORDER[df].filter((k) => k in val).map((k) => val[k]).join(sep);
+const join = (a) => a.map((p) => p.value).join("");
+return join(parts.slice(0, idx[0])) + mid + join(parts.slice(idx[idx.length - 1] + 1));
+}
+// 0 = Sunday ... 6 = Saturday; "language" follows the language's region (Sunday when that's unknown)
+function firstWeekday(h) {
+const setting = loc(h).first_weekday;
+const names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+if (setting && names.indexOf(setting) >= 0) return names.indexOf(setting);
+if (!setting) return 0;
+try {
+const lang = language(h);
+if (lang && typeof Intl !== "undefined" && Intl.Locale) {
+const l = new Intl.Locale(lang);
+const info = typeof l.getWeekInfo === "function" ? l.getWeekInfo() : l.weekInfo;
+if (info && info.firstDay) return info.firstDay % 7;
+}
+} catch (e) { /* Sunday */ }
+return 0;
+}
+window.__fhDates = {
+v: 1,
+format,
+date: (h, d, opts) => format(h, d, opts, "date"),
+time: (h, d, opts) => format(h, d, opts || { hour: "numeric", minute: "2-digit" }, "time"),
+dateTime: (h, d, opts) => format(h, d, opts, "datetime"),
+hour12,
+language,
+firstWeekday,
+};
+})();
+// 2026.11.3: event descriptions (GitHub #46). Plain text gets its web links, emails and line breaks made clickable; a description
+// that already has HTML in it (Google and Outlook calendars send some) keeps only safe formatting and safe links.
+(function () {
+if (window.__fhText && window.__fhText.v >= 1) return;
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+const LINK = /\b((?:https?:\/\/|www\.)[^\s<>"']+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi;
+const safeHref = (h) => {
+  const v = String(h || "").trim();
+  if (/^(https?:|mailto:|tel:)/i.test(v)) return v;
+  if (/^www\./i.test(v)) return "https://" + v;
+  return "";
+};
+const linkAttrs = (href) => `href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="fh-link"`;
+// one run of plain text -> escaped html with links
+const linkify = (text) => {
+  const t = String(text == null ? "" : text);
+  let out = "", last = 0, m;
+  LINK.lastIndex = 0;
+  while ((m = LINK.exec(t))) {
+    let word = m[0], tail = "";
+    // leave sentence punctuation and an unmatched closing bracket outside the link
+    while (/[.,;:!?)\]'"]$/.test(word)) {
+      const c = word.slice(-1);
+      if (c === ")" && (word.split("(").length > word.split(")").length - 1)) break;
+      tail = c + tail; word = word.slice(0, -1);
+    }
+    const href = word.includes("@") && !/^(https?:|www\.)/i.test(word) ? "mailto:" + word : safeHref(word);
+    out += esc(t.slice(last, m.index));
+    out += href ? `<a ${linkAttrs(href)}>${esc(word)}</a>` : esc(word);
+    out += esc(tail);
+    last = m.index + m[0].length;
+  }
+  return out + esc(t.slice(last));
+};
+const KEEP = new Set(["B", "STRONG", "I", "EM", "U", "BR", "P", "DIV", "SPAN", "UL", "OL", "LI", "A"]);
+const DROP = new Set(["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "NOSCRIPT", "TITLE", "HEAD", "META", "LINK", "SVG", "MATH"]);
+const walk = (node, inLink) => {
+  let out = "";
+  node.childNodes.forEach((n) => {
+    if (n.nodeType === 3) { out += inLink ? esc(n.nodeValue) : linkify(n.nodeValue); return; }
+    if (n.nodeType !== 1) return;
+    const tag = n.tagName.toUpperCase();
+    if (DROP.has(tag)) return;
+    if (tag === "BR") { out += "<br>"; return; }
+    if (tag === "A") {
+      const href = safeHref(n.getAttribute("href"));
+      const inner = walk(n, true);
+      out += href && !inLink ? `<a ${linkAttrs(href)}>${inner || esc(href)}</a>` : inner;
+      return;
+    }
+    const inner = walk(n, inLink);
+    if (!KEEP.has(tag)) { out += inner; return; }
+    const t = tag.toLowerCase();
+    out += `<${t}>${inner}</${t}>`;
+  });
+  return out;
+};
+window.__fhText = {
+  v: 1,
+  linkify,
+  // text -> safe html for a description: links clickable, line breaks kept
+  descriptionHtml(text) {
+    const t = String(text == null ? "" : text).trim();
+    if (!t) return "";
+    if (/<\/?[a-z][\s\S]*?>/i.test(t) && typeof document !== "undefined") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = t;
+      return walk(tpl.content, false).trim();
+    }
+    return linkify(t).replace(/\r\n|\r|\n/g, "<br>");
+  },
+};
+})();
 // FH-EINK END
 /* Family Hub Companion (2026.11.1) - a child's own bedside screen.
  *
@@ -899,6 +1064,51 @@ if (!window.__fhHolidayTheme) {
   if (customElements.get("family-hub-companion-card")) return;
 
   const MODES = ["sleep", "wake", "morning", "day", "afternoon", "bedtime"];
+  // 2026.11.3 (issue #44): guided jobs - a job done one picture at a time, each read out, with a countdown, then Done.
+  // [picture, words key, English words, seconds]. A grown-up can turn each off, or add their own on the child's profile.
+  const GUIDES = {
+    teeth: { re: /teeth|tooth|z[aä]hne|dents|dientes|denti|tanden|z[eę]by|dentes/, icon: "\u{1FAA5}", title: ["g_teeth", "Brush teeth"], steps: [
+      ["\u{1FAA5}", "g_teeth_1", "Put a little toothpaste on your brush", 8],
+      ["\u2B06\uFE0F", "g_teeth_2", "Brush your top teeth, round and round", 30],
+      ["\u2B07\uFE0F", "g_teeth_3", "Now the bottom teeth!", 30],
+      ["\u{1F389}", "g_teeth_4", "Halfway! Now brush the insides", 30],
+      ["\u{1F445}", "g_teeth_5", "Brush your tongue too", 15],
+      ["\u{1F4A6}", "g_teeth_6", "Spit and rinse", 7]] },
+    hands: { re: /wash.{0,12}hand|hand.{0,6}wash|h[aä]nde|lave.{0,8}mains|lavar.{0,8}manos|lavar.{0,8}m[aã]os|mani|handen|r[eę]ce/, icon: "\u{1F9FC}", title: ["g_hands", "Wash hands"], steps: [
+      ["\u{1F4A7}", "g_hands_1", "Wet your hands", 5],
+      ["\u{1F9FC}", "g_hands_2", "Put on some soap", 5],
+      ["\u{1F450}", "g_hands_3", "Scrub, scrub, scrub! Between your fingers too", 20],
+      ["\u{1F6BF}", "g_hands_4", "Rinse off the bubbles", 8],
+      ["\u{1F9FB}", "g_hands_5", "Dry your hands", 8]] },
+    potty: { re: /potty|toilet|\bwc\b|t[oö]pfchen|\bpot\b|orinal|vasino|plassen|nocnik|penico/, icon: "\u{1F6BD}", title: ["g_potty", "Potty"], steps: [
+      ["\u{1F6BD}", "g_potty_1", "Sit on the potty and try", 60],
+      ["\u{1F9FB}", "g_potty_2", "Wipe", 10],
+      ["\u{1F4A6}", "g_potty_3", "Flush!", 5],
+      ["\u{1F9FC}", "g_potty_4", "Now wash your hands", 20]] },
+    dressed: { re: /dress|clothes|anzieh|habill|vestir|vesti|aankleden|ubier|ubra/, icon: "\u{1F455}", title: ["g_dressed", "Get dressed"], steps: [
+      ["\u{1FA72}", "g_dressed_1", "Underwear on", 30],
+      ["\u{1F456}", "g_dressed_2", "Pants on", 40],
+      ["\u{1F455}", "g_dressed_3", "Shirt on", 40],
+      ["\u{1F9E6}", "g_dressed_4", "Socks on", 40]] },
+    shoes: { re: /shoe|coat|jacket|schuh|jacke|chaussure|manteau|zapato|abrigo|scarpe|giacca|schoen|\bjas\b|buty|kurtk|sapato|casaco/, icon: "\u{1F45F}", title: ["g_shoes", "Shoes and coat"], steps: [
+      ["\u{1F45F}", "g_shoes_1", "Shoes on", 45],
+      ["\u{1F9E5}", "g_shoes_2", "Coat on", 30],
+      ["\u{1F910}", "g_shoes_3", "Zip it up", 15],
+      ["\u{1F392}", "g_shoes_4", "Grab your backpack", 15]] },
+    tidy: { re: /tidy|toys|pick up|clean.{0,10}room|aufr[aä]um|ranger|recoger|ordenar|riordin|opruim|sprz[aą]t|arrumar/, icon: "\u{1F9F8}", title: ["g_tidy", "Tidy up"], steps: [
+      ["\u{1F9F8}", "g_tidy_1", "Find 5 toys and put them away!", 45],
+      ["\u{1F4DA}", "g_tidy_2", "Now the books", 45],
+      ["\u{1F455}", "g_tidy_3", "Clothes in the basket", 30],
+      ["\u{1F440}", "g_tidy_4", "One last look around", 20]] },
+    calm: { re: /calm|breath|beruhig|atmen|calme|respir|calma|kalm|adem|spok[oó]j|oddech|acalm/, icon: "\u{1F33F}", title: ["g_calm", "Calm down"], steps: [
+      ["\u{1F33F}", "g_calm_1", "Breathe in slowly", 4],
+      ["\u{1F32C}\uFE0F", "g_calm_2", "...and breathe out", 6],
+      ["\u{1F33F}", "g_calm_1", "Breathe in slowly", 4],
+      ["\u{1F32C}\uFE0F", "g_calm_2", "...and breathe out", 6],
+      ["\u270A", "g_calm_3", "Squeeze your hands tight", 5],
+      ["\u{1F590}\uFE0F", "g_calm_4", "And let go", 5],
+      ["\u{1F49B}", "g_calm_5", "Well done. You did it", 4]] },
+  };
   const ROUTINE_FOR_MODE = { wake: "morning", morning: "morning", afternoon: "afternoon", bedtime: "night" };
   // an event that starts with an emoji shows it big; built at run time because older browsers can't read this pattern
   let LEAD_EMOJI = null;
@@ -913,7 +1123,7 @@ if (!window.__fhHolidayTheme) {
     [/\bbed\b|\bbett|\blit\b|\bcama\b|letto|[lł][oó]żk/, "\u{1F6CF}️"],
     [/pajama|pyjama|schlafanzug|pijama|pigiama|piżam/, "\u{1F6CC}"],
     [/dress|clothes|anzieh|habiller|vestir|aankleden|ubra/, "\u{1F455}"],
-    [/breakfast|fr[uü]hst|petit[- ]d[eé]j|desayun|colazione|ontbijt|śniadan|caf[eé] da manh/, "\u{1F373}"],
+    [/breakfast|fr[uü]hst|petit[- ]d[eé]j|desayun|colazione|ontbijt|śniadan|caf[eé] da manh/, "\u{1F963}"],
     [/lunch|dinner|eat|essen|manger|comer|mangiare|eten|jeść/, "\u{1F37D}️"],
     [/shoe|schuh|chaussure|zapato|scarpe|schoen|sapato/, "\u{1F45F}"],
     [/backpack|bag|ranzen|cartable|mochila|zaino|rugzak|plecak/, "\u{1F392}"],
@@ -941,8 +1151,9 @@ if (!window.__fhHolidayTheme) {
     [/swim|schwimm|natation|nataci|nuoto|zwem|p[lł]ywa/, "\u{1F3CA}"],
     [/dance|ballet|tanz|danse|baile|danza|dans|taniec/, "\u{1FA70}"],
     [/basketball|baseball|hockey|tennis|gym|sport|practice|training/, "\u{1F3C5}"],
+    [/driv(e|ing)|road test|fahrstunde|f[uü]hrerschein|permis|autoescuela|guida|rijles|prawo jazdy|jazd/, "\u{1F697}"],
     [/piano|music|guitar|violin|lesson|musik|musique|m[uú]sica|muziek|muzyk/, "\u{1F3B5}"],
-    [/doctor|dentist|arzt|m[eé]dico|m[eé]decin|dottore|dokter|lekarz/, "\u{1FA7A}"],
+    [/doctor|\bdr\.?\s|dentist|arzt|m[eé]dico|m[eé]decin|dottore|dokter|lekarz/, "\u{1FA7A}"],
     [/birthday|party|geburtstag|anniversaire|cumplea|compleanno|verjaardag|urodzin|festa/, "\u{1F382}"],
     [/dinner|lunch|breakfast|essen|d[iî]ner|cena|almuerzo|pranzo|eten|obiad/, "\u{1F37D}\uFE0F"],
     [/movie|film|cinema|kino/, "\u{1F3AC}"],
@@ -1338,7 +1549,7 @@ if (!window.__fhHolidayTheme) {
       const uid = this._uid();
       if (!uid) return;
       const jobs = [
-        this._ws({ type: "family_hub/companion/state", user_id: uid }).then((r) => { this._state = r; this._stateAt = Date.now(); }, () => {}),
+        this._ws({ type: "family_hub/companion/state", user_id: uid }).then((r) => { this._state = r; this._stateAt = Date.now(); this._medLocal = {}; }, () => {}),
         this._ws({ type: "family_hub/routines/list" }).then((r) => { this._routines = (r && r.items) || []; }, () => {}),
         this._ws({ type: "family_hub/chores/list" }).then((r) => { this._chores = (r && r.chores) || []; }, () => {}),
         this._ws({ type: "family_hub/rewards/get_state" }).then((r) => { this._rewards = r || {}; }, () => {}),
@@ -1410,6 +1621,7 @@ if (!window.__fhHolidayTheme) {
       try {
         this._state = await this._ws({ type: "family_hub/companion/state", user_id: this._uid() });
         this._stateAt = Date.now();
+        this._medLocal = {};
         // a Settings save may have changed the calendars or weather too
         this._settingsAt = 0;
       } catch (e) { /* next poll */ }
@@ -1443,6 +1655,8 @@ if (!window.__fhHolidayTheme) {
       const wd = (new Date().getDay() + 6) % 7; // 0 = Monday, like the routines
       return (this._routines || [])
         .filter((i) => i && i.user_id === uid && i.category === category && (!i.days_of_week || !i.days_of_week.length || i.days_of_week.indexOf(wd) >= 0))
+        // 2026.11.3.5: medicine doses come in the routines too; with the Medicines screen on they stay there instead
+        .filter((i) => i.kind !== "med" || !(this._screenOn("meds") && this._state && this._state.meds))
         .sort((a, b) => {
           const sa = a.sort_order == null ? 1e9 : a.sort_order;
           const sb = b.sort_order == null ? 1e9 : b.sort_order;
@@ -1502,6 +1716,7 @@ if (!window.__fhHolidayTheme) {
       const tf = this._hass && this._hass.locale && this._hass.locale.time_format;
       if (tf === "12") return true;
       if (tf === "24") return false;
+      if (window.__fhDates && window.__fhDates.hour12(this._hass) !== undefined) return window.__fhDates.hour12(this._hass);
       try { return new Intl.DateTimeFormat(this._locale(), { hour: "numeric" }).resolvedOptions().hour12; } catch (e) { return true; }
     }
     _clockParts(d) {
@@ -1511,8 +1726,13 @@ if (!window.__fhHolidayTheme) {
       if (h12) { ampm = h < 12 ? "AM" : "PM"; h = h % 12 || 12; }
       return { time: (h12 ? String(h) : pad(h)) + ":" + pad(d.getMinutes()) + (this._config.clock_seconds ? ":" + pad(d.getSeconds()) : ""), ampm };
     }
+    // dates as set in their Home Assistant profile (see __fhDates in the e-ink kit)
+    _fmtD(d, opts) {
+      if (window.__fhDates) return window.__fhDates.format(this._hass, d, opts, "date");
+      return d.toLocaleDateString(this._locale(), opts);
+    }
     _fmtTime(d) {
-      try { return d.toLocaleTimeString(this._locale(), { hour: "numeric", minute: "2-digit", hour12: this._hour12() }); } catch (e) { return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
+      try { return this._fmtD(d, { hour: "numeric", minute: "2-digit", hour12: this._hour12() }); } catch (e) { return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
     }
     _fmtHHMM(hhmm) {
       const p = String(hhmm || "").split(":");
@@ -1759,6 +1979,15 @@ if (!window.__fhHolidayTheme) {
       const act = t.getAttribute("data-act");
       const id = t.getAttribute("data-id") || "";
       if (this._panelOpen()) this._panelAt = Date.now();
+      if (act === "say") { this._sayTap(t.getAttribute("data-say") || ""); return; }
+      if (act === "r-tab") { this._tab = id; this._tabAt = Date.now(); this._render(); return; }
+      if (act === "r-open") { this._tab = id; this._tabAt = Date.now(); this._openPanel("routines"); return; }
+      if (act === "tile") { this._tapTile(id); return; }
+      if (act === "guide-stop") { this._guide = null; if (window.speechSynthesis) try { window.speechSynthesis.cancel(); } catch (e2) { /* ok */ } this._render(); return; }
+      if (act === "guide-next") { this._guideNext(); return; }
+      if (act === "more-time") { this._moreTime(); return; }
+      if ((act === "step" || act === "chore") && this._armOrGo(act, id)) return;
+      if (act === "cl") { const it = (this._routines || []).find((i) => i.id === id); if (it && it.done) this._undoStep(id); else this._doneStep(id); return; }
       if (act === "step") this._doneStep(id);
       else if (act === "timer-own") { this._customOpen = true; this._customMin = this._customMin || 10; this._render(); }
       else if (act === "timer-own-x") { this._customOpen = false; this._render(); }
@@ -1805,6 +2034,13 @@ if (!window.__fhHolidayTheme) {
       else if (act === "ask-n") { this._askN = Math.max(1, Math.min(10, (this._askN || 1) + Number(id))); this._render(); }
       else if (act === "ask-send") this._askStars();
       else if (act === "bank-use") this._tapUse(id);
+      else if (act === "med-take") this._logMed(id, {});
+      else if (act === "med-skip") this._logMed(id, { skipped: true });
+      else if (act === "med-undo") this._logMed(id, { undo: true });
+      else if (act === "med-later") this._snoozeMeds();
+      else if (act === "med-refill") this._refillMed(id);
+      else if (act === "open-meds") this._openPanel("meds");
+      else if (act === "help") this._tapHelp();
     }
     // the physical button does whatever the big button on screen would
     _primaryAction() {
@@ -1812,6 +2048,8 @@ if (!window.__fhHolidayTheme) {
       if (m) return this._ack(m.id);
       if (this._sound && this._sound.alarming) return this._stopAlarm(true);
       if (this._comfortUntil) return this._endComfort();
+      const due = this._medsAlerting();
+      if (due.length) return this._logMed(due[0].key, {});
       const btn = this._root && this._root.querySelector(".big-btn[data-act]");
       if (btn) return btn.click();
       if (this._mode() === "sleep") return this._startComfort();
@@ -1840,15 +2078,19 @@ if (!window.__fhHolidayTheme) {
     async _doneStep(id) {
       const item = (this._routines || []).find((i) => i.id === id);
       if (!item || item.done) return;
+      if (this._stepLocked(item)) { this._sayTap(this._lockText(item.category)); return; }
       item.done = true;
-      this._celebrate(item.star_value ? "+" + item.star_value + " ⭐" : "✔️");
+      this._celebrate(item.star_value && !this._cfg().plainLook ? "+" + item.star_value + " ⭐" : "✔️");
       this._render();
       try { await this._ws({ type: "family_hub/routines/toggle", item_id: id, done: true }); } catch (e) { item.done = false; }
       this._event("step_done", { title: item.title, category: item.category });
       const left = this._routineSteps(item.category).filter((i) => !i.done);
       if (!left.length) {
-        this._allDoneUntil = Date.now() + 6000;
+        const big = !!this._cfg().bigCelebrate;
+        this._allDoneUntil = Date.now() + (big ? 9000 : 6000);
+        if (big) this._confettiUntil = Date.now() + 5000;
         if (this._sound) this._sound.tada();
+        this._say(this._t("companion.routine_done_say", "You did it! %routine% is all done!", { routine: this._routineTitle(item.category) }));
         this._event("routine_done", { category: item.category });
       }
       this._refreshAll();
@@ -1856,6 +2098,7 @@ if (!window.__fhHolidayTheme) {
     async _doneChore(id) {
       const c = (this._chores || []).find((x) => x.id === id);
       if (!c) return;
+      this._say(this._t("companion.great_job", "Great job!"));
       c.status = "pending_verification";
       this._celebrate(c.star_value ? "+" + c.star_value + " ⭐" : "✔️");
       this._render();
@@ -1920,9 +2163,20 @@ if (!window.__fhHolidayTheme) {
       if (msg && this._spokenId !== msg.id) {
         this._spokenId = msg.id;
         if (this._sound) this._sound.message();
-        this._speak(msg.text);
+        this._speak(this._msgText(msg));
       }
       if (this._comfortUntil && Date.now() > this._comfortUntil) this._comfortUntil = 0;
+      if (this._guide && Date.now() >= this._guide.until) this._guideNext();
+      const dueNow = mode === "sleep" ? [] : this._medsAlerting();
+      if (dueNow.length) {
+        this._medChimed = this._medChimed || {};
+        const fresh = dueNow.filter((d) => !this._medChimed[d.key + "|" + ((this._medSnooze || {})[d.key] || 0)]);
+        if (fresh.length) {
+          fresh.forEach((d) => { this._medChimed[d.key + "|" + ((this._medSnooze || {})[d.key] || 0)] = true; });
+          if (this._sound) this._sound.message();
+          this._speak(this._t("companion.med_time_say", "Time for your medicine: %what%", { what: fresh.map((d) => d.med.name).join(", ") }));
+        }
+      }
       // only redraw what moves; a full redraw when the minute (or the screen's state) changes
       // a camera picture every 10 seconds, the same as the Family Hub screensaver
       if (this._ssShowing && this._ssKind === "camera" && Date.now() - (this._ssCamAt || 0) > 10000) this._ssCamera();
@@ -1931,7 +2185,7 @@ if (!window.__fhHolidayTheme) {
     }
     _sigNow(mode) {
       const now = Date.now();
-      return [mode, Math.floor(now / 60000), !!this._comfortUntil, !!(this._burst && this._burst.until > now), !!(this._allDoneUntil && this._allDoneUntil > now), this._peekUntil > now, this._panelOpen() ? this._panel : "", this._sure || "", this._openChores().length, this._balance(), this._ssDue() ? "ss" : "", this._wishAdding ? "adding" : "", this._askOpen ? "ask" + (this._askN || 1) : "", this._rwAskOpen ? "rwask" : ""].join("|");
+      return [mode, Math.floor(now / 60000), !!this._comfortUntil, !!(this._burst && this._burst.until > now), !!(this._allDoneUntil && this._allDoneUntil > now), this._peekUntil > now, this._panelOpen() ? this._panel : "", this._sure || "", this._openChores().length, this._balance(), this._ssDue() ? "ss" : "", this._wishAdding ? "adding" : "", this._askOpen ? "ask" + (this._askN || 1) : "", this._rwAskOpen ? "rwask" : "", this._medsSig(), this._helpSure > now ? "help?" : "", this._armed && this._armedAt > now - 6000 ? "arm" + this._armed : "", this._guide ? "g" + this._guide.i : "", this._confettiUntil > now ? "cf" : "", this._tab || ""].join("|");
     }
     _speak(text) {
       try {
@@ -1945,6 +2199,15 @@ if (!window.__fhHolidayTheme) {
       } catch (e) { /* no voice on this screen */ }
     }
     _paintLive() {
+      if (this._guide) {
+        const g = this._guide;
+        const st = g.steps[g.i];
+        const left = Math.max(0, Math.ceil((g.until - Date.now()) / 1000));
+        const arc = this._root.querySelector(".gd-arc");
+        if (arc && st) arc.setAttribute("d", this._arc(left / Math.max(1, st.seconds)));
+        const n = this._root.querySelector(".gd-left");
+        if (n) n.textContent = String(left);
+      }
       const d = new Date();
       const c = this._clockParts(d);
       this._root.querySelectorAll(".clock-time").forEach((el) => { el.textContent = c.time; });
@@ -1975,7 +2238,32 @@ if (!window.__fhHolidayTheme) {
     _visualTimerHtml(t, row) {
       const left = this._timerLeft(t);
       const total = Math.max(1, (Number(t.duration_minutes) || 1) * 60);
-      return "<div class=\"vt" + (row ? " vt-row card" : "") + "\" data-timer=\"" + esc(t.uid) + "\"><svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"47\" class=\"vt-bg\"></circle><path class=\"vt-arc\" d=\"" + this._arc(left / total) + "\"></path></svg><div class=\"vt-txt\"><b>" + esc(t.title || this._t("companion.timer", "Timer")) + "</b><span class=\"vt-left\">" + esc(this._fmtLeft(left)) + "</span></div></div>";
+      const locked = row && t.chore_id && this._screenWhy() && this._screenWhy().chore_id === t.chore_id;
+      return "<div class=\"vt" + (row ? " vt-row card" : "") + "\" data-timer=\"" + esc(t.uid) + "\"><svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"47\" class=\"vt-bg\"></circle><path class=\"vt-arc\" d=\"" + this._arc(left / total) + "\"></path></svg><div class=\"vt-txt\"><b>" + esc(t.title || this._t("companion.timer", "Timer")) + "</b><span class=\"vt-left\">" + esc(this._fmtLeft(left)) + "</span>" + (locked ? "<span class=\"vt-lock\">\u{1F512} " + esc(this._t("companion.phone_locked_job", "Phone locked till it's done")) + "</span>" : "") + "</div></div>";
+    }
+    // -- Screen time (2026.11.3): their phone through Google Family Link / Microsoft Family Safety (see screen_time.py)
+    _screen() {
+      return (this._state && this._state.screen) || null;
+    }
+    // why Family Hub locked their phone right now ({kind: "chore", chore_id, title} or {kind: "jobs"}), or null
+    _screenWhy() {
+      const sc = this._screen();
+      return sc && sc.locked_by_family_hub && sc.why ? sc.why : null;
+    }
+    _screenBlocks(timers) {
+      const sc = this._screen();
+      if (!sc) return [];
+      const out = [];
+      const why = this._screenWhy();
+      const onTimer = why && why.kind === "chore" && timers.some((t) => t.chore_id === why.chore_id);
+      if (why && !onTimer) {
+        const line = why.kind === "jobs" ? this._t("companion.phone_locked_jobs", "Till today's jobs are done") : this._t("companion.phone_locked_until", "Till %job% is done", { job: why.title || this._t("companion.the_job", "the job") });
+        out.push("<div class=\"card scr locked\"><span class=\"c-ico\">\u{1F512}</span><span class=\"c-txt\"><b>" + esc(this._t("companion.phone_locked", "Phone locked")) + "</b><span>" + esc(line) + "</span></span></div>");
+      }
+      if (sc.show_left && sc.left != null && !why) {
+        out.push("<div class=\"card scr\"><span class=\"c-ico\">\u{1F4F1}</span><span class=\"c-txt\"><b>" + esc(this._t("companion.screen_time", "Screen time")) + "</b><span>" + esc(this._t("companion.screen_left", "%n% min left today", { n: Math.round(sc.left) })) + "</span></span></div>");
+      }
+      return out;
     }
     _render() {
       if (!this._root || !this._config) return;
@@ -1988,7 +2276,7 @@ if (!window.__fhHolidayTheme) {
       const screen = this._root.querySelector(".screen");
       const overlay = this._root.querySelector(".overlay");
       if (!this._uid()) {
-        screen.innerHTML = "<div class=\"center\"><p class=\"big-msg\">" + esc(this._t("companion.pick_child", "Pick a child in this card's settings.")) + "</p></div>";
+        screen.innerHTML = "<div class=\"center\"><p class=\"big-msg\">" + esc(this._t("companion.pick_person", "Pick whose screen this is in this card's settings.")) + "</p></div>";
         return;
       }
       let html;
@@ -2000,13 +2288,14 @@ if (!window.__fhHolidayTheme) {
       else if (this._panelOpen()) { html = this._screenHtml(this._panel); if (mode !== "bedtime") theme = "day"; }
       else if (mode === "wake" && this._alarmDoneFor !== dayKey(new Date())) html = this._wakeHtml();
       else if (this._allDoneUntil && this._allDoneUntil > now) html = this._allDoneHtml(cat);
-      else if (left.length) html = this._routineHtml(cat, steps, left);
+      else if (left.length && this._cfg().checklist) html = this._checklistHtml(cat, steps);
+      else if (left.length) html = this._cfg().routineTiles ? this._tilesHtml(this._tab && this._tabAt > now - 60000 ? this._tab : cat) : this._routineHtml(cat, steps, left);
       else { html = this._dayHtml(); if (mode !== "bedtime") theme = "day"; }
       const ssOn = theme === "day" && this._ssDue();
       this._ssPaint(ssOn);
       // the night screen stays dark and still, so no buttons to play with in bed (nor over the screensaver)
       const nav = mode === "sleep" || ssOn ? "" : this._navHtml();
-      wrap.className = "wrap m-" + theme + (nav ? " has-nav" : "") + (ssOn ? " ss-on" : "") + (wrap.classList.contains("tall") ? " tall" : "") + (wrap.classList.contains("tiny") ? " tiny" : "") + (this._themed ? " themed" : "") + (this._themedFont ? " themed-font" : "");
+      wrap.className = "wrap m-" + theme + (nav ? " has-nav" : "") + (ssOn ? " ss-on" : "") + (wrap.classList.contains("tall") ? " tall" : "") + (wrap.classList.contains("tiny") ? " tiny" : "") + (this._themed ? " themed" : "") + (this._themedFont ? " themed-font" : "") + (this._cfg().care ? " care" : "") + (this._cfg().plainLook && !this._cfg().care ? " plain" : "");
       this._root.querySelector(".nav").innerHTML = nav;
       this._fitNav();
       // a wish being typed survives the redraw
@@ -2016,19 +2305,37 @@ if (!window.__fhHolidayTheme) {
       screen.innerHTML = html;
       const again = screen.querySelector(".wish-input, .ask-input");
       if (again && typed !== null) { again.value = typed; if (hadFocus) again.focus(); }
+      // the routine's pictures start at the one to do now (again only when that changes, so a swipe isn't undone)
+      const tiles = screen.querySelector(".tiles");
+      const curTile = tiles && (tiles.querySelector(".tile.cur") || tiles.querySelector(".tile:not(.done)"));
+      const tilesKey = curTile ? (this._tab || "") + "|" + curTile.getAttribute("data-id") : "";
+      if (tiles) {
+        // across on a wide screen, down on a tall one
+        const down = wrap.classList.contains("tall");
+        const pos = (v) => { if (down) tiles.scrollTop = v; else tiles.scrollLeft = v; };
+        if (tilesKey !== this._tilesKey) pos(Math.max(0, curTile ? (down ? curTile.offsetTop - tiles.offsetTop : curTile.offsetLeft - tiles.offsetLeft) - 8 : 0));
+        else pos(this._tilesScroll || 0);
+        tiles.addEventListener("scroll", () => { this._tilesScroll = down ? tiles.scrollTop : tiles.scrollLeft; }, { passive: true });
+        this._tilesKey = tilesKey;
+        this._tilesScroll = down ? tiles.scrollTop : tiles.scrollLeft;
+      }
       const cur = screen.querySelector(".md-row.cur, .md-row.next");
       const list = screen.querySelector(".md-list");
       if (cur && list) list.scrollTop = Math.max(0, cur.offsetTop - list.offsetTop - 8);
       // things on top: a message, the comfort breathing, the grown-ups' menu, a burst of stars
       let top = "";
       const msg = this._unreadMessage();
+      const medsDue = mode === "sleep" || ssOn ? [] : this._medsAlerting();
       if (msg) top = this._messageHtml(msg);
+      else if (this._guide) top = this._guideHtml();
       else if (this._comfortUntil) top = this._comfortHtml();
+      else if (medsDue.length && !(this._panelOpen() && this._panel === "meds")) top = this._medAlertHtml(medsDue);
       else if (this._grownups) top = this._grownupsHtml();
       if (this._burst && this._burst.until > now) top += "<div class=\"burst\">" + esc(this._burst.text) + "</div>";
+      if (this._confettiUntil > now) top += this._confettiHtml();
       if (this._sound && this._sound.blocked && (this._needsSound() || msg)) top += "<button class=\"sound-chip\" data-act=\"sound\">\u{1F508} " + esc(this._t("companion.tap_for_sound", "Tap for sound")) + "</button>";
       overlay.innerHTML = top;
-      overlay.className = "overlay" + (msg || this._comfortUntil || this._grownups ? " on" : "");
+      overlay.className = "overlay" + (msg || this._guide || this._comfortUntil || this._grownups || (top && medsDue.length) ? " on" : "") + (this._celebrateBig ? " confetti-on" : "");
     }
     _needsSound() {
       const cfg = this._cfg();
@@ -2039,11 +2346,11 @@ if (!window.__fhHolidayTheme) {
       const d = new Date();
       const c = this._clockParts(d);
       let date = "";
-      try { date = d.toLocaleDateString(this._locale(), { weekday: "long", month: "long", day: "numeric" }); } catch (e) { date = ""; }
+      try { date = this._fmtD(d, { weekday: "long", month: "long", day: "numeric" }); } catch (e) { date = ""; }
       return "<div class=\"clock " + (extraCls || "") + "\"><div class=\"clock-row\"><span class=\"clock-time\">" + esc(c.time) + "</span>" + (c.ampm ? "<span class=\"clock-ampm\">" + c.ampm + "</span>" : "") + "</div><div class=\"clock-date\">" + esc(date) + "</div></div>";
     }
     _starsHtml() {
-      if (!this._screenOn("rewards")) return "";
+      if (!this._screenOn("rewards") || this._cfg().plainLook) return "";
       const bal = this._balance();
       const goal = this._goal();
       let g = "";
@@ -2062,6 +2369,9 @@ if (!window.__fhHolidayTheme) {
       // after midnight the next wake-up is today's; before, tomorrow's (the server already picks weekend times)
       const okLine = cfg.okToWake !== false ? "<div class=\"stay\"><span class=\"stay-dot\"></span>" + esc(this._t("companion.stay_in_bed", "Stay in bed until %time%", { time: this._fmtHHMM(wake) })) + "</div>" : "";
       if (dark) return "<div class=\"night-off\"></div>";
+      // a Care account (2026.11.3.8): the clock, the date and the help button - no "Stay in bed", moon or hug button
+      if (cfg.care) return "<div class=\"center night\">" + this._clockHtml("clock-night") + this._helpBtnHtml() + "</div>";
+      if (cfg.plainLook && !cfg.care) return "<div class=\"center night\">" + this._clockHtml("clock-night") + "<div class=\"stay plain-wake\">" + esc(this._t("companion.wake_at", "Wake-up %time%", { time: this._fmtHHMM(wake) })) + "</div></div>";
       return "<div class=\"center night\">" + this._clockHtml("clock-night") + "<div class=\"moon\">\u{1F319}</div>" + okLine + "<button class=\"comfort-btn\" data-act=\"comfort\">\u{1F49B} " + esc(this._t("companion.comfort", "I need a hug")) + "</button></div>";
     }
     _wakeHtml() {
@@ -2076,6 +2386,63 @@ if (!window.__fhHolidayTheme) {
         + "<div class=\"ok\">" + esc(this._t("companion.ok_to_get_up", "It's time to get up")) + "</div>" + this._clockHtml("clock-small") + weather
         + "<button class=\"big-btn up\" data-act=\"up\">" + esc(this._t("companion.im_up", "I'm up!")) + "</button></div>";
     }
+    // a medicine dose in a routine brings its own emoji (2026.11.3.5)
+    _stepIco(s) {
+      if (s && s.kind === "med" && s.icon) return s.icon;
+      const e = this._emoji(s && s.title);
+      // the plain look doesn't use the star (it reads as a reward) for a step it has no picture for
+      return e === "⭐" && this._cfg().plainLook ? "\u{1F539}" : e;
+    }
+    _inTime(mins) {
+      if (mins <= 0) return this._t("companion.happening_now", "Now");
+      if (mins < 60) return this._t("companion.in_min", "in %n% min", { n: mins });
+      return this._t("companion.in_hr_min", "in %h% hr %m% min", { h: Math.floor(mins / 60), m: mins % 60 });
+    }
+    // 2026.11.3.7 (Teen): what's next with a countdown, the rest of today, and the weather
+    _glanceHtml(max) {
+      const now = Date.now();
+      const today = dayKey(new Date());
+      const evs = (this._events || []).filter((e) => !e.allDay && e.end.getTime() > now && dayKey(e.start) === today);
+      const out = [];
+      const ev = evs[0];
+      if (ev) {
+        const ic = this._eventIcon(ev.title);
+        const mins = Math.round((ev.start.getTime() - now) / 60000);
+        const when = mins <= 0 ? this._t("companion.now_until", "Now · until %time%", { time: this._fmtTime(ev.end) }) : this._fmtTime(ev.start) + " · " + this._inTime(mins);
+        out.push("<div class=\"card ev gl-next\"><span class=\"c-ico\">" + ic.ico + "</span><span class=\"c-txt\"><b>" + esc(ic.title) + "</b><span>" + esc(when) + "</span></span></div>");
+      }
+      const later = evs.slice(1, 4);
+      if (later.length) {
+        out.push("<div class=\"card gl-later\"><span class=\"c-txt\"><span class=\"gl-h\">" + esc(this._t("companion.later_today", "Later today")) + "</span>" + later.map((e) => {
+          const ic = this._eventIcon(e.title);
+          return "<span class=\"gl-row\"><span class=\"gl-t\">" + esc(this._fmtTime(e.start)) + "</span><span class=\"gl-i\">" + ic.ico + "</span><span class=\"gl-n\">" + esc(ic.title) + "</span></span>";
+        }).join("") + "</span></div>");
+      }
+      const w = this._wear();
+      if (w) out.push("<div class=\"card gl-wx\"><span class=\"c-ico\">" + w.icon + "</span><span class=\"c-txt\"><b>" + (w.now != null ? w.now + w.deg : "") + (w.high != null ? " <small>" + esc(this._t("companion.high_low", "High %h% · Low %l%", { h: w.high + "°", l: (w.low != null ? w.low : "-") + "°" })) + "</small>" : "") + "</b><span>" + esc(w.tips[0][1]) + "</span></span></div>");
+      return out.slice(0, max || 3).join("");
+    }
+    // 2026.11.3.7 (Teen): the whole routine as a checklist, ticked in any order
+    _checklistHtml(cat, steps) {
+      const doneN = steps.filter((x) => x.done).length;
+      const rows = steps.map((x) => {
+        const due = x.due_time && !x.done ? "<span class=\"cl-due\">" + esc(this._t("companion.by_time", "by %time%", { time: this._fmtHHMM(x.due_time) })) + "</span>" : "";
+        return "<button class=\"cl-row" + (x.done ? " done" : "") + "\" data-act=\"cl\" data-id=\"" + esc(x.id) + "\"><span class=\"cl-box\">" + (x.done ? "✓" : "") + "</span><span class=\"cl-ico\">" + this._stepIco(x) + "</span><span class=\"cl-t\">" + esc(x.title) + "</span>" + due + "</button>";
+      }).join("");
+      const side = this._cfg().glance ? this._glanceHtml(2) : "";
+      const pct = steps.length ? Math.round((doneN / steps.length) * 100) : 0;
+      return "<div class=\"routine checklist\"><div class=\"r-head\"><span class=\"r-title\">" + esc(this._routineTitle(cat)) + "</span><span class=\"cl-bar\"><i style=\"width:" + pct + "%\"></i></span><span class=\"r-count\">" + doneN + "/" + steps.length + "</span>" + this._clockHtml("clock-mini") + "</div>"
+        + "<div class=\"cl-body\"><div class=\"cl-list\">" + rows + "</div>" + (side ? "<div class=\"cl-side\">" + side + "</div>" : "") + "</div>"
+        + (this._helpBtnHtml() ? "<div class=\"r-foot\">" + this._helpBtnHtml() + "</div>" : "") + "</div>";
+    }
+    async _undoStep(id) {
+      const item = (this._routines || []).find((i) => i.id === id);
+      if (!item || !item.done) return;
+      item.done = false;
+      this._render();
+      try { await this._ws({ type: "family_hub/routines/toggle", item_id: id, done: false }); } catch (e) { item.done = true; }
+      this._refreshAll();
+    }
     _routineTitle(cat) {
       return cat === "morning" ? this._t("companion.morning_routine", "Morning routine") : cat === "afternoon" ? this._t("companion.afternoon_routine", "After school") : this._t("companion.night_routine", "Bedtime routine");
     }
@@ -2085,15 +2452,15 @@ if (!window.__fhHolidayTheme) {
       const doneN = steps.length - left.length;
       const dots = steps.map((s) => "<i class=\"" + (s.done ? "d" : s === cur ? "c" : "") + "\"></i>").join("");
       const due = cur.due_time ? "<div class=\"step-due\">" + esc(this._t("companion.by_time", "by %time%", { time: this._fmtHHMM(cur.due_time) })) + "</div>" : "";
-      const stars = cur.star_value ? "<span class=\"step-stars\">+" + cur.star_value + " ⭐</span>" : "";
+      const stars = cur.star_value && !this._cfg().plainLook ? "<span class=\"step-stars\">+" + cur.star_value + " ⭐</span>" : "";
       const timers = this._myTimers();
       const then = next
-        ? "<div class=\"then\"><span class=\"then-lbl\">" + esc(this._t("companion.then", "Then")) + "</span><span class=\"then-ico\">" + this._emoji(next.title) + "</span><span class=\"then-t\">" + esc(next.title) + "</span></div>"
+        ? "<div class=\"then\"" + this._sayAttr(this._t("companion.then", "Then") + " " + next.title) + "><span class=\"then-lbl\">" + esc(this._t("companion.then", "Then")) + "</span><span class=\"then-ico\">" + this._stepIco(next) + "</span><span class=\"then-t\">" + esc(next.title) + "</span></div>"
         : "<div class=\"then last\"><span class=\"then-lbl\">" + esc(this._t("companion.then", "Then")) + "</span><span class=\"then-t\">" + esc(this._t("companion.all_done_short", "All done! \u{1F389}")) + "</span></div>";
       return "<div class=\"routine\"><div class=\"r-head\"><span class=\"r-title\">" + esc(this._routineTitle(cat)) + "</span><span class=\"dots\">" + dots + "</span><span class=\"r-count\">" + doneN + "/" + steps.length + "</span>" + this._clockHtml("clock-mini") + "</div>"
-        + "<div class=\"r-body\"><div class=\"now\"><div class=\"step-ico\">" + this._emoji(cur.title) + "</div><div class=\"step-t\">" + esc(cur.title) + "</div>" + due + stars + "</div>"
+        + "<div class=\"r-body\"><div class=\"now\"" + this._sayAttr(cur.title) + "><div class=\"step-ico\">" + this._stepIco(cur) + "</div><div class=\"step-t\">" + esc(cur.title) + "</div>" + due + stars + "</div>"
         + (timers.length ? "<div class=\"r-side\">" + this._visualTimerHtml(timers[0]) + then + "</div>" : "<div class=\"r-side\">" + then + "</div>") + "</div>"
-        + "<button class=\"big-btn\" data-act=\"step\" data-id=\"" + esc(cur.id) + "\">✔ " + esc(this._t("companion.done", "Done!")) + "</button></div>";
+        + "<div class=\"r-foot\"><button class=\"big-btn" + this._armedCls("step", cur.id) + "\" data-act=\"step\" data-id=\"" + esc(cur.id) + "\">✔ " + esc(this._armedLabel("step", cur.id, this._t("companion.done", "Done!"))) + "</button>" + this._helpBtnHtml() + "</div></div>";
     }
     _allDoneHtml(cat) {
       return "<div class=\"center alldone\"><div class=\"party\">\u{1F389}</div><h1>" + esc(this._t("companion.routine_done", "%routine% done!", { routine: this._routineTitle(cat) })) + "</h1><p>" + esc(this._t("companion.great_job", "Great job!")) + "</p>" + this._starsHtml() + "</div>";
@@ -2106,25 +2473,215 @@ if (!window.__fhHolidayTheme) {
       const timers = this._myTimers();
       const cd = this._countdown();
       const blocks = [];
+      const care = !!cfg.care;
       if (timers.length) blocks.push(this._visualTimerHtml(timers[0], true));
-      if (ev) {
+      this._screenBlocks(timers).forEach((b) => blocks.push(b));
+      // medicines: one that's waiting first, otherwise when the next one is
+      if (this._screenOn("meds")) {
+        const doses = this._doses();
+        const wait = doses.find((d) => d.status === "due" || d.status === "missed");
+        const next = doses.find((d) => d.status === "soon" || d.status === "later");
+        if (wait) blocks.push("<div class=\"card med\" data-act=\"open-meds\"><span class=\"c-ico\">" + this._medIcon(wait.med) + "</span><span class=\"c-txt\">" + this._medLine(wait) + "</span><button class=\"big-btn small\" data-act=\"med-take\" data-id=\"" + esc(wait.key) + "\">✔</button></div>");
+        const lowMed = (((this._state && this._state.meds && this._state.meds.meds) || {}).items || []).find((it) => { const sp = this._supply(it.id); return sp && (sp.low || sp.out); });
+        if (!wait && lowMed) {
+          const sp = this._supply(lowMed.id);
+          blocks.push("<div class=\"card med low\" data-act=\"open-meds\"><span class=\"c-ico\">\u{1F504}</span><span class=\"c-txt\"><b>" + esc(lowMed.name) + "</b><span>" + esc(sp.out ? this._t("companion.med_out", "Out - time for a refill") : this._t("companion.med_refill_soon", "Refill soon") + " · " + this._supplyText(sp)) + "</span></span></div>");
+        }
+        if (wait) { /* the waiting dose is above */ }
+        else if (next) blocks.push("<div class=\"card med\" data-act=\"open-meds\"><span class=\"c-ico\">" + this._medIcon(next.med) + "</span><span class=\"c-txt\"><b>" + esc(this._t("companion.next_med", "Next medicine")) + "</b><span>" + esc(this._medWhen(next) + " · " + next.med.name) + "</span></span></div>");
+      }
+      if (cfg.glance && !care) blocks.push(this._glanceHtml(3));
+      else if (ev) {
         const mins = Math.round((ev.start.getTime() - Date.now()) / 60000);
-        const when = mins <= 0 ? this._t("companion.happening_now", "Now") : mins < 60 ? this._t("companion.in_min", "in %n% min", { n: mins }) : this._fmtTime(ev.start);
+        const when = mins <= 0 ? this._t("companion.happening_now", "Now") : mins < 60 ? this._t("companion.in_min", "in %n% min", { n: mins }) : care && mins < 180 ? this._fmtTime(ev.start) + " · " + this._t("companion.in_hr_min", "in %h% hr %m% min", { h: Math.floor(mins / 60), m: mins % 60 }) : this._fmtTime(ev.start);
         const m = LEAD_EMOJI ? ev.title.match(LEAD_EMOJI) : null;
         blocks.push("<div class=\"card ev\"><span class=\"c-ico\">" + (m ? m[1] : "\u{1F552}") + "</span><span class=\"c-txt\"><b>" + esc(m ? ev.title.slice(m[0].length).trim() : ev.title) + "</b><span>" + esc(when) + "</span></span></div>");
       }
       if (chores.length && this._screenOn("jobs")) {
         const c = chores[0];
-        blocks.push("<div class=\"card job\" data-act=\"open-jobs\"><span class=\"c-ico\">" + this._emoji(c.title) + "</span><span class=\"c-txt\"><b>" + esc(c.title) + "</b><span>" + esc(chores.length > 1 ? this._t("companion.jobs_left", "%n% jobs left", { n: chores.length }) : this._t("companion.one_job_left", "Your last job")) + "</span></span><button class=\"big-btn small\" data-act=\"chore\" data-id=\"" + esc(c.id) + "\">✔</button></div>");
+        blocks.push("<div class=\"card job\" data-act=\"open-jobs\"><span class=\"c-ico\"" + this._sayAttr(c.title) + ">" + this._emoji(c.title) + "</span><span class=\"c-txt\"><b>" + esc(c.title) + "</b><span>" + esc(chores.length > 1 ? this._t("companion.jobs_left", "%n% jobs left", { n: chores.length }) : this._t("companion.one_job_left", "Your last job")) + "</span></span><button class=\"big-btn small" + this._armedCls("chore", c.id) + "\" data-act=\"chore\" data-id=\"" + esc(c.id) + "\">" + (this._armedCls("chore", c.id) ? esc(this._t("companion.tap_again", "Tap again!")) : "✔") + "</button></div>");
       }
-      if (cd && blocks.length < 3) blocks.push("<div class=\"card cd\"><span class=\"c-ico\">\u{1F31F}</span><span class=\"c-txt\"><b>" + esc(cd.days === 1 ? this._t("companion.one_sleep", "1 sleep until %what%!", { what: cd.label }) : this._t("companion.n_sleeps", "%n% sleeps until %what%!", { n: cd.days, what: cd.label })) + "</b></span></div>");
+      if (cd && blocks.length < 3) blocks.push("<div class=\"card cd\"><span class=\"c-ico\">\u{1F31F}</span><span class=\"c-txt\"><b>" + esc(care
+        ? (cd.days === 1 ? this._t("companion.one_day", "%what% is tomorrow", { what: cd.label }) : this._t("companion.n_days", "%n% days until %what%", { n: cd.days, what: cd.label }))
+        : (cd.days === 1 ? this._t("companion.one_sleep", "1 sleep until %what%!", { what: cd.label }) : this._t("companion.n_sleeps", "%n% sleeps until %what%!", { n: cd.days, what: cd.label }))) + "</b></span></div>");
       let bedLine = "";
       if (mode === "bedtime") {
         const bt = this._state && this._state.bedtime_today ? this._state.bedtime_today : cfg.bedtime;
         bedLine = "<div class=\"bed-line\">\u{1F319} " + esc(this._t("companion.bedtime_at", "Bedtime at %time%", { time: this._fmtHHMM(bt) })) + "</div>";
       }
-      return "<div class=\"day\"><div class=\"day-main\">" + this._clockHtml("clock-big") + this._infoRowHtml() + bedLine + this._starsHtml() + "</div><div class=\"day-side\">" + (blocks.join("") || "<div class=\"card free\"><span class=\"c-ico\">\u{1F60E}</span><span class=\"c-txt\"><b>" + esc(this._t("companion.free_time", "Free time!")) + "</b></span></div>") + "</div></div>";
+      return "<div class=\"day\"><div class=\"day-main\">" + this._clockHtml("clock-big") + this._infoRowHtml() + bedLine + this._starsHtml() + this._helpBtnHtml() + "</div><div class=\"day-side\">" + (blocks.join("") || "<div class=\"card free\"><span class=\"c-ico\">" + (care ? "\u{2615}" : "\u{1F60E}") + "</span><span class=\"c-txt\"><b>" + esc(care ? this._t("companion.nothing_planned", "Nothing else planned today") : this._t("companion.free_time", "Free time!")) + "</b></span></div>") + "</div></div>";
     }
+    // -- For any age (2026.11.3, issue #44): read aloud, two taps, routine tiles, time windows, guided jobs --------------
+    // read something out, when this child's screen reads things out (a child who can't read yet)
+    _say(text) {
+      if (this._cfg().readAloud && text) this._speak(text);
+    }
+    // a tap on a picture or a name: read it out (nothing else happens)
+    _sayTap(text) {
+      if (!text) return;
+      this._speak(text);
+    }
+    // the attributes that make a picture or a name read itself out when tapped
+    _sayAttr(text) {
+      return this._cfg().readAloud ? " data-act=\"say\" data-say=\"" + esc(text) + "\"" : "";
+    }
+    // two taps: the first one says what the job is and lights up the button; the second one does it
+    _armOrGo(kind, id) {
+      const item = kind === "step" ? (this._routines || []).find((i) => i.id === id) : (this._chores || []).find((c) => c.id === id);
+      const title = (item && item.title) || "";
+      const key = kind + ":" + id;
+      if (this._cfg().twoTapDone && !(this._armed === key && this._armedAt > Date.now() - 6000)) {
+        if (kind === "step" && item && this._stepLocked(item)) { this._sayTap(this._lockText(item.category)); return true; }
+        this._armed = key;
+        this._armedAt = Date.now();
+        if (this._cfg().readAloud) this._speak(this._t("companion.tap_again_say", "%job%. Tap again when it's done!", { job: title }));
+        this._render();
+        setTimeout(() => this._render(), 6100);
+        return true;
+      }
+      this._armed = "";
+      if (item && this._startGuide(kind, id, title)) return true;
+      return false;
+    }
+    _armedCls(kind, id) {
+      return this._armed === kind + ":" + id && this._armedAt > Date.now() - 6000 ? " armed" : "";
+    }
+    _armedLabel(kind, id, normal) {
+      return this._armedCls(kind, id) ? this._t("companion.tap_again", "Tap again!") : normal;
+    }
+    // -- guided jobs ----
+    _guideFor(title) {
+      const cfg = this._cfg();
+      if (!cfg.guided) return null;
+      const t = String(title || "").toLowerCase();
+      const own = (cfg.guides || []).find((g) => g && g.title && t.indexOf(String(g.title).toLowerCase()) >= 0);
+      if (own) return { icon: own.icon || "\u2B50", steps: own.steps.map((st) => ({ icon: st.icon || own.icon || "\u2B50", say: st.say, seconds: Number(st.seconds) || 20 })) };
+      const off = cfg.guidesOff || [];
+      const key = Object.keys(GUIDES).find((k) => off.indexOf(k) < 0 && GUIDES[k].re.test(t));
+      if (!key) return null;
+      const g = GUIDES[key];
+      return { icon: g.icon, steps: g.steps.map((st) => ({ icon: st[0], say: this._t("companion." + st[1], st[2]), seconds: st[3] })) };
+    }
+    _startGuide(kind, id, title) {
+      const g = this._guideFor(title);
+      if (!g || !g.steps.length) return false;
+      this._guide = { kind, id, title, icon: g.icon, steps: g.steps, i: -1, until: 0 };
+      this._guideNext();
+      return true;
+    }
+    _guideNext() {
+      const g = this._guide;
+      if (!g) return;
+      g.i += 1;
+      if (g.i >= g.steps.length) {
+        this._guide = null;
+        this._event("guide_done", { title: g.title });
+        if (g.kind === "step") this._doneStep(g.id);
+        else this._doneChore(g.id);
+        return;
+      }
+      const st = g.steps[g.i];
+      g.until = Date.now() + Math.max(1, st.seconds) * 1000;
+      if (this._sound && g.i > 0) this._sound.ding();
+      this._speak(st.say);
+      this._render();
+    }
+    _guideHtml() {
+      const g = this._guide;
+      const st = g.steps[Math.max(0, g.i)] || g.steps[0];
+      const left = Math.max(0, Math.ceil((g.until - Date.now()) / 1000));
+      const dots = g.steps.map((x, i) => "<i class=\"" + (i < g.i ? "d" : i === g.i ? "c" : "") + "\"></i>").join("");
+      return "<div class=\"guide\"><div class=\"gd-head\"><span class=\"gd-title\">" + esc(g.icon) + " " + esc(g.title) + "</span><span class=\"dots\">" + dots + "</span></div>"
+        + "<div class=\"gd-body\"><div class=\"gd-ring\"><svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"47\" class=\"vt-bg\"></circle><path class=\"vt-arc gd-arc\" d=\"" + this._arc(left / Math.max(1, st.seconds)) + "\"></path></svg><span class=\"gd-ico\">" + esc(st.icon) + "</span></div>"
+        + "<div class=\"gd-say\" data-act=\"say\" data-say=\"" + esc(st.say) + "\">" + esc(st.say) + "</div><div class=\"gd-left\">" + left + "</div></div>"
+        + "<div class=\"gd-row\"><button class=\"gd-stop\" data-act=\"guide-stop\">✕ " + esc(this._t("companion.guide_stop", "Stop")) + "</button><button class=\"big-btn small gd-next\" data-act=\"guide-next\">" + esc(g.i >= g.steps.length - 1 ? this._t("companion.done", "Done!") : this._t("companion.guide_next", "Next")) + " ➜</button></div></div>";
+    }
+    _confettiHtml() {
+      const bits = ["\u{1F389}", "\u2B50", "\u{1F38A}", "\u{1F31F}", "\u{1F49B}", "\u2728"];
+      let h = "<div class=\"confetti\">";
+      for (let i = 0; i < 24; i++) h += "<span style=\"left:" + ((i * 37) % 100) + "%;-webkit-animation-delay:" + (i % 8) * 0.25 + "s;animation-delay:" + (i % 8) * 0.25 + "s\">" + bits[i % bits.length] + "</span>";
+      return h + "</div>";
+    }
+    // -- routine tabs and tiles ----
+    _tabs() {
+      return ["morning", "afternoon", "night"].filter((c) => this._routineSteps(c).length > 0);
+    }
+    _minsOf(hhmm) {
+      const p = String(hhmm || "").split(":");
+      return p.length === 2 ? Number(p[0]) * 60 + Number(p[1]) : null;
+    }
+    // "open", "before" or "after", from the routine's part of the day (only when time windows are on)
+    _windowState(cat) {
+      const cfg = this._cfg();
+      // the routine on screen right now is always open (a grown-up's "Bedtime now" too)
+      if (!cfg.timeWindows || ROUTINE_FOR_MODE[this._mode()] === cat) return "open";
+      const w = (this._state && this._state.windows && this._state.windows[cat]) || null;
+      if (!w) return "open";
+      const d = new Date();
+      const t = d.getHours() * 60 + d.getMinutes();
+      const a = this._minsOf(w[0]);
+      let b = this._minsOf(w[1]);
+      const ext = this._state && this._state.extend && this._state.extend[cat];
+      if (ext) { const u = new Date(ext); if (!isNaN(u.getTime()) && u.getTime() > Date.now()) b = Math.max(b, u.getHours() * 60 + u.getMinutes() + (dayKey(u) !== dayKey(d) ? 1440 : 0)); }
+      if (t < a) return "before";
+      if (t >= b) return "after";
+      return "open";
+    }
+    _stepLocked(item) {
+      return this._windowState(item.category) !== "open";
+    }
+    _lockText(cat) {
+      const st = this._windowState(cat);
+      const w = (this._state && this._state.windows && this._state.windows[cat]) || null;
+      if (st === "before") return w ? this._t("companion.not_yet_at", "Not yet! At %time%", { time: this._fmtHHMM(w[0]) }) : this._t("companion.not_yet", "Not yet!");
+      return this._t("companion.finished_today", "Finished for today");
+    }
+    _tapTile(id) {
+      const item = (this._routines || []).find((i) => i.id === id);
+      if (!item) return;
+      if (item.done) { this._sayTap(item.title + " ✓"); return; }
+      if (this._stepLocked(item)) { this._sayTap(this._lockText(item.category)); return; }
+      if (this._armOrGo("step", id)) return;
+      this._doneStep(id);
+    }
+    _tilesHtml(cat) {
+      const tabs = this._tabs();
+      if (tabs.indexOf(cat) < 0) cat = tabs[0];
+      if (!cat) return this._dayHtml();
+      const steps = this._routineSteps(cat);
+      const left = steps.filter((s) => !s.done);
+      const doneN = steps.length - left.length;
+      const ws = this._windowState(cat);
+      const tabIco = { morning: "\u{1F305}", afternoon: "\u{1F392}", night: "\u{1F319}" };
+      const tabsHtml = tabs.map((c) => "<button class=\"r-tab" + (c === cat ? " on" : "") + (this._windowState(c) !== "open" ? " shut" : "") + "\" data-act=\"r-tab\" data-id=\"" + c + "\">" + tabIco[c] + " " + esc(this._routineTitle(c)) + "</button>").join("");
+      const cur = left[0];
+      const next = left[1];
+      let banner;
+      if (ws !== "open") banner = "<div class=\"t-banner shut\">" + (ws === "before" ? "\u{1F512} " : "\u{1F319} ") + esc(this._lockText(cat)) + "</div>";
+      else if (cur) banner = "<div class=\"t-banner\"><span" + this._sayAttr(cur.title) + "><b>" + esc(this._t("companion.time_for", "Time for")) + "</b> " + this._emoji(cur.title) + " " + esc(cur.title) + "</span>" + (next ? "<span class=\"t-next\"" + this._sayAttr(next.title) + ">" + esc(this._t("companion.next", "Next")) + ": " + this._emoji(next.title) + " " + esc(next.title) + "</span>" : "") + "</div>";
+      else banner = "<div class=\"t-banner done\">\u{1F389} " + esc(this._t("companion.all_done_short", "All done! \u{1F389}")) + "</div>";
+      const tiles = steps.map((s) => {
+        const cls = "tile" + (s.done ? " done" : "") + (s === cur && ws === "open" ? " cur" : "") + (ws !== "open" ? " shut" : "") + this._armedCls("step", s.id);
+        const tag = s.done ? "<span class=\"tile-tick\">✓</span>" : ws === "before" ? "<span class=\"tile-tick lock\">\u{1F512}</span>" : this._armedCls("step", s.id) ? "<span class=\"tile-tick go\">" + esc(this._t("companion.tap_again", "Tap again!")) + "</span>" : "";
+        return "<button class=\"" + cls + "\" data-act=\"tile\" data-id=\"" + esc(s.id) + "\"><span class=\"tile-ico\">" + this._emoji(s.title) + "</span><span class=\"tile-t\">" + esc(s.title) + "</span>" + (s.star_value && !s.done ? "<span class=\"tile-st\">+" + s.star_value + " ⭐</span>" : "") + tag + "</button>";
+      }).join("");
+      return "<div class=\"tiles-wrap\"><div class=\"r-tabs\">" + tabsHtml + "</div>"
+        + "<div class=\"t-prog\"><span class=\"bar\"><i style=\"width:" + (steps.length ? Math.round((doneN / steps.length) * 100) : 0) + "%\"></i></span><span class=\"r-count\">" + doneN + "/" + steps.length + "</span>" + this._helpBtnHtml() + "</div>"
+        + banner + "<div class=\"tiles\">" + tiles + "</div></div>";
+    }
+    async _moreTime() {
+      const cat = ROUTINE_FOR_MODE[this._mode()] || this._tab || "";
+      try {
+        const r = await this._ws(Object.assign({ type: "family_hub/companion/more_time", user_id: this._uid(), minutes: 30 }, cat ? { category: cat } : {}));
+        if (this._state) this._state.extend = (r && r.extend) || {};
+        this._grownups = false;
+        this._guError = "";
+      } catch (e) {
+        this._guError = (e && e.message) || this._t("companion.gu_failed", "Couldn't change it - a grown-up needs to be signed in.");
+      }
+      this._render();
+    }
+
     // -- My jobs / My rewards: opened from the day screen, back to the clock after a minute without a tap --------------
     _panelOpen() {
       return !!this._panel && Date.now() - (this._panelAt || 0) < 60000;
@@ -2204,8 +2761,10 @@ if (!window.__fhHolidayTheme) {
     }
     _screens() {
       const cfg = this._cfg();
-      return ["myday", "jobs", "rewards", "wishes", "timers", "room"].filter((k) => {
+      return ["routines", "myday", "meds", "jobs", "rewards", "wishes", "timers", "room"].filter((k) => {
+        if (k === "routines") return !!cfg.routineTiles && this._tabs().length > 0;
         if (!this._screenOn(k)) return false;
+        if (k === "meds") return !!(this._state && this._state.meds);
         if (k === "wishes") return !!this._wishEntity();
         if (k === "timers") return !!(cfg.timers || []).length || cfg.customTimer !== false;
         if (k === "room") return !!(cfg.roomButtons || []).length || !!(cfg.infoSensors || []).length;
@@ -2216,7 +2775,9 @@ if (!window.__fhHolidayTheme) {
       const on = this._panelOpen() ? this._panel : "home";
       const jobs = this._openChores().length;
       const NAV = {
+        routines: ["\u{1F308}", this._t("companion.nav_routines", "Routines")],
         myday: ["\u{1F4C5}", this._t("companion.nav_myday", "My day")],
+        meds: ["\u{1F48A}", this._t("companion.nav_meds", "Medicines")],
         jobs: ["✅", this._t("companion.nav_jobs", "Jobs")],
         rewards: ["⭐", this._t("companion.nav_rewards", "Rewards")],
         wishes: ["\u{1F381}", this._t("companion.nav_wishes", "Wishes")],
@@ -2226,12 +2787,14 @@ if (!window.__fhHolidayTheme) {
       const b = (key, act, ico, label, badge) => "<button class=\"nav-btn" + (on === key ? " on" : "") + "\" data-act=\"" + act + "\" data-id=\"" + key + "\"><span class=\"nav-ico\">" + ico + "</span><span class=\"nav-lbl\">" + esc(label) + "</span>" + (badge ? "<span class=\"nav-badge\">" + esc(badge) + "</span>" : "") + "</button>";
       const list = this._screens();
       return "<div class=\"nav-in" + (list.length > 4 ? " many" : "") + "\">" + b("home", "nav-home", "\u{1F552}", this._t("companion.nav_clock", "Clock"), "")
-        + list.map((k) => b(k, "open-screen", NAV[k][0], NAV[k][1], k === "jobs" && jobs ? String(jobs) : "")).join("") + "</div>";
+        + list.map((k) => b(k, "open-screen", NAV[k][0], NAV[k][1], k === "jobs" && jobs ? String(jobs) : k === "meds" && this._medsAlerting(true).length ? String(this._medsAlerting(true).length) : "")).join("") + "</div>";
     }
     _screenHtml(which) {
+      if (which === "routines") return this._tilesHtml(this._tab || ROUTINE_FOR_MODE[this._mode()] || this._tabs()[0]);
       if (which === "jobs") return this._jobsHtml();
       if (which === "rewards") return this._rewardsHtml();
       if (which === "myday") return this._mydayHtml();
+      if (which === "meds") return this._medsHtml();
       if (which === "wishes") return this._wishesHtml();
       if (which === "timers") return this._timersHtml();
       if (which === "room") return this._roomHtml();
@@ -2253,21 +2816,52 @@ if (!window.__fhHolidayTheme) {
       const allDay = evs.filter((e) => e.allDay).map((e) => { const x = this._eventIcon(e.title); return "<span class=\"md-chip\">" + x.ico + " " + esc(x.title) + "</span>"; }).join("");
       const timed = evs.filter((e) => !e.allDay);
       const nextIdx = timed.findIndex((e) => e.start.getTime() > now);
+      const minsOf = (d) => d.getHours() * 60 + d.getMinutes();
+      const rowAt = [];
       const rows = timed.map((e, i) => {
         const x = this._eventIcon(e.title);
         const past = e.end.getTime() <= now;
         const cur = !past && e.start.getTime() <= now;
         const cls = past ? " past" : cur ? " cur" : i === nextIdx ? " next" : "";
         const tag = cur ? "<span class=\"md-tag\">" + esc(this._t("companion.now", "Now")) + "</span>" : past ? "<span class=\"md-tick\">✓</span>" : "";
+        rowAt.push(minsOf(e.start));
         return "<div class=\"md-row" + cls + "\"><span class=\"md-time\">" + esc(this._fmtTime(e.start)) + "</span><span class=\"md-ico\">" + x.ico + "</span><span class=\"md-t\">" + esc(x.title) + "</span>" + tag + "</div>";
+      });
+      if (this._screenOn("meds")) {
+        this._doses().filter((d) => d.time).forEach((d) => {
+          const done = d.status === "taken" || d.status === "skipped";
+          const p = d.time.split(":");
+          const at = Number(p[0]) * 60 + Number(p[1]);
+          const tag = done ? "<span class=\"md-tick\">✓</span>" : d.status === "due" || d.status === "missed" ? "<button class=\"big-btn small\" data-act=\"med-take\" data-id=\"" + esc(d.key) + "\">✔</button>" : "";
+          const html = "<div class=\"md-row med" + (done ? " past" : d.status === "due" || d.status === "missed" ? " cur" : "") + "\"><span class=\"md-time\">" + esc(this._medWhen(d)) + "</span><span class=\"md-ico\">" + this._medIcon(d.med) + "</span><span class=\"md-t\">" + esc(d.med.name + (d.med.dose ? " · " + d.med.dose : "")) + "</span>" + tag + "</div>";
+          let i = rowAt.findIndex((m) => m > at);
+          if (i < 0) i = rowAt.length;
+          rowAt.splice(i, 0, at);
+          rows.splice(i, 0, html);
+        });
+      }
+      // 2026.11.3 (issue #44): their routines are in their day too
+      const rIco = { morning: "\u{1F305}", afternoon: "\u{1F392}", night: "\u{1F319}" };
+      this._tabs().forEach((c) => {
+        const w = this._state && this._state.windows && this._state.windows[c];
+        const at = w ? this._minsOf(w[0]) : c === "morning" ? 420 : c === "afternoon" ? 930 : 1140;
+        const steps = this._routineSteps(c);
+        const doneN = steps.filter((x) => x.done).length;
+        const all = doneN === steps.length;
+        const cur = !all && ROUTINE_FOR_MODE[this._mode()] === c;
+        const html = "<div class=\"md-row routine-row" + (all ? " past" : cur ? " cur" : "") + "\"" + (this._cfg().routineTiles ? " data-act=\"r-open\" data-id=\"" + c + "\"" : this._sayAttr(this._routineTitle(c))) + "><span class=\"md-time\">" + esc(w ? this._fmtHHMM(w[0]) : "") + "</span><span class=\"md-ico\">" + rIco[c] + "</span><span class=\"md-t\">" + esc(this._routineTitle(c)) + "</span>" + (all ? "<span class=\"md-tick\">✓</span>" : "<span class=\"md-tag n\">" + doneN + "/" + steps.length + "</span>") + "</div>";
+        let i = rowAt.findIndex((m) => m > at);
+        if (i < 0) i = rowAt.length;
+        rowAt.splice(i, 0, at);
+        rows.splice(i, 0, html);
       });
       const bt = this._state && this._state.bedtime_today ? this._state.bedtime_today : this._cfg().bedtime;
       if (bt) rows.push("<div class=\"md-row bed\"><span class=\"md-time\">" + esc(this._fmtHHMM(bt)) + "</span><span class=\"md-ico\">\u{1F319}</span><span class=\"md-t\">" + esc(this._t("companion.bedtime_row", "Bedtime")) + "</span></div>");
       let day = "";
-      try { day = new Date().toLocaleDateString(this._locale(), { weekday: "long" }); } catch (e) { day = ""; }
+      try { day = this._fmtD(new Date(), { weekday: "long" }); } catch (e) { day = ""; }
       return "<div class=\"panel\">" + this._panelHead(this._t("companion.my_day", "My day") + (day ? " · " + day : ""))
         + (allDay ? "<div class=\"md-chips\">" + allDay + "</div>" : "")
-        + "<div class=\"md-list\">" + (timed.length ? "" : "<div class=\"p-note\">" + esc(this._t("companion.nothing_today", "Nothing on the calendar today.")) + "</div>") + rows.join("") + "</div></div>";
+        + "<div class=\"md-list\">" + (rows.length ? "" : "<div class=\"p-note\">" + esc(this._t("companion.nothing_today", "Nothing on the calendar today.")) + "</div>") + rows.join("") + "</div></div>";
     }
 
     // -- Wish list: their own, as pictures with hearts; linked GoWish / Amazon lists fold up ----------------------
@@ -2543,7 +3137,7 @@ if (!window.__fhHolidayTheme) {
         d.setDate(d.getDate() + i);
         const key = dayKey(d);
         let wd = "";
-        try { wd = d.toLocaleDateString(this._locale(), { weekday: "narrow" }); } catch (e) { wd = ""; }
+        try { wd = this._fmtD(d, { weekday: "narrow" }); } catch (e) { wd = ""; }
         let mark;
         let cls;
         if (key < today) {
@@ -2571,8 +3165,8 @@ if (!window.__fhHolidayTheme) {
       else if (kind === "grab") right = "<button class=\"rw-get\" data-act=\"grab\" data-id=\"" + esc(c.id) + "\">" + esc(this._t("companion.mine", "Mine!")) + "</button>";
       else if (timer) right = "<span class=\"jb-tm\" data-timer=\"" + esc(timer.uid) + "\">⏱ <span class=\"vt-left\">" + esc(this._fmtLeft(this._timerLeft(timer))) + "</span></span>";
       else if (Number(c.timer_minutes) > 0) { right = "<button class=\"big-btn small play\" data-act=\"chore-timer\" data-id=\"" + esc(c.id) + "\">▶</button>"; sub = "⏱ " + this._t("companion.n_min", "%n% min", { n: Number(c.timer_minutes) }) + (sub ? " · " + sub : ""); }
-      else right = "<button class=\"big-btn small\" data-act=\"chore\" data-id=\"" + esc(c.id) + "\">✔</button>";
-      return "<div class=\"card p-row jb-" + kind + "\"><span class=\"c-ico\">" + this._emoji(c.title) + "</span><span class=\"c-txt\"><b>" + esc(c.title) + "</b>" + (sub ? "<span>" + esc(sub) + "</span>" : "") + "</span>" + right + "</div>";
+      else right = "<button class=\"big-btn small" + this._armedCls("chore", c.id) + "\" data-act=\"chore\" data-id=\"" + esc(c.id) + "\">" + (this._armedCls("chore", c.id) ? esc(this._t("companion.tap_again", "Tap again!")) : "✔") + "</button>";
+      return "<div class=\"card p-row jb-" + kind + "\"><span class=\"c-ico\"" + this._sayAttr(c.title) + ">" + this._emoji(c.title) + "</span><span class=\"c-txt\"" + this._sayAttr(c.title) + "><b>" + esc(c.title) + "</b>" + (sub ? "<span>" + esc(sub) + "</span>" : "") + "</span>" + right + "</div>";
     }
     _jobsHtml() {
       const uid = this._uid();
@@ -2745,17 +3339,166 @@ if (!window.__fhHolidayTheme) {
       await this._refreshAll();
       this._render();
     }
+    // -- Medicines (2026.11.3): today's doses from Family Hub (medications.py), with what was just tapped on top -----------
+    _doses() {
+      const m = this._state && this._state.meds;
+      if (!m || !m.today) return [];
+      const late = (m.meds && m.meds.alertAfter) || 120;
+      const now = new Date();
+      const t = now.getHours() * 60 + now.getMinutes();
+      const local = this._medLocal || {};
+      return m.today.map((d) => {
+        const x = Object.assign({}, d);
+        if (local[d.key] === "undo") { x.status = ""; x.taken_at = ""; }
+        else if (local[d.key]) { x.status = local[d.key]; x.taken_at = x.taken_at || now.toISOString(); }
+        if (x.status === "as_needed") {
+          if (local[d.key + "+"]) x.taken_at = (x.taken_at || []).concat([now.toISOString()]);
+          return x;
+        }
+        if (x.status === "taken" || x.status === "skipped") return x;
+        const p = String(x.time || "00:00").split(":");
+        const mins = (Number(p[0]) || 0) * 60 + (Number(p[1]) || 0);
+        x.status = t < mins - 60 ? "later" : t < mins ? "soon" : t < mins + late ? "due" : "missed";
+        return x;
+      });
+    }
+    // the doses waiting on a tap (due or missed), minus the ones put off with Later
+    _medsAlerting(includeSnoozed) {
+      if (!this._screenOn("meds")) return [];
+      const now = Date.now();
+      const snooze = this._medSnooze || {};
+      return this._doses().filter((d) => (d.status === "due" || d.status === "missed") && (includeSnoozed || !(snooze[d.key] > now)));
+    }
+    _medsSig() {
+      return this._doses().map((d) => d.status).join(",") + "|" + Object.keys(this._medSnooze || {}).filter((k) => this._medSnooze[k] > Date.now()).length;
+    }
+    async _logMed(key, opts) {
+      this._medLocal = this._medLocal || {};
+      const asNeeded = /@n$/.test(key);
+      if (asNeeded && !opts.undo) this._medLocal[key + "+"] = true;
+      else this._medLocal[key] = opts.undo ? "undo" : opts.skipped ? "skipped" : "taken";
+      if (!opts.undo && !opts.skipped) this._celebrate("\u{1F48A} ✓");
+      else this._render();
+      try {
+        await this._ws(Object.assign({ type: "family_hub/meds/log", user_id: this._uid(), key }, opts.skipped ? { skipped: true } : {}, opts.undo ? { undo: true } : {}));
+      } catch (e) {
+        delete this._medLocal[key];
+        delete this._medLocal[key + "+"];
+        this._note = (e && e.message) || this._t("companion.med_failed", "Couldn't save that - try again.");
+      }
+      this._refreshState();
+    }
+    _snoozeMeds() {
+      this._medSnooze = this._medSnooze || {};
+      const until = Date.now() + 10 * 60000;
+      this._medsAlerting().forEach((d) => { this._medSnooze[d.key] = until; });
+      this._render();
+    }
+    // what's left of a medicine whose supply is counted (medications.supply_info), or null
+    _supply(medId) {
+      const m = this._state && this._state.meds;
+      return (m && m.supply && m.supply[medId]) || null;
+    }
+    _supplyText(sp) {
+      if (!sp) return "";
+      const n = Number(sp.left);
+      const left = this._t("companion.med_left", "%n% left", { n: String(Math.round(n * 100) / 100) });
+      return sp.days_left !== null && sp.days_left !== undefined ? left + " · " + this._t("companion.med_days_left", "about %n% days", { n: sp.days_left }) : left;
+    }
+    _refillBtn(med) {
+      return med && med.packSize ? "<button class=\"mr-undo refill\" data-act=\"med-refill\" data-id=\"" + esc(med.id) + "\">\u{1F504} " + esc(this._t("companion.med_got_refill", "Got a refill")) + "</button>" : "";
+    }
+    async _refillMed(id) {
+      try {
+        await this._ws({ type: "family_hub/meds/set_supply", user_id: this._uid(), med_id: id, refill: true });
+        this._celebrate("\u{1F504} ✓");
+      } catch (e) {
+        this._note = (e && e.message) || this._t("companion.med_failed", "Couldn't save that - try again.");
+      }
+      this._refreshState();
+    }
+    _medIcon(med) {
+      return esc((med && med.icon) || "\u{1F48A}");
+    }
+    _medWhen(d) {
+      if (!d.time) return "";
+      return this._fmtHHMM(d.time);
+    }
+    _medLine(d) {
+      return "<b>" + esc(d.med.name) + "</b>" + (d.med.dose ? "<span>" + esc(d.med.dose) + "</span>" : "");
+    }
+    _takenAt(iso) {
+      if (!iso) return "";
+      try { return this._fmtTime(new Date(iso)); } catch (e) { return ""; }
+    }
+    _medAlertHtml(due) {
+      const rows = due.map((d) => "<div class=\"ma-row\"><span class=\"c-ico\">" + this._medIcon(d.med) + "</span><span class=\"c-txt\">" + this._medLine(d)
+        + "<span>" + esc(d.status === "missed" ? this._t("companion.med_was_due", "Was due at %time%", { time: this._medWhen(d) }) : this._medWhen(d)) + (d.med.note ? " · " + esc(d.med.note) : "") + "</span></span>"
+        + "<button class=\"big-btn small\" data-act=\"med-take\" data-id=\"" + esc(d.key) + "\">✔ " + esc(this._t("companion.med_taken_btn", "Taken")) + "</button></div>").join("");
+      return "<div class=\"msg med-alert\"><div class=\"msg-ico\">\u{1F48A}</div><div class=\"msg-t\">" + esc(this._t("companion.med_time", "Time for your medicine")) + "</div><div class=\"ma-list\">" + rows + "</div>"
+        + "<button class=\"ma-later\" data-act=\"med-later\">" + esc(this._t("companion.med_later", "Remind me in 10 minutes")) + "</button></div>";
+    }
+    _medsHtml() {
+      const doses = this._doses();
+      const rows = doses.map((d) => {
+        let right = "";
+        let cls = " " + d.status;
+        if (d.status === "as_needed") {
+          const n = (d.taken_at || []).length;
+          const last = n ? this._takenAt(d.taken_at[n - 1]) : "";
+          right = "<span class=\"mr-st\">" + esc(n ? this._t("companion.med_as_needed_n", "%n% today, last at %time%", { n, time: last }) : this._t("companion.med_as_needed", "When needed")) + "</span>"
+            + (n ? "<button class=\"mr-undo\" data-act=\"med-undo\" data-id=\"" + esc(d.key) + "\">" + esc(this._t("companion.med_undo", "Undo")) + "</button>" : "")
+            + "<button class=\"big-btn small\" data-act=\"med-take\" data-id=\"" + esc(d.key) + "\">+ " + esc(this._t("companion.med_took_one", "Took one")) + "</button>";
+        } else if (d.status === "taken" || d.status === "skipped") {
+          right = "<span class=\"mr-st ok\">" + (d.status === "taken" ? "✓ " + esc(this._t("companion.med_taken_at", "Taken %time%", { time: this._takenAt(d.taken_at) })) : esc(this._t("companion.med_skipped", "Skipped"))) + "</span>"
+            + "<button class=\"mr-undo\" data-act=\"med-undo\" data-id=\"" + esc(d.key) + "\">" + esc(this._t("companion.med_undo", "Undo")) + "</button>";
+        } else if (d.status === "due" || d.status === "missed") {
+          right = (d.status === "missed" ? "<span class=\"mr-st late\">" + esc(this._t("companion.med_late", "Late")) + "</span>" : "")
+            + "<button class=\"mr-undo\" data-act=\"med-skip\" data-id=\"" + esc(d.key) + "\">" + esc(this._t("companion.med_skip", "Skip")) + "</button>"
+            + "<button class=\"big-btn small\" data-act=\"med-take\" data-id=\"" + esc(d.key) + "\">✔ " + esc(this._t("companion.med_taken_btn", "Taken")) + "</button>";
+        } else {
+          right = "<span class=\"mr-st\">" + esc(d.status === "soon" ? this._t("companion.med_soon", "Soon") : this._t("companion.med_later_today", "Later")) + "</span>";
+        }
+        const sp = this._supply(d.med.id);
+        const supply = sp ? "<span class=\"mr-supply" + (sp.out ? " out" : sp.low ? " low" : "") + "\">" + esc((sp.out ? this._t("companion.med_out", "Out - time for a refill") : sp.low ? this._t("companion.med_refill_soon", "Refill soon") + " · " : "") + (sp.out ? "" : this._supplyText(sp))) + "</span>" : "";
+        return "<div class=\"mr" + cls + "\"><span class=\"mr-time\">" + esc(this._medWhen(d)) + "</span><span class=\"c-ico\">" + this._medIcon(d.med) + "</span><span class=\"c-txt\">" + this._medLine(d)
+          + (d.med.note ? "<span>" + esc(d.med.note) + "</span>" : "") + supply + "</span><span class=\"mr-act\">" + right + (sp && (sp.low || sp.out) ? this._refillBtn(d.med) : "") + "</span></div>";
+      });
+      const left = doses.filter((d) => d.status !== "taken" && d.status !== "skipped" && d.status !== "as_needed").length;
+      const note = this._note ? "<div class=\"p-note p-msg\">" + esc(this._note) + "</div>" : "";
+      return "<div class=\"panel\">" + this._panelHead(this._t("companion.meds_title", "Medicines"))
+        + "<div class=\"p-note\">" + esc(doses.length ? (left ? this._t("companion.meds_left", "%n% still to take today", { n: left }) : this._t("companion.meds_all_done", "All done for today")) : this._t("companion.meds_none", "No medicines today.")) + "</div>" + note
+        + "<div class=\"md-list\">" + rows.join("") + "</div></div>";
+    }
+    // -- Care: the help button (two taps), which tells the people chosen in their settings ------------------------------
+    _tapHelp() {
+      if (this._helpSure > Date.now()) { this._helpSure = 0; this._startComfort(); return; }
+      this._helpSure = Date.now() + 5000;
+      this._render();
+      setTimeout(() => this._render(), 5100);
+    }
+    _helpBtnHtml() {
+      if (!this._cfg().care) return this._cfg().hugAllDay ? "<button class=\"hug-btn\" data-act=\"comfort\">\u{1F49B} " + esc(this._t("companion.comfort", "I need a hug")) + "</button>" : "";
+      const sure = this._helpSure > Date.now();
+      return "<button class=\"help-btn" + (sure ? " sure" : "") + "\" data-act=\"help\">\u{1F198} " + esc(sure ? this._t("companion.help_sure", "Tap again to call for help") : this._t("companion.help", "I need help")) + "</button>";
+    }
+    _msgText(m) {
+      if (m && m.kind === "coming") return m.from_name ? this._t("companion.coming_name", "%name% is coming! \u{1F49B}", { name: String(m.from_name).split(" ")[0] }) : this._t("companion.coming", "A grown-up is coming! \u{1F49B}");
+      return (m && m.text) || "";
+    }
     _messageHtml(m) {
-      return "<div class=\"msg\"><div class=\"msg-ico\">\u{1F48C}</div><div class=\"msg-t\">" + esc(m.text) + "</div>" + (m.from_name ? "<div class=\"msg-from\">" + esc(this._t("companion.from", "From %name%", { name: m.from_name })) + "</div>" : "")
+      return "<div class=\"msg\"><div class=\"msg-ico\">" + (m.kind === "coming" ? "\u{1F49B}" : "\u{1F48C}") + "</div><div class=\"msg-t\">" + esc(this._msgText(m)) + "</div>" + (m.from_name && m.kind !== "coming" ? "<div class=\"msg-from\">" + esc(this._t("companion.from", "From %name%", { name: m.from_name })) + "</div>" : "")
         + "<button class=\"big-btn\" data-act=\"ack\" data-id=\"" + esc(m.id) + "\">\u{1F44D} " + esc(this._t("companion.got_it", "Got it")) + "</button></div>";
     }
     _comfortHtml() {
+      if (this._cfg().care) return "<div class=\"comfort help\" data-act=\"comfort-stop\"><div class=\"msg-ico\">\u{1F198}</div><div class=\"msg-t\">" + esc(this._t("companion.help_sent", "Your family has been told")) + "</div><div class=\"comfort-sub\">" + esc(this._t("companion.help_sub", "Someone will check on you. Tap to close.")) + "</div></div>";
       return "<div class=\"comfort\" data-act=\"comfort-stop\"><div class=\"breathe\"></div><div class=\"breathe-t\"><span class=\"in\">" + esc(this._t("companion.breathe_in", "Breathe in...")) + "</span><span class=\"out\">" + esc(this._t("companion.breathe_out", "...and out")) + "</span></div><div class=\"comfort-sub\">" + esc(this._t("companion.comfort_sub", "A grown-up knows. Tap to close.")) + "</div></div>";
     }
     _grownupsHtml() {
       const b = (mode, label) => "<button class=\"gu-btn\" data-act=\"gu-mode\" data-id=\"" + mode + "\">" + esc(label) + "</button>";
       return "<div class=\"gu\"><h2>\u{1F512} " + esc(this._t("companion.grownups", "Grown-ups")) + "</h2><p>" + esc(this._t("companion.gu_hint", "For the next hour:")) + "</p><div class=\"gu-row\">"
         + b("bedtime", this._t("companion.gu_bedtime", "Bedtime now")) + b("sleep", this._t("companion.gu_sleep", "Sleep now")) + b("day", this._t("companion.gu_day", "Day")) + b("auto", this._t("companion.gu_auto", "Back to the schedule"))
+        + (this._cfg().timeWindows ? "<button class=\"gu-btn\" data-act=\"more-time\">\u23F3 " + esc(this._t("companion.gu_more_time", "30 more minutes for the routine")) + "</button>" : "")
         + "</div>" + (this._guError ? "<p class=\"gu-err\">" + esc(this._guError) + "</p>" : "") + "<button class=\"gu-close\" data-act=\"gu-close\">✕ " + esc(this._t("companion.close", "Close")) + "</button></div>";
     }
     _css() {
@@ -2819,12 +3562,27 @@ if (!window.__fhHolidayTheme) {
         // visual timer
         ".vt{position:relative;width:11em;height:11em}.vt svg{width:100%;height:100%}.vt-bg{fill:#fff;stroke:rgba(0,0,0,0.08);stroke-width:2}.vt-arc{fill:#e8554e}",
         ".vt-txt{position:absolute;left:0;right:0;bottom:-2.6em;text-align:center;line-height:1.15}.vt-txt b{display:block;font-size:1.1em}.vt-left{font-size:1.3em;font-weight:800}",
+        ".vt-lock{display:block;font-size:0.62em;font-weight:700;color:#b4542a;margin-top:0.25em}.vt-row .vt-lock{font-size:0.7em}.card.scr.locked b{color:#b4542a}",
         // day
         ".m-day{background:#fbf4e2}",
         ".day{height:100%;display:flex;align-items:center}",
         ".day-main{flex:1;display:flex;flex-direction:column;align-items:center;text-align:center}",
         ".day-side{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;padding-left:1em}",
         ".vt-row{width:auto;height:auto}.vt-row svg{width:3.6em;height:3.6em;margin-right:0.5em;flex:0 0 auto}.vt-row .vt-txt{position:static;text-align:left}",
+        // 2026.11.3.7 Teen: checklist, today at a glance, plain look
+        ".checklist{display:flex;flex-direction:column;height:100%}.cl-bar{flex:1;max-width:10em;height:0.45em;border-radius:1em;background:rgba(0,0,0,0.1);margin:0 0.6em;overflow:hidden}.cl-bar i{display:block;height:100%;background:#4caf50;border-radius:1em}",
+        ".cl-body{flex:1;display:flex;min-height:0;margin-top:0.5em}.cl-list{flex:1.3;min-width:0;overflow-y:auto;display:flex;flex-direction:column}.cl-side{flex:1;min-width:0;padding-left:0.8em;display:flex;flex-direction:column;justify-content:flex-start}",
+        ".cl-row{display:flex;align-items:center;width:100%;text-align:left;font:inherit;color:inherit;background:#fff;border:0;border-radius:0.8em;padding:0.55em 0.7em;margin:0 0 0.4em;box-shadow:0 0.1em 0 rgba(0,0,0,0.06);cursor:pointer;font-size:1.15em}",
+        ".cl-box{flex:0 0 auto;width:1.3em;height:1.3em;border-radius:0.35em;border:0.12em solid rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:center;font-weight:700;margin-right:0.6em;color:#fff}",
+        ".cl-row.done .cl-box{background:#4caf50;border-color:#4caf50}.cl-row.done .cl-t{text-decoration:line-through;opacity:0.55}.cl-row.done .cl-ico{opacity:0.5}",
+        ".cl-ico{font-size:1.2em;margin-right:0.5em}.cl-t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}.cl-due{opacity:0.6;font-size:0.85em;margin-left:0.5em;white-space:nowrap}",
+        ".m-bedtime .cl-row{background:rgba(255,255,255,0.12)}.m-bedtime .cl-box{border-color:rgba(255,255,255,0.5)}.m-bedtime .cl-bar{background:rgba(255,255,255,0.2)}",
+        ".gl-later .c-txt{line-height:1.3}.gl-h{opacity:0.6;font-size:0.85em !important;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:0.2em}.gl-row{display:flex;align-items:center;opacity:1 !important;font-size:1em !important}.gl-t{width:5.2em;opacity:0.6;flex:0 0 auto}.gl-i{margin-right:0.4em}.gl-n{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}",
+        ".checklist .r-count{margin-right:0.7em;white-space:nowrap}.checklist .r-title{white-space:nowrap}",
+        ".gl-wx small{font-weight:400;opacity:0.7;font-size:0.7em}",
+        ".plain.m-morning,.plain.m-day,.plain.m-wake{background:#f3f4f6}.plain.m-afternoon{background:#eef2f6}.plain .card,.plain .cl-row{box-shadow:0 0 0 1px rgba(0,0,0,0.06)}",
+        ".plain .step-ico{font-size:4em}.plain .then-ico{font-size:1.6em}.plain .c-ico{font-size:1.6em}.plain .sun{font-size:3em}.plain .plain-wake{opacity:0.6}",
+        ".tall .cl-body{flex-direction:column}.tall .cl-side{padding:0.6em 0 0;flex:0 0 auto}.tall .cl-list{flex:1 1 auto}",
         ".card{display:flex;align-items:center;background:#fff;border-radius:1.1em;padding:0.6em 0.8em;margin:0.3em 0;box-shadow:0 0.15em 0 rgba(0,0,0,0.06)}",
         ".m-bedtime .card{background:rgba(255,255,255,0.12)}",
         ".c-ico{font-size:2.2em;margin-right:0.4em}.c-txt{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.15}.c-txt b{font-size:1.3em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.c-txt span{opacity:0.7;font-size:1.05em}",
@@ -2864,6 +3622,26 @@ if (!window.__fhHolidayTheme) {
         ".m-bedtime .md-row{background:rgba(255,255,255,0.12)}",
         ".md-time{width:5.2em;flex:0 0 auto;font-weight:700;opacity:0.7;font-size:0.85em}.md-ico{font-size:1.5em;margin-right:0.4em}.md-t{flex:1;min-width:0;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
         ".md-row.past{opacity:0.45}.md-row.cur{box-shadow:0 0 0 0.15em #f0a030}.md-row.bed{opacity:0.8}",
+        // Medicines (2026.11.3)
+        ".mr{display:flex;align-items:center;flex-wrap:wrap;background:#fff;border-radius:1em;padding:0.45em 0.8em;margin:0 0 0.45em;font-size:1.15em;box-shadow:0 0.15em 0 rgba(0,0,0,0.06)}",
+        ".mr .c-ico{font-size:1.8em}.mr-time{width:4.8em;flex:0 0 auto;font-weight:700;opacity:0.7;font-size:0.9em}",
+        ".mr.taken,.mr.skipped{opacity:0.55}.mr.due{box-shadow:0 0 0 0.15em #f0a030}.mr.missed{box-shadow:0 0 0 0.15em #d9534f}",
+        ".mr-st{font-weight:800;font-size:0.9em;opacity:0.75;margin-left:0.4em}.mr-st.ok{color:#2f7d32;opacity:1}.mr-st.late{color:#d9534f;opacity:1}",
+        ".mr{flex-wrap:wrap}.mr .c-txt{flex:1 1 11em;min-width:0}.mr .c-txt b,.mr .c-txt span{white-space:normal;overflow:visible}.mr-act{flex:1 0 auto;margin-left:auto;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end}.mr-act>*{margin:0.15em 0 0.15em 0.4em}",
+        ".mr-supply{font-size:0.85em;font-weight:700;opacity:0.75}.mr-supply.low{color:#b06d10;opacity:1}.mr-supply.out{color:#d9534f;opacity:1}.mr-undo.refill{background:#fff1d6}",
+        ".mr-undo{background:#efe6cf;color:#3b352c;border-radius:1em;padding:0.3em 0.8em;margin-left:0.4em;font-size:0.85em;font-weight:700}",
+        ".md-row.med .big-btn.small{font-size:0.9em}",
+        ".med-alert{justify-content:flex-start;overflow-y:auto;padding-top:0.8em}.med-alert .msg-ico{font-size:2.4em;line-height:1.2;flex:0 0 auto}.med-alert .msg-t{font-size:1.8em;flex:0 0 auto}.ma-list{width:100%;max-width:34em;flex:0 0 auto}.ma-row,.ma-later{flex:0 0 auto}",
+        ".ma-row{display:flex;align-items:center;flex-wrap:wrap;text-align:left;background:#f6f1e4;border-radius:1em;padding:0.5em 0.8em;margin:0.3em 0}.ma-row .c-txt{flex:1 1 9em}.ma-row .c-txt b{white-space:normal}.ma-row .big-btn{margin-left:auto}",
+        // a phone: the Taken button goes under the medicine instead of squeezing its name
+        ".tall .ma-row .big-btn{flex:1 0 100%;margin:0.4em 0 0}",
+        ".m-sleep .help-btn{background:#2b1a10;color:#e0913a;box-shadow:none;font-weight:600;margin-top:1.4em}",
+        ".ma-later{background:none;color:#8c7f6e;font-size:1.1em;margin-top:0.6em;text-decoration:underline}",
+        ".help-btn{margin-top:0.8em;background:#d9534f;color:#fff;border-radius:2em;padding:0.5em 1.3em;font-size:1.25em;font-weight:800;box-shadow:0 0.2em 0 #a33a37}",
+        ".help-btn.sure{background:#f0a030;box-shadow:0 0.2em 0 #b06d10}",
+        ".comfort.help{background:#fff6e5;color:#3b352c;text-align:center;padding:1em}",
+        // Care: bigger words for older eyes
+        ".care .c-txt b{font-size:1.45em}.care .c-txt span{font-size:1.15em;opacity:0.8}.care .clock-date{font-size:1.35em;opacity:0.9}.care .md-row,.care .mr{font-size:1.35em}",
         ".md-tag{background:#f0a030;color:#fff;border-radius:1em;padding:0.1em 0.6em;font-size:0.75em;font-weight:800}.md-tick{color:#4caf50;font-weight:900}",
         // Wish list
         ".w-grid{display:flex;flex-wrap:wrap;margin:0 -0.25em}",
@@ -2933,6 +3711,39 @@ if (!window.__fhHolidayTheme) {
         ".tiny .nav-lbl{display:none}.tiny .nav-ico{margin-right:0}",
         ".nav-btn{min-width:0}.nav-in.tight .nav-lbl{display:none}.nav-in.tight .nav-ico{margin-right:0}",
         // on top
+        // 2026.11.3 (issue #44): for any age - hug all day, two taps, routine tiles, guided jobs, confetti
+        ".hug-btn{margin-top:0.7em;background:#f6c94a;color:#5a3d00;border-radius:2em;padding:0.55em 1.4em;font-size:1.35em;font-weight:800;box-shadow:0 0.22em 0 #c99a1c}",
+        ".hug-btn:active{-webkit-transform:translateY(0.12em);transform:translateY(0.12em)}",
+        ".r-foot{display:flex;align-items:center;justify-content:center;flex-wrap:wrap}.r-foot .big-btn{margin-right:0.5em}.r-foot .hug-btn{margin-top:0.4em;font-size:1.1em}",
+        ".big-btn.armed,.tile.armed{box-shadow:0 0 0 0.25em #fff,0 0 0 0.5em #4caf50 !important;-webkit-animation:armp 0.9s ease-in-out infinite;animation:armp 0.9s ease-in-out infinite}",
+        "@-webkit-keyframes armp{50%{-webkit-transform:scale(1.05)}}@keyframes armp{50%{transform:scale(1.05)}}",
+        ".tiles-wrap{height:100%;display:flex;flex-direction:column}",
+        ".r-tabs{display:flex;align-items:center;flex-wrap:wrap}.t-prog .hug-btn{margin:0 0 0 0.8em;font-size:1em;padding:0.35em 0.9em;flex:none}",
+        ".r-tab{background:rgba(255,255,255,0.6);color:inherit;border-radius:1.2em;padding:0.4em 0.9em;margin:0 0.4em 0.3em 0;font-size:1.15em;font-weight:800}",
+        ".r-tab.on{background:#f0a030;color:#fff}.r-tab.shut{opacity:0.6}",
+        ".t-prog{display:flex;align-items:center;margin:0.2em 0 0.3em}.t-prog .bar{flex:1;height:0.8em;margin:0 0.6em 0 0}.t-prog .bar i{background:#4caf50}.t-prog .r-count{font-weight:800}",
+        ".t-banner{display:flex;flex-wrap:wrap;align-items:center;background:#fff;border-radius:1em;padding:0.4em 0.8em;font-size:1.3em;margin-bottom:0.4em}",
+        ".t-banner b{margin-right:0.3em}.t-next{margin-left:auto;opacity:0.7;font-size:0.85em}.t-banner.shut{background:rgba(255,255,255,0.55);font-weight:800}.t-banner.done{font-weight:800}",
+        ".tiles{flex:1;min-height:0;display:flex;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scroll-snap-type:x mandatory;padding:0.3em 0.2em 0.5em}",
+        ".tiles{align-items:center}.tall .r-tab{font-size:0.95em;padding:0.35em 0.7em}",
+        // a tall screen (a phone): the pictures two by two, scrolling down
+        ".tall .tiles{flex-wrap:wrap;align-items:flex-start;align-content:flex-start;overflow-x:hidden;overflow-y:auto;scroll-snap-type:none}.tall .tile{width:47%;height:11em;margin:0 3% 0.7em 0}",
+        ".tile{position:relative;flex:0 0 auto;width:9.5em;max-height:15em;height:100%;margin-right:0.7em;scroll-snap-align:start;background:#fff;color:inherit;border-radius:1.3em;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0.6em;box-shadow:0 0.2em 0 rgba(0,0,0,0.12)}",
+        ".tile-ico{font-size:4em;line-height:1.1}.tile-t{font-size:1.2em;font-weight:800;text-align:center;line-height:1.15;margin-top:0.2em}.tile-st{font-size:0.95em;opacity:0.7;margin-top:0.2em}",
+        ".tile.cur{box-shadow:0 0 0 0.22em #f0a030}.tile.done{opacity:0.55}.tile.shut{opacity:0.5}",
+        ".tile-tick{position:absolute;top:0.3em;right:0.4em;font-size:1.6em;font-weight:900;color:#4caf50}.tile-tick.lock{color:inherit;font-size:1.3em}.tile-tick.go{position:static;font-size:1em;color:#2f7d32;margin-top:0.2em}",
+        ".md-list{padding:0.25em 0.3em}.md-tag.n{background:rgba(0,0,0,0.12);color:inherit}.md-row.routine-row{cursor:pointer}",
+        ".guide{position:absolute;left:5%;right:5%;top:6%;bottom:6%;background:#fff;color:#3b352c;border-radius:1.4em;display:flex;flex-direction:column;padding:0.8em 1em;box-shadow:0 0.5em 2em rgba(0,0,0,0.3)}",
+        ".gd-head{display:flex;align-items:center;justify-content:space-between;font-size:1.2em;font-weight:800}",
+        ".gd-body{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}",
+        ".gd-ring .vt-arc{fill:#bfe6c6}.gd-ring .vt-bg{fill:#f3efe4}.gd-ring{position:relative;width:9em;height:9em}.gd-ring svg{width:100%;height:100%}.gd-ico{position:absolute;left:0;right:0;top:50%;margin-top:-0.6em;font-size:4.4em;line-height:1.2;text-align:center}",
+        ".gd-say{font-size:1.9em;font-weight:800;margin-top:0.3em;line-height:1.15}.gd-left{font-size:1.3em;font-weight:800;opacity:0.6}",
+        ".gd-row{display:flex;align-items:center;justify-content:space-between}.gd-stop{background:#efe6cf;color:#3b352c;border-radius:1em;padding:0.4em 0.9em;font-weight:700;font-size:1.05em}",
+        ".confetti{position:absolute;left:0;right:0;top:0;bottom:0;overflow:hidden;pointer-events:none}",
+        ".confetti span{position:absolute;top:-2em;font-size:2.2em;-webkit-animation:fall 2.6s linear infinite;animation:fall 2.6s linear infinite}",
+        "@-webkit-keyframes fall{to{-webkit-transform:translateY(130vh) rotate(300deg)}}@keyframes fall{to{transform:translateY(130vh) rotate(300deg)}}",
+        ":host([a11y-motion]) .confetti,:host([a11y-motion]) .big-btn.armed,:host([a11y-motion]) .tile.armed{-webkit-animation:none !important;animation:none !important}",
+        ":host([a11y-motion]) .confetti{display:none}",
         ".overlay{position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none}",
         ".overlay>*{pointer-events:auto}",
         ".overlay.on{background:rgba(0,0,0,0.25)}",
@@ -3023,8 +3834,7 @@ if (!window.__fhHolidayTheme) {
           const profiles = settings.userProfiles || {};
           this._people = [{ value: "me", label: "Whoever is signed in" }].concat(
             users.filter((u) => u && u.id && (!members || members.indexOf(u.id) >= 0))
-              .sort((a, b) => (!!(profiles[b.id] || {}).isChildAccount - !!(profiles[a.id] || {}).isChildAccount))
-              .map((u) => ({ value: u.id, label: u.name + ((profiles[u.id] || {}).isChildAccount ? " (child)" : "") })));
+              .map((u) => ({ value: u.id, label: u.name + ((profiles[u.id] || {}).careAccount ? " (Care)" : "") })));
           this._render();
         });
       }
@@ -3049,7 +3859,7 @@ if (!window.__fhHolidayTheme) {
         { name: "theme_override", selector: { select: { mode: "dropdown", options: this._themeOptions || THEME_FIRST } } },
       ];
       this._form.data = Object.assign({ person: "me", height: "100vh", clock_seconds: false, theme_override: "" }, this._config || {});
-      this._form.computeLabel = (s) => ({ person: "Child", button_entity: "Physical button (optional)", height: "Height", clock_seconds: "Show seconds", theme_override: "Theme" })[s.name];
+      this._form.computeLabel = (s) => ({ person: "Whose screen", button_entity: "Physical button (optional)", height: "Height", clock_seconds: "Show seconds", theme_override: "Theme" })[s.name];
       this._form.computeHelper = (s) => ({
         person: "Whose Companion this is. Their wake-up, bedtime, sounds and room light are set in Family Hub Settings > Users > their profile > Companion.",
         button_entity: "A button by the bed: pressing it does what the big button on screen does (Done, Got it, I'm up). At night it starts the comfort breathing.",
@@ -3065,7 +3875,7 @@ if (!window.__fhHolidayTheme) {
     window.customCards.push({
       type: "family-hub-companion-card",
       name: "Family Hub Companion",
-      description: "A child's bedside screen: wake-up, routines one step at a time, timers, stars, messages and a comfort button.",
+      description: "Their own screen, for anyone at any age: wake-up, routines, their day, medicines, timers, messages and a help button.",
       preview: false,
     });
   }

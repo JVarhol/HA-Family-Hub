@@ -790,6 +790,171 @@ setTimeout(() => { if (host.isConnected && !host.__fhAdopted) resume(host); }, 3
 };
 window.__familyHubKeepAlive = { connected: (h) => connected(h), disconnected, modalOpen, parked, snapshot, resume, track };
 })();
+// 2026.11.3: dates and times the way the signed-in person set them in their Home Assistant profile (window.__fhDates).
+// Language (or the browser's, for "system"), Time format (12 / 24 hours / language / system), Date format
+// (language / system / DMY / MDY / YMD - like Home Assistant, it reorders the numbers of a numeric date only; dates with
+// a month name follow the language) and First day of the week. Every card's date helpers go through this.
+(function () {
+if (window.__fhDates && window.__fhDates.v >= 1) return;
+const cache = new Map();
+const loc = (h) => (h && h.locale) || {};
+const language = (h) => loc(h).language || (h && h.language) || undefined;
+const hour12 = (h) => {
+const tf = loc(h).time_format;
+if (tf === "12") return true;
+if (tf === "24") return false;
+if (tf === "system") {
+try { return new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12; } catch (e) { return undefined; }
+}
+return undefined;
+};
+const fmtr = (l, o) => {
+const key = (l || "") + "|" + JSON.stringify(o);
+let f = cache.get(key);
+if (!f) {
+f = new Intl.DateTimeFormat(l, o);
+if (cache.size > 400) cache.clear();
+cache.set(key, f);
+}
+return f;
+};
+const DATE_KEYS = ["weekday", "era", "year", "month", "day", "dateStyle"];
+const TIME_KEYS = ["hour", "minute", "second", "dayPeriod", "timeStyle", "fractionalSecondDigits"];
+const ORDER = { DMY: ["day", "month", "year"], MDY: ["month", "day", "year"], YMD: ["year", "month", "day"] };
+const NUM = (v) => v === "numeric" || v === "2-digit";
+// kind: "date" (like toLocaleDateString), "time" (toLocaleTimeString) or "datetime" (toLocaleString)
+function format(h, d, opts, kind) {
+if (!(d instanceof Date)) d = new Date(d);
+if (isNaN(d.getTime())) return "";
+const o = Object.assign({}, opts || {});
+const hasDate = DATE_KEYS.some((k) => k in o);
+const hasTime = TIME_KEYS.some((k) => k in o);
+if (!hasDate && !hasTime) {
+if (kind !== "time") Object.assign(o, { year: "numeric", month: "numeric", day: "numeric" });
+if (kind !== "date") Object.assign(o, { hour: "numeric", minute: "2-digit" });
+}
+if ("hour" in o && o.hour12 === undefined && o.hourCycle === undefined) {
+const h12 = hour12(h);
+if (h12 !== undefined) o.hour12 = h12;
+}
+const df = loc(h).date_format;
+const numeric = NUM(o.month) && ("day" in o || "year" in o) && !o.dateStyle;
+let l = language(h);
+if (numeric && df === "system") l = undefined;
+let f;
+try { f = fmtr(l, o); } catch (e) { try { f = fmtr(undefined, o); } catch (e2) { return d.toLocaleString(); } }
+if (!numeric || !ORDER[df] || typeof f.formatToParts !== "function") return f.format(d);
+const parts = f.formatToParts(d);
+const idx = [];
+parts.forEach((p, i) => { if (p.type === "day" || p.type === "month" || p.type === "year") idx.push(i); });
+if (idx.length < 2) return f.format(d);
+const val = {};
+idx.forEach((i) => { val[parts[i].type] = parts[i].value; });
+const sep = parts.slice(idx[0] + 1, idx[1]).map((p) => p.value).join("") || "/";
+const mid = ORDER[df].filter((k) => k in val).map((k) => val[k]).join(sep);
+const join = (a) => a.map((p) => p.value).join("");
+return join(parts.slice(0, idx[0])) + mid + join(parts.slice(idx[idx.length - 1] + 1));
+}
+// 0 = Sunday ... 6 = Saturday; "language" follows the language's region (Sunday when that's unknown)
+function firstWeekday(h) {
+const setting = loc(h).first_weekday;
+const names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+if (setting && names.indexOf(setting) >= 0) return names.indexOf(setting);
+if (!setting) return 0;
+try {
+const lang = language(h);
+if (lang && typeof Intl !== "undefined" && Intl.Locale) {
+const l = new Intl.Locale(lang);
+const info = typeof l.getWeekInfo === "function" ? l.getWeekInfo() : l.weekInfo;
+if (info && info.firstDay) return info.firstDay % 7;
+}
+} catch (e) { /* Sunday */ }
+return 0;
+}
+window.__fhDates = {
+v: 1,
+format,
+date: (h, d, opts) => format(h, d, opts, "date"),
+time: (h, d, opts) => format(h, d, opts || { hour: "numeric", minute: "2-digit" }, "time"),
+dateTime: (h, d, opts) => format(h, d, opts, "datetime"),
+hour12,
+language,
+firstWeekday,
+};
+})();
+// 2026.11.3: event descriptions (GitHub #46). Plain text gets its web links, emails and line breaks made clickable; a description
+// that already has HTML in it (Google and Outlook calendars send some) keeps only safe formatting and safe links.
+(function () {
+if (window.__fhText && window.__fhText.v >= 1) return;
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+const LINK = /\b((?:https?:\/\/|www\.)[^\s<>"']+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi;
+const safeHref = (h) => {
+  const v = String(h || "").trim();
+  if (/^(https?:|mailto:|tel:)/i.test(v)) return v;
+  if (/^www\./i.test(v)) return "https://" + v;
+  return "";
+};
+const linkAttrs = (href) => `href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="fh-link"`;
+// one run of plain text -> escaped html with links
+const linkify = (text) => {
+  const t = String(text == null ? "" : text);
+  let out = "", last = 0, m;
+  LINK.lastIndex = 0;
+  while ((m = LINK.exec(t))) {
+    let word = m[0], tail = "";
+    // leave sentence punctuation and an unmatched closing bracket outside the link
+    while (/[.,;:!?)\]'"]$/.test(word)) {
+      const c = word.slice(-1);
+      if (c === ")" && (word.split("(").length > word.split(")").length - 1)) break;
+      tail = c + tail; word = word.slice(0, -1);
+    }
+    const href = word.includes("@") && !/^(https?:|www\.)/i.test(word) ? "mailto:" + word : safeHref(word);
+    out += esc(t.slice(last, m.index));
+    out += href ? `<a ${linkAttrs(href)}>${esc(word)}</a>` : esc(word);
+    out += esc(tail);
+    last = m.index + m[0].length;
+  }
+  return out + esc(t.slice(last));
+};
+const KEEP = new Set(["B", "STRONG", "I", "EM", "U", "BR", "P", "DIV", "SPAN", "UL", "OL", "LI", "A"]);
+const DROP = new Set(["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "NOSCRIPT", "TITLE", "HEAD", "META", "LINK", "SVG", "MATH"]);
+const walk = (node, inLink) => {
+  let out = "";
+  node.childNodes.forEach((n) => {
+    if (n.nodeType === 3) { out += inLink ? esc(n.nodeValue) : linkify(n.nodeValue); return; }
+    if (n.nodeType !== 1) return;
+    const tag = n.tagName.toUpperCase();
+    if (DROP.has(tag)) return;
+    if (tag === "BR") { out += "<br>"; return; }
+    if (tag === "A") {
+      const href = safeHref(n.getAttribute("href"));
+      const inner = walk(n, true);
+      out += href && !inLink ? `<a ${linkAttrs(href)}>${inner || esc(href)}</a>` : inner;
+      return;
+    }
+    const inner = walk(n, inLink);
+    if (!KEEP.has(tag)) { out += inner; return; }
+    const t = tag.toLowerCase();
+    out += `<${t}>${inner}</${t}>`;
+  });
+  return out;
+};
+window.__fhText = {
+  v: 1,
+  linkify,
+  // text -> safe html for a description: links clickable, line breaks kept
+  descriptionHtml(text) {
+    const t = String(text == null ? "" : text).trim();
+    if (!t) return "";
+    if (/<\/?[a-z][\s\S]*?>/i.test(t) && typeof document !== "undefined") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = t;
+      return walk(tpl.content, false).trim();
+    }
+    return linkify(t).replace(/\r\n|\r|\n/g, "<br>");
+  },
+};
+})();
 // FH-EINK END
 // FH-MODAL-SCROLL START - source: tools/modal_scroll_guard.js, copied into each card by tools/sync_modal_scroll_guard.py
 // 2026.11.1.13: the page behind a card's open popup doesn't scroll. Home Assistant's dashboard layout can make a card's
@@ -1864,6 +2029,8 @@ class FamilyHubChoresCard extends HTMLElement {
     this._config = {
       title: (config && config.title) || "Chores",
       fab_position: config && config.fab_position === "card" ? "card" : "dashboard",
+      // GitHub #43 - see _addButtonHidden
+      hide_add_button: config ? config.hide_add_button : undefined,
       theme_override: (config && typeof config.theme_override === "string") ? config.theme_override : "",
       // which people this card shows at all (Home Assistant user ids, picked in the card editor's "People on this card" list).
       people: Array.isArray(config && config.people) ? config.people.filter((id) => typeof id === "string" && id) : [],
@@ -1908,6 +2075,7 @@ class FamilyHubChoresCard extends HTMLElement {
     this._ensureTranslationsLoaded();
     // Keeps the shared screensaver controller's own hass reference fresh on every update (not just the first)
     if (window.__familyHubScreenSaver) window.__familyHubScreenSaver.updateHass(hass);
+    this._applyAddButton();
     if (first) this._firstLoadPromise = this._initFirstLoad();
   }
   async _initFirstLoad() {
@@ -1987,8 +2155,8 @@ class FamilyHubChoresCard extends HTMLElement {
       (state) => {
         this.style.setProperty("--fh-fab-offset", `${state.offsetPx}px`);
         // hideForModal is true while ANY Family Hub card on this dashboard has a full-screen modal open
-        const fab = this._root && this._root.querySelector(".add-chore-fab");
-        if (fab) fab.hidden = !!state.hideForModal;
+        this._fabModalHidden = !!state.hideForModal;
+        this._applyAddButton();
       },
       { takesSlot: !cardRelative }
     );
@@ -2032,6 +2200,7 @@ class FamilyHubChoresCard extends HTMLElement {
   }
   disconnectedCallback() {
     if (window.__familyHubEink) window.__familyHubEink.detach(this);
+    if (this._addBtnTimer) { clearInterval(this._addBtnTimer); this._addBtnTimer = null; }
     if (window.__familyHubModalScroll) window.__familyHubModalScroll.unwatch(this);
     if (this._interval) clearInterval(this._interval);
     this._interval = null;
@@ -2051,6 +2220,45 @@ class FamilyHubChoresCard extends HTMLElement {
     return { columns: 12, min_columns: 8, max_columns: 12, min_rows: 8 };
   }
   // while a kiosk PIN elevation is active (this._kioskElevation - a local mirror of window.__familyHubKioskSession's shared state
+  // GitHub #43: the input_boolean.chores_fab_enabled helper (off = hidden), or hide_add_button: true, an entity id (hidden while it is "on"), a time window "08:00-17:00", or a list of these.
+  // A grown-up who logs in on the board with their PIN still gets the + button back.
+  _addButtonHidden() {
+    if (this._kioskElevation && this._kioskElevation.is_admin) return false;
+    // A helper named "Chores Fab Enabled" (input_boolean.chores_fab_enabled): turned off, the + button hides.
+    const sw = this._hass && this._hass.states && this._hass.states["input_boolean.chores_fab_enabled"];
+    if (sw && String(sw.state).toLowerCase() === "off") return true;
+    const rule = this._config && this._config.hide_add_button;
+    if (rule === undefined || rule === null || rule === false || rule === "") return false;
+    const rules = Array.isArray(rule) ? rule : [rule];
+    const now = new Date();
+    const mins = now.getHours() * 60 + now.getMinutes();
+    return rules.some((r) => {
+      if (r === true) return true;
+      if (typeof r !== "string") return false;
+      const s = r.trim();
+      const m = s.match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+      if (m) {
+        const a = (+m[1]) * 60 + (+m[2]);
+        const b = (+m[3]) * 60 + (+m[4]);
+        if (a === b) return false;
+        return a < b ? (mins >= a && mins < b) : (mins >= a || mins < b);
+      }
+      if (/^[a-z_]+\.[a-z0-9_]+$/i.test(s)) {
+        const st = this._hass && this._hass.states && this._hass.states[s];
+        return !!st && ["on", "true", "home", "open"].includes(String(st.state).toLowerCase());
+      }
+      return s.toLowerCase() === "true";
+    });
+  }
+  _applyAddButton() {
+    const fab = this._root && this._root.querySelector(".add-chore-fab");
+    if (!fab) return;
+    const hide = !!this._fabModalHidden || this._addButtonHidden();
+    if (fab.hidden !== hide) fab.hidden = hide;
+    const timed = [].concat((this._config && this._config.hide_add_button) || []).some((r) => typeof r === "string" && r.includes(":") && r.includes("-"));
+    if (timed && !this._addBtnTimer) this._addBtnTimer = setInterval(() => this._applyAddButton(), 30000);
+    if (!timed && this._addBtnTimer) { clearInterval(this._addBtnTimer); this._addBtnTimer = null; }
+  }
   _isAdmin() {
     if (this._kioskElevation) return !!this._kioskElevation.is_admin;
     return !!(this._hass && this._hass.user && this._hass.user.is_admin);
@@ -2150,29 +2358,33 @@ class FamilyHubChoresCard extends HTMLElement {
     }
     return undefined;
   }
+  // dates and times as set in the person's Home Assistant profile (language, date format, time format) - see __fhDates
   _fmtDate(d, opts) {
+    if (window.__fhDates) return window.__fhDates.date(this._hass, d, opts);
     try {
       return d.toLocaleDateString(this._uiLocale(), opts);
     } catch (e) {
       return d.toLocaleDateString(undefined, opts);
     }
   }
-  _fmtTimeOfDay(d) {
-    const opts = { hour: "numeric", minute: "2-digit" };
+  _fmtTimeOfDay(d, opts) {
+    if (window.__fhDates) return window.__fhDates.time(this._hass, d, opts);
+    const o = Object.assign({ hour: "numeric", minute: "2-digit" }, opts || {});
     const hour12 = this._uiHour12();
-    if (hour12 !== undefined) opts.hour12 = hour12;
+    if (hour12 !== undefined && o.hour12 === undefined) o.hour12 = hour12;
     try {
-      return d.toLocaleTimeString(this._uiLocale(), opts);
+      return d.toLocaleTimeString(this._uiLocale(), o);
     } catch (e) {
       return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
     }
   }
-  _fmtDateTime(d) {
-    const opts = { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" };
+  _fmtDateTime(d, opts) {
+    if (window.__fhDates) return window.__fhDates.dateTime(this._hass, d, opts);
+    const o = Object.assign({ year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }, opts || {});
     const hour12 = this._uiHour12();
-    if (hour12 !== undefined) opts.hour12 = hour12;
+    if (hour12 !== undefined && o.hour12 === undefined) o.hour12 = hour12;
     try {
-      return d.toLocaleString(this._uiLocale(), opts);
+      return d.toLocaleString(this._uiLocale(), o);
     } catch (e) {
       return d.toLocaleString();
     }
@@ -2306,6 +2518,7 @@ class FamilyHubChoresCard extends HTMLElement {
   _onKioskElevationChanged(elevation) {
     this._kioskElevation = elevation;
     if (!this._root) return;
+    this._applyAddButton();
     this._updateKioskLoginUi();
     // Everything on the board (which column is "mine", which action buttons show) is derived from _myUserId/_hasPermission
     this._render();
@@ -2664,18 +2877,71 @@ class FamilyHubChoresCard extends HTMLElement {
   }
   async _fetchChores() {
     try {
-      const result = await this._hass.connection.sendMessagePromise({ type: "family_hub/chores/list" });
-      this._chores = (result && Array.isArray(result.chores)) ? result.chores : [];
+      const result = await this._hass.connection.sendMessagePromise({ type: "family_hub/chores/list", include_bin: true });
+      const all = (result && Array.isArray(result.chores)) ? result.chores : [];
+      // 2026.11.3.11 daily chores: a chore waiting in someone's bin isn't on the board until it's dealt to them
+      this._binChores = all.filter((c) => this._isWaitingInBin(c));
+      this._chores = all.filter((c) => !this._isWaitingInBin(c));
     } catch (e) {
       this._chores = [];
+      this._binChores = [];
     }
+    this._fetchDaily();
     this._render();
     // a chore changed, so its place on the schedule (and its next repeats) may have too
     if (this._scheduleViewEnabled()) this._fetchSchedule();
+    // 2026.11.3: whose phone Family Hub has locked (Family Link / Family Safety), for the Unlock button
+    this._fetchScreen();
     // approving or finishing a chore changes stars, so the header balances follow every chore refresh
     if (this._config && (this._config.show_stars || this._config.kid_view) && !this._showRewardsColumn()) this._fetchRewardsState();
   }
   // fetched for EVERY user, not just admins - family_hub/ permissions/get_mine is open to any authenticated household member and returns only
+
+  // -- Screen time (2026.11.3) - Google Family Link / Microsoft Family Safety through Home Assistant (see screen_time.py)
+  async _fetchScreen() {
+    if (!this._hass || !this._hass.connection) return;
+    let st = null;
+    try { st = await this._hass.connection.sendMessagePromise({ type: "family_hub/screen_time/state" }); } catch (e) { st = null; }
+    const was = JSON.stringify(this._screen || null);
+    this._screen = st || null;
+    if (JSON.stringify(this._screen) !== was) this._render();
+  }
+  _screenInstalled() {
+    return !!(this._screen && (this._screen.installed || []).length);
+  }
+  _screenPerson(uid) {
+    return (this._screen && this._screen.people && this._screen.people[uid]) || null;
+  }
+  // the chore form's "Lock their phone while doing this" (only when Family Link or Family Safety is installed)
+  _screenLockFieldHtml(chore) {
+    if (!this._screenInstalled()) return "";
+    const lock = (chore && chore.screen_lock) || null;
+    const on = !!(lock && lock.on);
+    const unlock = (lock && lock.unlock) || "done";
+    const opt = (v, label) => `<option value="${v}"${unlock === v ? " selected" : ""}>${this._esc(label)}</option>`;
+    return `<div class="remind-check-row"><label class="remind-check-opt"><input type="checkbox" class="f-screen-lock"${on ? " checked" : ""} /> &#128274; ${this._esc(this._t("screen.lock_while", "Lock their phone while doing this"))}</label></div>
+      <div class="field f-screen-unlock-field"${on ? "" : " hidden"}><label>${this._esc(this._t("screen.unlock_when", "Unlock when"))}</label><select class="f-screen-unlock">${opt("done", this._t("screen.unlock_done", "They tap Done"))}${opt("timer", this._t("screen.unlock_timer", "The timer runs out"))}${opt("approved", this._t("screen.unlock_approved", "A grown-up approves it"))}</select>
+      <div class="remind-hint">${this._esc(this._t("screen.unlock_hint", "It locks when they start its timer or mark it in progress. Only unlocks what Family Hub locked: a phone already locked for bedtime stays locked."))}</div></div>`;
+  }
+  _wireScreenLockField(box) {
+    const cb = box.querySelector(".f-screen-lock");
+    const f = box.querySelector(".f-screen-unlock-field");
+    if (cb && f) cb.addEventListener("change", () => { f.hidden = !cb.checked; });
+  }
+  _screenLockFromForm(box, payload) {
+    const cb = box.querySelector(".f-screen-lock");
+    if (!cb) return;
+    const sel = box.querySelector(".f-screen-unlock");
+    payload.screen_lock = cb.checked ? { on: true, unlock: (sel && sel.value) || "done" } : null;
+  }
+  async _screenUnlockNow(uid) {
+    try {
+      this._screen = await this._hass.connection.sendMessagePromise({ type: "family_hub/screen_time/unlock", user_id: uid });
+    } catch (e) {
+      this.dispatchEvent(new CustomEvent("hass-notification", { detail: { message: this._t("screen.unlock_failed", "That didn't unlock - check Family Link / Family Safety in Home Assistant.") }, bubbles: true, composed: true }));
+    }
+    this._render();
+  }
 
   // -- Timers ----------------------------------------------------- "2 hours of gaming
   async _fetchTimers() {
@@ -2976,6 +3242,7 @@ class FamilyHubChoresCard extends HTMLElement {
         <div class="header">
           <div class="title"></div>
           <div class="actions">
+            <button class="daily-chores-btn" title="Daily chores: how many each person gets a day" data-i18n-title="chores.daily_btn_title" hidden>&#129530;</button>
             <button class="schedule-view-toggle-btn" title="Show the chore schedule" data-i18n-title="chores.schedule_toggle_show">&#128197;</button>
             <button class="compact-view-toggle-btn" title="Switch to compact view" data-i18n-title="chores.compact_view_show">&#9776;</button>
             <button class="rewards-toggle-btn" title="Show/hide the Rewards column" data-i18n-title="chores.rewards_toggle_title" hidden>&#11088;</button>
@@ -2989,6 +3256,7 @@ class FamilyHubChoresCard extends HTMLElement {
       <div class="modal-overlay edit-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay detail-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay reject-modal"><div class="modal-box"></div></div>
+      <div class="modal-overlay daily-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay kiosk-login-overlay">
         <div class="modal-box kiosk-login-box">
           <button type="button" class="detail-close-btn kiosk-login-close" title="Close" data-i18n-title="common.close">&#10005;</button>
@@ -3006,10 +3274,12 @@ class FamilyHubChoresCard extends HTMLElement {
     `;
     this._root = root;
     // A fixed round + button in the bottom-right corner, matching family-week-calendar-card.js's own add-event-fab pixel-for-pixel
-    root.querySelector(".add-chore-fab").addEventListener("click", () => this._openCreateModal());
+    this._applyAddButton();
+    root.querySelector(".add-chore-fab").addEventListener("click", () => this._addButtonHidden() ? null : this._openCreateModal());
     root.querySelector(".rewards-toggle-btn").addEventListener("click", () => this._toggleRewardsColumn());
     root.querySelector(".compact-view-toggle-btn").addEventListener("click", () => this._toggleCompactView());
     root.querySelector(".schedule-view-toggle-btn").addEventListener("click", () => this._toggleScheduleView());
+    root.querySelector(".daily-chores-btn").addEventListener("click", () => this._openDailyModal());
     root.querySelectorAll(".modal-overlay").forEach((ov) => {
       ov.addEventListener("click", (e) => {
         if (e.target === ov) ov.classList.remove("open");
@@ -3092,6 +3362,16 @@ class FamilyHubChoresCard extends HTMLElement {
   }
   _onBoardClick(e) {
     if (e.target.closest(".sched") && this._onScheduleClick(e)) return;
+    const binSee = e.target.closest(".bin-see-btn");
+    if (binSee) { e.stopPropagation(); this._openBinModal(binSee.dataset.user); return; }
+    const binMore = e.target.closest(".bin-more-btn");
+    if (binMore) { e.stopPropagation(); binMore.disabled = true; this._dealOneMore(binMore.dataset.user); return; }
+    const unlockBtn = e.target.closest(".chore-col-unlock");
+    if (unlockBtn) {
+      e.stopPropagation();
+      this._screenUnlockNow(unlockBtn.dataset.user);
+      return;
+    }
     // timer controls first - both live inside .chore-actions alongside Done/Nudge
     const timerStartBtn = e.target.closest(".chore-timer-start-btn");
     if (timerStartBtn) {
@@ -3455,6 +3735,153 @@ class FamilyHubChoresCard extends HTMLElement {
   }
 
   // A recurring chore doesn't just sit in its assignee's column once it's done - it moves HERE instead, into a dedicated always-visible column
+  // -- Daily chores (2026.11.3.11): each person is dealt their amount every day (see daily_chores.py) ------------
+  // the chore form: about how long it takes, and (for a chore that's one person's) keep it in their bin
+  _dailyFieldsHtml(chore) {
+    const direct = !chore || chore.assignment_mode === "direct";
+    return `<div class="field"><label>${this._esc(this._t("chores.takes_about", "Takes about (minutes)"))}</label><input type="number" class="f-estimate" min="1" max="600" placeholder="${this._escAttr(this._t("chores.takes_about_hint", "Optional - used by daily chores"))}" value="${chore && chore.estimate_minutes ? chore.estimate_minutes : ""}"></div>`
+      + (direct ? `<label class="remind-check-opt f-in-bin-row"><input type="checkbox" class="f-in-bin"${chore && chore.in_bin ? " checked" : ""} /> &#129530; ${this._esc(this._t("chores.keep_in_bin", "Keep in their bin: dealt to them as part of their daily chores"))}</label>` : "");
+  }
+  _isWaitingInBin(c) {
+    return !!(c && c.in_bin && c.assignment_mode === "direct" && !c.dealt_on && c.status === "open");
+  }
+  async _fetchDaily() {
+    if (!this._hass || !this._hass.connection) return;
+    try {
+      const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/chores/daily_get" });
+      const before = JSON.stringify(this._daily || null);
+      this._daily = r || null;
+      if (JSON.stringify(this._daily) !== before) this._render();
+    } catch (e) { /* an older Family Hub: no daily chores */ }
+  }
+  _fmtMinutes(m) {
+    m = Number(m) || 0;
+    if (m < 60) return this._t("chores.n_min", "%n% min", { n: m });
+    const h = Math.floor(m / 60), r = m % 60;
+    return r ? this._t("chores.h_m", "%h% hr %m% min", { h, m: r }) : this._t("chores.n_hr", "%n% hr", { n: h });
+  }
+  _dailyPlan(uid) {
+    return (this._daily && this._daily.people && this._daily.people[uid]) || null;
+  }
+  _dailyPlanText(p) {
+    if (!p) return "";
+    return p.mode === "minutes" ? this._t("chores.daily_minutes_a_day", "%t% a day", { t: this._fmtMinutes(p.amount) })
+      : (p.amount === 1 ? this._t("chores.daily_one_a_day", "1 chore a day") : this._t("chores.daily_n_a_day", "%n% chores a day", { n: p.amount }));
+  }
+  _sharedBinOpen() {
+    return (this._chores || []).filter((c) => c.assigned_to === CHORE_BIN_SENTINEL && c.status === "open").length;
+  }
+  _binRowHtml(uid) {
+    const waiting = (this._binChores || []).filter((c) => c.assigned_to === uid);
+    const plan = this._dailyPlan(uid);
+    if (!waiting.length && !plan) return "";
+    const est = (this._daily && this._daily.default_estimate) || 10;
+    const mins = waiting.reduce((a, c) => a + (Number(c.estimate_minutes) || est), 0);
+    const left = waiting.length
+      ? this._t("chores.bin_count", "%n% in their bin", { n: waiting.length }) + " · " + this._t("chores.about_t", "about %t%", { t: this._fmtMinutes(mins) })
+      : this._t("chores.bin_empty", "Their bin is empty");
+    const grown = this._canAssign();
+    const canMore = waiting.length || this._sharedBinOpen();
+    const btns = [];
+    if (grown && waiting.length) btns.push(`<button type="button" class="bin-see-btn" data-user="${this._escAttr(uid)}">${this._esc(this._t("chores.bin_see", "See"))}</button>`);
+    if (canMore && (grown || (plan && uid === this._myUserId()))) btns.push(`<button type="button" class="bin-more-btn" data-user="${this._escAttr(uid)}" title="${this._escAttr(this._t("chores.one_more_title", "Deal the next most urgent chore now"))}">&#65291; ${this._esc(this._t("chores.one_more", "One more"))}</button>`);
+    const sum = this._daily && this._daily.summary && this._daily.summary[uid];
+    const planLine = plan ? this._dailyPlanText(plan) + (sum ? " · " + this._t("chores.dealt_today", "%n% dealt today", { n: sum.today }) : "") : "";
+    return `<div class="bin-row"><span class="bin-ico">&#129530;</span><span class="bin-txt"><b>${this._esc(left)}</b>${planLine ? `<span>${this._esc(planLine)}</span>` : ""}</span>${btns.length ? `<span class="bin-btns">${btns.join("")}</span>` : ""}</div>`;
+  }
+  async _dealOneMore(uid) {
+    try {
+      const r = await this._hass.connection.sendMessagePromise(this._kioskMsg({ type: "family_hub/chores/deal_now", user_id: uid, one_more: true }));
+      if (!r || !r.dealt || !r.dealt.length) this._toast && this._toast(this._t("chores.nothing_to_deal", "Nothing left to deal"));
+    } catch (e) { /* not allowed */ }
+    await this._fetchChores();
+  }
+  _openBinModal(uid) {
+    const overlay = this._root.querySelector(".daily-modal");
+    const box = overlay.querySelector(".modal-box");
+    const est = (this._daily && this._daily.default_estimate) || 10;
+    const items = (this._binChores || []).filter((c) => c.assigned_to === uid)
+      .sort((a, b) => (b.important ? 1 : 0) - (a.important ? 1 : 0) || (a.due_date ? 0 : 1) - (b.due_date ? 0 : 1) || String(a.due_date || "").localeCompare(String(b.due_date || "")));
+    box.innerHTML = `
+      <button type="button" class="detail-close-btn daily-close" title="${this._escAttr(this._t("common.close", "Close"))}">&#10005;</button>
+      <h2>&#129530; ${this._esc(this._t("chores.bin_heading", "%name%'s bin", { name: this._userName(uid) }))}</h2>
+      <div class="remind-hint">${this._esc(this._t("chores.bin_hint", "These wait here and are dealt to them a few a day, most urgent first. Tap one to change it."))}</div>
+      <div class="bin-list">${items.map((c) => `<button type="button" class="bin-item" data-id="${this._escAttr(c.id)}">${c.important ? '<span class="chore-important-badge">&#10071;</span>' : ""}<span class="bin-item-t">${this._esc(c.title)}</span><span class="bin-item-m">&#9201; ${this._esc(this._fmtMinutes(Number(c.estimate_minutes) || est))}${c.estimate_minutes ? "" : "*"}</span></button>`).join("")}</div>
+      ${items.some((c) => !c.estimate_minutes) ? `<div class="remind-hint">* ${this._esc(this._t("chores.no_estimate_hint", "No time set - counts as %n% min", { n: est }))}</div>` : ""}
+      <div class="modal-actions"><button class="save-btn bin-modal-more" data-user="${this._escAttr(uid)}">&#65291; ${this._esc(this._t("chores.one_more", "One more"))}</button></div>`;
+    box.querySelector(".daily-close").addEventListener("click", () => overlay.classList.remove("open"));
+    box.querySelectorAll(".bin-item").forEach((b) => b.addEventListener("click", () => { overlay.classList.remove("open"); this._openEditModal(b.dataset.id); }));
+    box.querySelector(".bin-modal-more").addEventListener("click", async () => { overlay.classList.remove("open"); await this._dealOneMore(uid); });
+    overlay.classList.add("open");
+  }
+  _openDailyModal() {
+    const overlay = this._root.querySelector(".daily-modal");
+    const box = overlay.querySelector(".modal-box");
+    const d = this._daily || { time: "07:00", people: {} };
+    const people = this._memberUsers();
+    const row = (u) => {
+      const p = (d.people || {})[u.id] || { mode: "off", amount: 0 };
+      const sum = (d.summary || {})[u.id];
+      const opt = (v, l) => `<option value="${v}"${p.mode === v ? " selected" : ""}>${this._esc(l)}</option>`;
+      return `<div class="daily-person" data-user="${this._escAttr(u.id)}">
+        <span class="daily-name">${this._esc(u.name)}${sum && sum.in_bin ? `<small>&#129530; ${this._esc(this._t("chores.bin_count", "%n% in their bin", { n: sum.in_bin }))}</small>` : ""}</span>
+        <select class="daily-mode">${opt("off", this._t("chores.daily_off", "Off"))}${opt("count", this._t("chores.daily_mode_count", "Chores a day"))}${opt("minutes", this._t("chores.daily_mode_minutes", "Minutes a day"))}</select>
+        <input type="number" class="daily-amount" min="1" max="600" value="${p.mode === "off" ? "" : p.amount}" placeholder="${p.mode === "minutes" ? 30 : 2}"${p.mode === "off" ? " disabled" : ""}>
+        <select class="daily-nudge" title="${this._escAttr(this._t("chores.nudge_title", "Nudges about their chores"))}"${p.mode === "off" ? " disabled" : ""}>${["off", "gentle", "more"].map((v) => `<option value="${v}"${(p.nudge || "off") === v ? " selected" : ""}>${this._esc(this._t("chores.nudge_" + v, { off: "No nudges", gentle: "Gentle nudges", more: "More nudges" }[v]))}</option>`).join("")}</select>
+      </div>`;
+    };
+    box.innerHTML = `
+      <button type="button" class="detail-close-btn daily-close" title="${this._escAttr(this._t("common.close", "Close"))}">&#10005;</button>
+      <h2>&#129530; ${this._esc(this._t("chores.daily_heading", "Daily chores"))}</h2>
+      <div class="remind-hint">${this._esc(this._t("chores.daily_hint", "Load chores into each person's bin (tick Keep in their bin on a chore) or the Chore Bin. Every day at the deal time, everyone is dealt their amount, most urgent first: important ones, then ones with a due date. Anything they don't finish stays theirs and counts toward the next day."))}</div>
+      <div class="daily-times">
+        <div class="field daily-time-field"><label>${this._esc(this._t("chores.daily_time_weekdays", "Deal time, Monday to Friday"))}</label><input type="time" class="daily-time" value="${this._escAttr(d.time || "07:00")}"></div>
+        <div class="field daily-time-field"><label>${this._esc(this._t("chores.daily_time_weekends", "Deal time, Saturday and Sunday"))}</label><input type="time" class="daily-time-weekend" value="${this._escAttr(d.time_weekend || d.time || "07:00")}"></div>
+        <div class="field daily-time-field"><label>${this._esc(this._t("chores.nudge_until", "No nudges after"))}</label><input type="time" class="daily-nudge-until" value="${this._escAttr(d.nudge_until || "20:00")}"></div>
+      </div>
+      <div class="daily-people">${people.map(row).join("")}</div>
+      <div class="remind-hint">${this._esc(this._t("chores.nudge_hint", "Nudges name one chore at a time, the quickest one left, and never look the same twice in a row. Gentle: up to 2 a day. More: up to 3. They come on their phone (or take turns with their Companion screen), with Start a 5-minute timer, Swap for another and Not today. Ignore two and they stop for the day. Finishing one can bring a \"one more?\"."))}</div>
+      <div class="form-error"></div>
+      <div class="modal-actions">
+        <button class="cancel-btn daily-deal-now">${this._esc(this._t("chores.deal_now", "Deal now"))}</button>
+        <button class="save-btn daily-save">${this._esc(this._t("common.save", "Save"))}</button>
+      </div>`;
+    box.querySelectorAll(".daily-mode").forEach((sel) => sel.addEventListener("change", () => {
+      const amt = sel.parentElement.querySelector(".daily-amount");
+      amt.disabled = sel.value === "off";
+      sel.parentElement.querySelector(".daily-nudge").disabled = sel.value === "off";
+      amt.placeholder = sel.value === "minutes" ? "30" : "2";
+      if (sel.value === "off") amt.value = "";
+      else if (!amt.value) amt.value = sel.value === "minutes" ? 30 : 2;
+    }));
+    const collect = () => {
+      const out = {};
+      box.querySelectorAll(".daily-person").forEach((r) => {
+        out[r.dataset.user] = { mode: r.querySelector(".daily-mode").value, amount: parseInt(r.querySelector(".daily-amount").value, 10) || 0, nudge: r.querySelector(".daily-nudge").value };
+      });
+      const wk = box.querySelector(".daily-time").value || "07:00";
+      const we = box.querySelector(".daily-time-weekend").value || wk;
+      return { time: wk, time_weekend: we === wk ? null : we, nudge_until: box.querySelector(".daily-nudge-until").value || "20:00", people: out };
+    };
+    const save = async () => {
+      const v = collect();
+      await this._hass.connection.sendMessagePromise(this._kioskMsg({ type: "family_hub/chores/daily_set", time: v.time, time_weekend: v.time_weekend, nudge_until: v.nudge_until, people: v.people }));
+    };
+    box.querySelector(".daily-close").addEventListener("click", () => overlay.classList.remove("open"));
+    box.querySelector(".daily-save").addEventListener("click", async () => {
+      try { await save(); overlay.classList.remove("open"); await this._fetchDaily(); }
+      catch (e) { box.querySelector(".form-error").textContent = (e && e.message) || this._t("chores.daily_save_failed", "Couldn't save"); }
+    });
+    box.querySelector(".daily-deal-now").addEventListener("click", async () => {
+      try {
+        await save();
+        await this._hass.connection.sendMessagePromise(this._kioskMsg({ type: "family_hub/chores/deal_now" }));
+        overlay.classList.remove("open");
+        await this._fetchChores();
+      } catch (e) { box.querySelector(".form-error").textContent = (e && e.message) || this._t("chores.daily_save_failed", "Couldn't save"); }
+    });
+    overlay.classList.add("open");
+  }
   _isWaitingToRecur(chore) {
     return chore.status === "approved" && !!(chore.recur_type || chore.auto_create_trigger);
   }
@@ -3925,7 +4352,8 @@ class FamilyHubChoresCard extends HTMLElement {
   // Unfiltered by day - powers the manage list in the Routine tab
   _routineItemsForManage(userId, category) {
     return this._routineItems
-      .filter((it) => it.user_id === userId && it.category === category)
+      // medicine doses (kind "med") come from the person's Medicines settings, so they aren't edited or dragged here
+      .filter((it) => it.user_id === userId && it.category === category && it.kind !== "med")
       .sort((a, b) => this._routineSortCompare(a, b));
   }
   _formatDueTime(hhmm) {
@@ -3972,7 +4400,9 @@ class FamilyHubChoresCard extends HTMLElement {
     const approveBtn = item.pending_approval && this._canVerify()
       ? `<button type="button" class="routine-item-approve" data-id="${item.id}" title="${this._t("chores.approve_stars_title", "Approve stars")}">${this._t("chores.approve", "Approve")}</button>`
       : "";
-    const actions = this._canManageRoutinesFor(item.user_id)
+    // 2026.11.3.5: a medicine dose - ticking it marks it taken; it's changed in Settings -> People -> Medicines
+    const isMed = item.kind === "med";
+    const actions = isMed ? "" : this._canManageRoutinesFor(item.user_id)
       ? `
         ${approveBtn}
         <button type="button" class="routine-item-edit" data-id="${item.id}" title="${this._t("common.edit", "Edit")}">&#9998;</button>
@@ -3980,10 +4410,10 @@ class FamilyHubChoresCard extends HTMLElement {
       `
       : approveBtn;
     return `
-      <div class="routine-item-card ${item.done ? "done" : ""}" data-id="${item.id}">
+      <div class="routine-item-card ${item.done ? "done" : ""}${isMed ? " routine-item-med" : ""}" data-id="${item.id}">
         <input type="checkbox" class="routine-item-check" data-id="${item.id}" ${item.done ? "checked" : ""}>
         <div class="routine-item-body">
-          <div class="routine-item-title">${this._esc(item.title)}</div>
+          <div class="routine-item-title">${isMed ? `<span class="routine-item-icon" aria-hidden="true">${this._esc(item.icon || "\u{1F48A}")}</span> ` : ""}${this._esc(item.title)}${isMed && item.skipped ? ` <span class="routine-item-days">${this._t("chores.med_skipped", "skipped")}</span>` : ""}</div>
           ${meta}
         </div>
         <div class="routine-item-actions">${actions}</div>
@@ -4192,13 +4622,16 @@ class FamilyHubChoresCard extends HTMLElement {
     const importantBadge = chore.important ? `<span class="chore-important-badge" title="${this._t("chores.important", "Important")}">&#10071;</span>` : "";
     return `
       <div class="chore-card status-${status}${chore.important ? " chore-important" : ""}" draggable="${this._canAssign() && status === "open" ? "true" : "false"}" data-id="${chore.id}">
+        ${this._daily && this._daily.nudged && this._daily.nudged[chore.assigned_to] === chore.id && status === "open" ? `<div class="chore-nudged">&#128073; ${this._esc(this._t("chores.try_this_one", "Try this one"))}</div>` : ""}
         <div class="chore-title">${importantBadge}${this._esc(chore.title)}</div>
         ${chore.star_request ? `<div class="chore-star-request-badge">&#11088; ${this._esc(this._t("chores.star_request", "Star request"))}${chore.notes ? ` - ${this._esc(chore.notes)}` : ""}</div>` : ""}
         <div class="chore-meta">
           <span class="chore-stars">&#11088; ${chore.star_value || 0}</span>
+          ${chore.estimate_minutes ? `<span class="chore-estimate" title="${this._escAttr(this._t("chores.takes_about_title", "Takes about this long"))}">&#9201; ${this._esc(this._fmtMinutes(chore.estimate_minutes))}</span>` : ""}
           ${due}
           ${streak}
           ${quantityBadge}
+          ${chore.screen_lock && chore.screen_lock.on && this._screenInstalled() ? `<span class="chore-screen-lock" title="${this._escAttr(this._t("screen.locks_title", "Locks their phone while it's being done"))}">&#128274;</span>` : ""}
         </div>
         ${sentBack}
         ${chore.away_cover_for && status !== "approved" ? `<div class="chore-covering">${this._esc(this._t("chores.covering_for", "Covering for %name% (away)", { name: this._userName(chore.away_cover_for) }))}</div>` : ""}
@@ -4639,7 +5072,7 @@ class FamilyHubChoresCard extends HTMLElement {
       d.setDate(d.getDate() + i);
       const key = this._schedDayKey(d);
       let wd = "";
-      try { wd = d.toLocaleDateString(loc, { weekday: "short" }); } catch (e) { wd = ""; }
+      try { wd = this._fmtDate(d, { weekday: "short" }); } catch (e) { wd = ""; }
       let mark = "";
       let cls = "";
       if (key < todayKey) {
@@ -4665,7 +5098,7 @@ class FamilyHubChoresCard extends HTMLElement {
     const [y, m, dd] = dayKey.split("-").map(Number);
     const d = new Date(y, m - 1, dd);
     let label = "";
-    try { label = d.toLocaleDateString(this._uiLocale(), { weekday: "long" }); } catch (e) { label = dayKey; }
+    try { label = this._fmtDate(d, { weekday: "long" }); } catch (e) { label = dayKey; }
     const head = `<div class="kid-day-head"><b>${this._esc(label)}</b><button type="button" class="kid-day-back" data-uid="${this._escAttr(uid)}">${this._esc(this._t("chores.kid_back_to_today", "Back to today"))}</button></div>`;
     let tiles = "";
     if (dayKey < todayKey) {
@@ -4738,7 +5171,7 @@ class FamilyHubChoresCard extends HTMLElement {
     const board = root.querySelector(".board");
     const custom = this._config.title && this._config.title !== "Chores" ? this._config.title : this._t("chores.kid_title", "Today's Jobs");
     let day = "";
-    try { day = new Date().toLocaleDateString(this._uiLocale(), { weekday: "long" }); } catch (e) { day = ""; }
+    try { day = this._fmtDate(new Date(), { weekday: "long" }); } catch (e) { day = ""; }
     root.querySelector(".title").innerHTML = `${this._esc(custom)}${day ? ` <span class="kid-weekday">&middot; ${this._esc(day)}</span>` : ""}`;
     const columns = this._kidColumns(true);
     const justMe = !columns.length && this._isJustMeCard();
@@ -4803,6 +5236,7 @@ class FamilyHubChoresCard extends HTMLElement {
               <span>${this._esc(col.name)}</span>
               ${this._config.show_stars && col.id !== CHORE_BIN_SENTINEL ? `<span class="chore-col-stars" title="${this._escAttr(this._t("chores.star_balance", "Stars"))}">&#11088; ${this._balances[col.id] || 0}</span>` : ""}
               ${awayToday ? `<span class="chore-col-away" title="${this._escAttr(this._t("chores.away_title", "Away today, from their day badge"))}">${this._esc(this._t("chores.away_today", "Away today"))}</span>` : ""}
+              ${(() => { const sp = col.id !== CHORE_BIN_SENTINEL ? this._screenPerson(col.id) : null; if (!sp || !sp.locked_by_family_hub) return ""; return this._canAssign() ? `<button type="button" class="chore-col-unlock" data-user="${this._escAttr(col.id)}" title="${this._escAttr(this._t("screen.unlock_now_title", "Family Hub locked their phone - unlock it now"))}">&#128274; ${this._esc(this._t("screen.unlock", "Unlock"))}</button>` : `<span class="chore-col-locked" title="${this._escAttr(this._t("screen.locked_title", "Phone locked till the job's done"))}">&#128274;</span>`; })()}
               <span class="chore-col-count">${activeItems.length}</span>
             </div>
             ${routinesHtml}
@@ -4811,6 +5245,7 @@ class FamilyHubChoresCard extends HTMLElement {
             <div class="chore-col-body" data-col-id="${col.id}">
               ${activeItems.length ? activeItems.map((c) => this._choreCardHtml(c)).join("") : `<div class="chore-col-empty">${this._t("chores.nothing_here", "Nothing here")}</div>`}
             </div>
+            ${col.id !== CHORE_BIN_SENTINEL ? this._binRowHtml(col.id) : ""}
             ${this._completedChoresAccordionHtml(col.id, completedItems)}
           </div>
         `;
@@ -4820,6 +5255,8 @@ class FamilyHubChoresCard extends HTMLElement {
     if (this._canAssign() && !scheduleOn) this._attachDragHandlers();
     // Was plain _canAssign() - broadened to _canManageAnyRoutines()
     this._root.querySelector(".add-chore-fab").style.display = this._canManageAnyRoutines() || this._canRequestStarsAny() ? "" : "none";
+    const dailyBtn = this._root.querySelector(".daily-chores-btn");
+    if (dailyBtn) dailyBtn.hidden = !this._canAssign() || !this._daily;
     const rewardsToggleBtn = this._root.querySelector(".rewards-toggle-btn");
     if (rewardsToggleBtn) {
       rewardsToggleBtn.hidden = !this._isAdmin();
@@ -5223,7 +5660,9 @@ class FamilyHubChoresCard extends HTMLElement {
         <div class="f-rotation-field" style="display:none"><label>${__fhT("text.rotation_group_in_order", "Rotation group (in order)", null, "h")}<select class="f-rotation" multiple>${userOptions}</select></label>${this._rotationTurnsHtml(null)}</div>
         <div class="f-away-slot">${this._awayFieldHtml("direct", null)}</div>
         <div class="field"><label>Star value</label><input type="number" class="f-stars" min="0" value="0"></div>
+        ${this._dailyFieldsHtml(null)}
         <div class="field"><label>Due date</label><input type="datetime-local" class="f-due"></div>
+        ${this._screenLockFieldHtml(null)}
         ${this._remindFieldsHtml(null)}
         <div class="field"><label>Overdue penalty (stars)</label><input type="number" class="f-penalty" min="0" value="0"></div>
         <!-- - so
@@ -5358,6 +5797,7 @@ class FamilyHubChoresCard extends HTMLElement {
       });
     }
     this._wireRemindFields(box);
+    this._wireScreenLockField(box);
     this._wireGoalRewardFields(box);
     this._wireModalTabs(box);
     this._wireApprovalToggle(box, "f-no-approval");
@@ -6117,12 +6557,15 @@ class FamilyHubChoresCard extends HTMLElement {
       quantity_total: parseInt(box.querySelector(".f-quantity").value, 10) || null,
       // same null-on-blank shape as quantity_total just above - the backend normalizes/clamps
       timer_minutes: parseInt(box.querySelector(".f-timer-minutes").value, 10) || null,
+      estimate_minutes: parseInt(box.querySelector(".f-estimate").value, 10) || 0,
+      in_bin: !!(box.querySelector(".f-in-bin") && box.querySelector(".f-in-bin").checked) && mode === "direct",
       // "Ability to Mark Chores Important" - sorts to the top of the
       // board and shows a red ! badge (see _sortChoresForColumn/_choreCardHtml).
       important: box.querySelector(".f-important").checked,
       show_on_calendar: !!(box.querySelector(".f-show-on-calendar") && box.querySelector(".f-show-on-calendar").checked),
     };
     this._applyRecurFieldsToPayload(box, payload);
+    this._screenLockFromForm(box, payload);
     if (mode === "direct") {
       const multiAssignOn = box.querySelector(".f-multi-assign").checked;
       if (multiAssignOn) {
@@ -6176,7 +6619,7 @@ class FamilyHubChoresCard extends HTMLElement {
 
   // -- Edit Chore modal --- Same field set as the Create modal minus what's permanently fixed once a chore exists
   _openEditModal(choreId) {
-    const chore = this._chores.find((c) => c.id === choreId);
+    const chore = this._chores.find((c) => c.id === choreId) || (this._binChores || []).find((c) => c.id === choreId);
     if (!chore) return;
     const overlay = this._root.querySelector(".edit-modal");
     const box = overlay.querySelector(".modal-box");
@@ -6202,7 +6645,9 @@ class FamilyHubChoresCard extends HTMLElement {
       ${rotationFieldHtml}
       ${chore.assignment_mode === "direct" || chore.assignment_mode === "auto_rotation" ? this._awayFieldHtml(chore.assignment_mode, chore.away_mode) : ""}
       <div class="field"><label data-fh-t="text.star_value">${__fhT("text.star_value", "Star value", null, "h")}</label><input type="number" class="f-stars" min="0" value="${chore.star_value || 0}"></div>
+      ${this._dailyFieldsHtml(chore)}
       <div class="field"><label data-fh-t="text.due_date">${__fhT("text.due_date", "Due date", null, "h")}</label><input type="datetime-local" class="f-due" value="${this._isoToLocalDatetimeInputValue(chore.due_date)}"></div>
+      ${this._screenLockFieldHtml(chore)}
       ${this._remindFieldsHtml(chore)}
       <div class="field"><label data-fh-t="text.overdue_penalty_stars">${__fhT("text.overdue_penalty_stars", "Overdue penalty (stars)", null, "h")}</label><input type="number" class="f-penalty" min="0" value="${chore.overdue_penalty || 0}"></div>
       <!-- - see the
@@ -6263,6 +6708,7 @@ class FamilyHubChoresCard extends HTMLElement {
     this._wireRemindFields(box);
     this._wireAccordions(box);
     this._wireRotationTurns(box, chore);
+    this._wireScreenLockField(box);
     this._wireApprovalToggle(box, "f-no-approval");
     this._wireAlarmAudienceToggle(box, "f-alarm-audience");
     box.querySelector(".edit-modal-close").addEventListener("click", () => overlay.classList.remove("open"));
@@ -6300,7 +6746,10 @@ class FamilyHubChoresCard extends HTMLElement {
       quantity_total: parseInt(box.querySelector(".f-quantity").value, 10) || null,
       // same null-on-blank shape as quantity_total just above - the backend normalizes/clamps
       timer_minutes: parseInt(box.querySelector(".f-timer-minutes").value, 10) || null,
+      estimate_minutes: parseInt(box.querySelector(".f-estimate").value, 10) || 0,
     };
+    if (box.querySelector(".f-in-bin")) payload.in_bin = box.querySelector(".f-in-bin").checked;
+    this._screenLockFromForm(box, payload);
     const dueVal = box.querySelector(".f-due").value;
     // Unlike Create (which just omits due_date entirely when left blank), this always includes the key
     payload.due_date = dueVal ? new Date(dueVal).toISOString() : null;
@@ -6410,6 +6859,32 @@ class FamilyHubChoresCard extends HTMLElement {
       .compact-view-toggle-btn.active { background: var(--fc-accent); color: var(--fc-accent-text); border-color: var(--fc-accent); }
       .chores-toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 12px); z-index: 1300; max-width: min(90vw, 360px); background: var(--fc-accent2, #305545); color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 14px; box-shadow: 0 4px 16px rgba(0,0,0,.2); opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; }
       .chores-toast.show { opacity: 1; transform: translate(-50%, 0); }
+      .daily-chores-btn { border: 1px solid var(--fc-border); border-radius: 12px; padding: 6px 10px; font-size: 13px; background: var(--fc-surface-alt); color: var(--fc-text); cursor: pointer; }
+      .bin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 2px; padding: 6px 8px; border: 1px dashed var(--fc-border); border-radius: 10px; font-size: 12px; color: var(--fc-text-secondary); }
+      .bin-row .bin-ico { font-size: 16px; }
+      .bin-row .bin-btns { display: flex; gap: 6px; margin-left: auto; }
+      .bin-row .bin-txt { flex: 1 1 10em; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+      .bin-row .bin-txt b { color: var(--fc-text); font-weight: 700; }
+      .bin-row button { border: 1px solid var(--fc-border); background: var(--fc-surface-alt); color: var(--fc-text); border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+      .bin-row .bin-more-btn { background: var(--fc-accent); color: var(--fc-accent-text); border-color: var(--fc-accent); }
+      .chore-nudged { display: inline-block; font-size: 11px; font-weight: 800; color: var(--fc-accent-text); background: var(--fc-accent); border-radius: 999px; padding: 2px 8px; margin-bottom: 4px; }
+      .daily-times { display: flex; gap: 10px; flex-wrap: wrap; }
+      .daily-times .field { flex: 1 1 10em; }
+      .daily-person { flex-wrap: wrap; }
+      .chore-estimate { font-size: 12px; color: var(--fc-text-secondary); white-space: nowrap; }
+      .bin-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; max-height: 50vh; overflow-y: auto; }
+      .bin-item { display: flex; align-items: center; gap: 6px; text-align: left; border: 1px solid var(--fc-border); background: var(--fc-surface); color: var(--fc-text); border-radius: 10px; padding: 8px 10px; font: inherit; cursor: pointer; }
+      .bin-item-t { flex: 1; min-width: 0; font-weight: 600; }
+      .bin-item-m { font-size: 12px; color: var(--fc-text-secondary); white-space: nowrap; }
+      .daily-people { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+      .daily-person { display: flex; align-items: center; gap: 8px; }
+      .daily-person .daily-name { flex: 1; min-width: 0; font-weight: 700; display: flex; flex-direction: column; }
+      .daily-person .daily-name small { font-weight: 400; color: var(--fc-text-secondary); font-size: 12px; }
+      .daily-person select, .daily-person input { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--fc-border); background: var(--fc-surface); color: var(--fc-text); }
+      .daily-person input { width: 5em !important; flex: 0 0 auto; }
+      .daily-person select { width: auto !important; flex: 0 0 auto; }
+      .daily-person .daily-name { min-width: 6em; }
+      .f-in-bin-row { display: flex; margin: -4px 0 8px; }
       .schedule-view-toggle-btn { border: 1px solid var(--fc-border); border-radius: 12px; padding: 6px 10px; font-size: 13px; font-weight: 700; background: var(--fc-surface-alt); color: var(--fc-text); cursor: pointer; }
       .schedule-view-toggle-btn.active { background: var(--fc-accent); color: var(--fc-accent-text); border-color: var(--fc-accent); }
       .compact-view-toggle-btn[hidden] { display: none; }
@@ -6591,6 +7066,11 @@ class FamilyHubChoresCard extends HTMLElement {
          them narrower. */
       .chore-column { flex: 1 0 220px; min-width: 220px; display: flex; flex-direction: column; background: var(--fc-card); border: 1px solid var(--fc-border); border-radius: 10px; box-shadow: var(--fc-shadow); overflow: hidden; }
       .chore-col-header { display: flex; align-items: center; gap: 6px; padding: 10px; font-weight: 700; background: var(--fc-surface-alt); border-bottom: 3px solid var(--fc-border); }
+      .chore-col-dot { flex: none; }
+      .chore-col-unlock { flex: none; border: 1px solid var(--fc-border); background: var(--fc-card); color: var(--fc-text); border-radius: 999px; padding: 2px 8px; font: inherit; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+      .chore-col-locked, .chore-screen-lock { font-size: 12px; }
+      .f-screen-unlock-field[hidden] { display: none; }
+      .remind-hint { font-size: 12px; color: var(--fc-text-secondary); line-height: 1.45; margin-top: 4px; }
       .chore-col-dot { width: 10px; height: 10px; border-radius: 50%; }
       .chore-col-count { margin-left: auto; opacity: .6; font-size: 12px; }
       .chore-star-request-badge { font-size: 11px; font-weight: 700; color: var(--fc-text-secondary); margin: -2px 0 4px; }

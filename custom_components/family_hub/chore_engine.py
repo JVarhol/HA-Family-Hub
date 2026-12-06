@@ -361,9 +361,37 @@ def default_chore(**overrides: Any) -> dict[str, Any]:
         CHORE_KEY_IN_PROGRESS: False,
         CHORE_KEY_GROUP_ID: None,
         CHORE_KEY_STAR_REQUEST: False,
+        # 2026.11.3.11 daily chores (see daily_chores.py): about how long it takes, whether it waits in its person's own
+        # bin until it's dealt to them, and the day it was dealt (None = not dealt / back in the bin)
+        "estimate_minutes": 0,
+        "in_bin": False,
+        "dealt_on": None,
     }
     chore.update(overrides)
     return chore
+
+
+def _normalize_screen_lock(raw: Any) -> Optional[dict[str, Any]]:
+    """2026.11.3: {"on": True, "unlock": "done" | "timer" | "approved"}, or None (see screen_time.py)."""
+    if not isinstance(raw, dict) or raw.get("on") is not True:
+        return None
+    return {"on": True, "unlock": raw.get("unlock") if raw.get("unlock") in ("done", "timer", "approved") else "done"}
+
+
+def is_waiting_in_bin(chore: dict[str, Any]) -> bool:
+    """Daily chores: in its person's own bin and not dealt to them yet, so it isn't theirs to do (or to be reminded
+    about, or to lose stars over) yet."""
+    return bool(chore.get("in_bin")) and chore.get("assignment_mode") == CHORE_ASSIGNMENT_MODE_DIRECT \
+        and not chore.get("dealt_on") and chore.get("status") == CHORE_STATUS_OPEN
+
+
+def normalize_estimate(value: Any) -> int:
+    """About how many minutes a chore takes (0 = not set), 1-600."""
+    try:
+        n = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(600, n))
 
 
 def _fire_chore_event(
@@ -647,6 +675,10 @@ def create_chore(
             CHORE_KEY_AWAY_MODE: _normalize_away_mode(payload.get(CHORE_KEY_AWAY_MODE)),
             # set by chores_websocket_api's multi-assignee fan-out (ws_create_chore, when the request names more than one assignee)
             CHORE_KEY_GROUP_ID: payload.get(CHORE_KEY_GROUP_ID) or None,
+            # 2026.11.3: lock their devices while it's being done (see screen_time.py)
+            "screen_lock": _normalize_screen_lock(payload.get("screen_lock")),
+            "estimate_minutes": normalize_estimate(payload.get("estimate_minutes")),
+            "in_bin": bool(payload.get("in_bin")) and mode == CHORE_ASSIGNMENT_MODE_DIRECT,
         },
     )
     if mode == CHORE_ASSIGNMENT_MODE_DIRECT and not chore.get("assigned_to"):
@@ -965,6 +997,8 @@ def reset_recurring_chore(
     chore[CHORE_KEY_RECUR_NEXT_DUE] = None
     chore[CHORE_KEY_AWAY_COVER_FOR] = None
     chore[CHORE_KEY_AWAY_SKIPPED_AT] = None
+    # daily chores: the next occurrence goes back in the bin (theirs, or the Chore Bin) to be dealt again
+    chore["dealt_on"] = None
     # Every occurrence of a recurring chore (schedule-based via sweep_due_ recurrences, or sensor-triggered via its own auto_create_trigger
     now = now or dt_util.utcnow()
     offset_minutes = int(chore.get(CHORE_KEY_RECUR_DUE_OFFSET_MINUTES) or 0)
@@ -1019,8 +1053,8 @@ def sweep_overdue_chores(
         if due is None or due >= now:
             continue
         penalty = int(chore.get("overdue_penalty") or 0)
-        # being away (or covering for someone who is) never costs stars
-        if chore.get(CHORE_KEY_AWAY_COVER_FOR) or _is_away(chore.get("assigned_to"), due):
+        # being away (or covering for someone who is) never costs stars, and nor does a chore still waiting in their bin
+        if chore.get(CHORE_KEY_AWAY_COVER_FOR) or _is_away(chore.get("assigned_to"), due) or is_waiting_in_bin(chore):
             penalty = 0
         chore[CHORE_KEY_OVERDUE_PENALTY_APPLIED] = True
         chore[CHORE_KEY_UPDATED_AT] = _now_iso()
@@ -1101,6 +1135,7 @@ _EDITABLE_FIELDS = (
     CHORE_KEY_ROTATION_EVERY_DAYS,
     CHORE_KEY_ROTATION_START,
     CHORE_KEY_ROTATION_START_INDEX,
+    "screen_lock",
 )
 
 
@@ -1119,11 +1154,20 @@ def update_chore(
         if not title:
             raise ChoreError("invalid_title", "A chore needs a title.")
         chore["title"] = title
+    if "estimate_minutes" in fields:
+        chore["estimate_minutes"] = normalize_estimate(fields["estimate_minutes"])
+    if "in_bin" in fields:
+        on = bool(fields["in_bin"]) and chore.get("assignment_mode") == CHORE_ASSIGNMENT_MODE_DIRECT
+        if on and not chore.get("in_bin"):
+            chore["dealt_on"] = None  # put in their bin: it waits until it's dealt
+        chore["in_bin"] = on
     if CHORE_KEY_TIMER_MINUTES in fields:
         # Normalized (and so clearable back to None) exactly like it is on create - editing a chore's timer to blank must genuinely remove it
         chore[CHORE_KEY_TIMER_MINUTES] = timer_engine.normalize_timer_minutes(fields[CHORE_KEY_TIMER_MINUTES])
     if CHORE_KEY_ALARM_AUDIENCE in fields:
         chore[CHORE_KEY_ALARM_AUDIENCE] = timer_engine.normalize_alarm_audience(fields[CHORE_KEY_ALARM_AUDIENCE])
+    if "screen_lock" in fields:
+        chore["screen_lock"] = _normalize_screen_lock(fields["screen_lock"])
     if "star_value" in fields:
         chore["star_value"] = max(0, int(fields["star_value"] or 0))
     if "overdue_penalty" in fields:

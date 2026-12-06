@@ -42,8 +42,11 @@ WAKE_LIGHTS = ("green", "bright", "sunrise")
 WAKE_ACTION_DOMAINS = ("scene", "script", "automation")
 MAX_MESSAGES = 20
 # the screens a grown-up can turn on or off for each child (the clock is always there)
-SCREENS = ("myday", "jobs", "rewards", "wishes", "timers", "room")
-SCREEN_DEFAULTS = {"myday": True, "jobs": True, "rewards": True, "wishes": True, "timers": False, "room": False}
+SCREENS = ("myday", "meds", "jobs", "rewards", "wishes", "timers", "room")
+SCREEN_DEFAULTS = {"myday": True, "meds": False, "jobs": True, "rewards": True, "wishes": True, "timers": False, "room": False}
+# 2026.11.3: a Care account (a grown-up who needs reminders, like a grandparent) starts with a simpler screen
+SCREEN_DEFAULTS_CARE = {"myday": True, "meds": True, "jobs": False, "rewards": False, "wishes": False, "timers": False, "room": False}
+CARE_DEFAULTS = {"wake": "07:30", "wakeWeekend": "07:30", "bedtime": "22:00", "bedtimeWeekend": "22:00", "alarm": "off", "nightlight": False, "sunrise": False, "wakeLight": "bright", "askStars": False, "askRewards": False}
 ROOM_DOMAINS = ("light", "switch", "fan", "input_boolean", "media_player", "cover", "scene", "script")
 # things they can see but not change: their room temperature, humidity, a door, the weather
 INFO_DOMAINS = ("sensor", "binary_sensor", "climate", "weather")
@@ -55,7 +58,17 @@ DEFAULT_TIMERS = [
     {"title": "Practice", "minutes": 15, "icon": "\U0001F3B9"},
     {"title": "Tidy up", "minutes": 10, "icon": "\U0001F9F8"},
 ]
-EVENT_KINDS = ("step_done", "routine_done", "comfort", "message_ack", "alarm_stopped", "sound_on", "sound_off")
+EVENT_KINDS = ("step_done", "routine_done", "comfort", "message_ack", "alarm_stopped", "sound_on", "sound_off", "guide_done")
+# 2026.11.3: what a child's screen does, for any age (issue #44). "little" (a child who can't read yet) turns them all on
+# to start with; each can still be changed on its own.
+KID_SWITCHES = ("readAloud", "twoTapDone", "hugAllDay", "routineTiles", "bigCelebrate", "guided")
+# 2026.11.3.7: for a teenager - a checklist, a plain look (no stars or confetti), and today at a glance
+TEEN_SWITCHES = ("checklist", "plainLook", "glance")
+PRESETS = ("standard", "little", "teen", "adult")  # 2026.11.3.9: "adult" - the same switches as teen
+# the built-in guided jobs (the card has their pictures and words); a grown-up can turn each off
+BUILTIN_GUIDES = ("teeth", "hands", "potty", "dressed", "shoes", "tidy", "calm")
+MAX_GUIDES = 8
+MAX_GUIDE_STEPS = 10
 
 DEFAULTS: dict[str, Any] = {
     "wake": "07:00",            # Monday-Friday
@@ -116,9 +129,33 @@ def _timers(raw: Any) -> list[dict[str, Any]]:
     return out[:MAX_TIMERS]
 
 
-def normalize(raw: Any) -> dict[str, Any]:
-    """A child's Companion settings with every value checked and filled in from DEFAULTS."""
+def _guides(raw: Any) -> list[dict[str, Any]]:
+    """A grown-up's own guided jobs: a job name to match, a picture, and steps (picture, words, seconds)."""
+    out = []
+    for g in raw if isinstance(raw, list) else []:
+        if not isinstance(g, dict):
+            continue
+        title = str(g.get("title") or "").strip()[:40]
+        steps = []
+        for st in g.get("steps") if isinstance(g.get("steps"), list) else []:
+            if not isinstance(st, dict):
+                continue
+            say = str(st.get("say") or "").strip()[:120]
+            if not say:
+                continue
+            steps.append({"icon": str(st.get("icon") or "").strip()[:8], "say": say, "seconds": _int(st.get("seconds"), 3, 600, 20)})
+        if title and steps:
+            out.append({"title": title, "icon": str(g.get("icon") or "").strip()[:8], "steps": steps[:MAX_GUIDE_STEPS]})
+    return out[:MAX_GUIDES]
+
+
+def normalize(raw: Any, care: bool = False) -> dict[str, Any]:
+    """A child's Companion settings with every value checked and filled in from DEFAULTS.
+    For a Care account (`care`), anything not set yet starts from CARE_DEFAULTS instead."""
     r = raw if isinstance(raw, dict) else {}
+    if care:
+        r = {**{k: v for k, v in CARE_DEFAULTS.items() if k not in r}, **r}
+    screen_defaults = SCREEN_DEFAULTS_CARE if care else SCREEN_DEFAULTS
     light = r.get("light")
     action = r.get("wakeAction")
     action = action.strip() if isinstance(action, str) else ""
@@ -127,6 +164,7 @@ def normalize(raw: Any) -> dict[str, Any]:
         # before 2026.11.1's wake-up choices there was only "turn green at wake-up" on or off
         wake_light = "sunrise" if r.get("okToWake") is False else "green"
     main = light.strip() if isinstance(light, str) and light.strip().startswith("light.") else ""
+    preset = r.get("preset") if r.get("preset") in PRESETS else "standard"
     return {
         "wake": _time(r.get("wake"), DEFAULTS["wake"]),
         "wakeWeekend": _time(r.get("wakeWeekend"), DEFAULTS["wakeWeekend"]),
@@ -150,7 +188,8 @@ def normalize(raw: Any) -> dict[str, Any]:
         "wakeAction": action if action.split(".")[0] in WAKE_ACTION_DOMAINS and "." in action else "",
         "comfortNotify": [u for u in (r.get("comfortNotify") or []) if isinstance(u, str) and u][:10],
         # 2026.11.2: what's on this child's screen, chosen by their grown-ups
-        "screens": {k: (r.get("screens") or {}).get(k, SCREEN_DEFAULTS[k]) is not False if isinstance(r.get("screens"), dict) else SCREEN_DEFAULTS[k] for k in SCREENS},
+        "screens": {k: (r.get("screens") or {}).get(k, screen_defaults[k]) is not False if isinstance(r.get("screens"), dict) else screen_defaults[k] for k in SCREENS},
+        "care": bool(care),
         "timers": _timers(r.get("timers")),
         # Jobs has an "Ask for stars" button (for something that isn't on the chart; a grown-up approves it)
         "askStars": r.get("askStars") is not False,
@@ -165,6 +204,16 @@ def normalize(raw: Any) -> dict[str, Any]:
         "screensaverSource": r.get("screensaverSource") if r.get("screensaverSource") in SCREENSAVER_SOURCES else "household",
         "screensaverVideoUrl": r.get("screensaverVideoUrl").strip()[:500] if isinstance(r.get("screensaverVideoUrl"), str) else "",
         "screensaverCamera": r.get("screensaverCamera").strip() if isinstance(r.get("screensaverCamera"), str) and r.get("screensaverCamera").strip().startswith("camera.") else "",
+        # 2026.11.3 (issue #44): for any age. "little" = a child who can't read yet: every switch below starts on
+        "preset": preset,
+        **{k: (r.get(k) is True) if k in r else (preset == "little" and not care) for k in KID_SWITCHES},
+        **{k: (r.get(k) is True) if k in r else (preset in ("teen", "adult") and not care) for k in TEEN_SWITCHES},
+        # routines can only be ticked during their part of the day (others show "Not yet!" or "Finished for today")
+        "timeWindows": r.get("timeWindows") is True,
+        # tell the grown-ups who hear the comfort button when a routine's time ends with jobs left
+        "missedNotify": r.get("missedNotify") is True,
+        "guidesOff": [g for g in (r.get("guidesOff") or []) if g in BUILTIN_GUIDES] if isinstance(r.get("guidesOff"), list) else [],
+        "guides": _guides(r.get("guides")),
     }
 
 
@@ -220,6 +269,21 @@ def mode_for(cfg: dict[str, Any], now: datetime) -> str:
     return "day"
 
 
+def windows(cfg: dict[str, Any], day: datetime) -> dict[str, tuple[int, int]]:
+    """When each routine is open, in minutes after midnight: morning from wake-up to noon (or after school if that's
+    earlier), after school until the bedtime routine, the bedtime routine until bedtime."""
+    wake = _minutes(wake_time(cfg, day))
+    bed = _minutes(bedtime(cfg, day))
+    wind = max(wake, bed - cfg["windDown"])
+    aft = _minutes(cfg["afternoon"])
+    return {"morning": (wake, max(wake, min(12 * 60, aft))), "afternoon": (min(aft, wind), wind), "night": (wind, bed)}
+
+
+def is_care(profile: Any) -> bool:
+    """A Care account: a grown-up's Companion (never a child's)."""
+    return isinstance(profile, dict) and profile.get("careAccount") is True and not profile.get("isChildAccount")
+
+
 def _profiles(settings: dict[str, Any]) -> dict[str, dict[str, Any]]:
     raw = settings.get("userProfiles") if isinstance(settings, dict) else None
     return {str(k): v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
@@ -241,14 +305,17 @@ class Companion:
         self.hass = hass
         self.entry_data = entry_data
         self.store = store
-        self.data: dict[str, Any] = {"messages": {}, "overrides": {}}
+        # extend[uid][category] = until (ISO): a grown-up gave a routine more time today
+        self.data: dict[str, Any] = {"messages": {}, "overrides": {}, "extend": {}}
         self.last_mode: dict[str, str] = {}
         self.sunrise_done: dict[str, str] = {}
+        self.missed_done: dict[str, str] = {}  # "uid|category" -> the day its missed-jobs note went out
 
     async def async_load(self) -> None:
         saved = await self.store.async_load() or {}
         self.data["messages"] = saved.get("messages") if isinstance(saved.get("messages"), dict) else {}
         self.data["overrides"] = saved.get("overrides") if isinstance(saved.get("overrides"), dict) else {}
+        self.data["extend"] = saved.get("extend") if isinstance(saved.get("extend"), dict) else {}
 
     async def _save(self) -> None:
         await self.store.async_save(self.data)
@@ -258,7 +325,8 @@ class Companion:
         return (await store.async_load() or {}) if store else {}
 
     async def config_for(self, uid: str) -> dict[str, Any]:
-        cfg = normalize((_profiles(await self.settings()).get(uid) or {}).get("companion"))
+        prof = _profiles(await self.settings()).get(uid) or {}
+        cfg = normalize(prof.get("companion"), is_care(prof))
         cfg["_uid"] = uid  # whose days off count (a break only some children have)
         return cfg
 
@@ -292,7 +360,35 @@ class Companion:
             "now": now.isoformat(),
             "wake_today": wake_time(cfg, now),
             "bedtime_today": bedtime(cfg, now),
+            # 2026.11.3: when each routine is open today ("HH:MM" from/to), and any more time a grown-up gave
+            "windows": {k: [f"{a // 60:02d}:{a % 60:02d}", f"{b // 60:02d}:{b % 60:02d}"] for k, (a, b) in windows(cfg, now).items()},
+            "extend": self.extensions(uid, now),
+            # 2026.11.3: today's medicines (see medications.py)
+            "meds": await self._meds_today(uid),
+            # 2026.11.3: screen time left and why their devices are locked (see screen_time.py)
+            "screen": await self._screen(uid),
         }
+
+    async def _screen(self, uid: str) -> Optional[dict[str, Any]]:
+        st = self.entry_data.get("screen_time")
+        if st is None:
+            return None
+        try:
+            return await st.person(uid)
+        except Exception as err:  # noqa: BLE001 - the screen still works without it
+            _LOGGER.debug("Family Hub: screen time for the Companion failed: %s", err)
+            return None
+
+    async def _meds_today(self, uid: str) -> Optional[dict[str, Any]]:
+        meds = self.entry_data.get("meds")
+        if meds is None:
+            return None
+        try:
+            st = await meds.state(uid)
+        except Exception as err:  # noqa: BLE001 - the screen still works without them
+            _LOGGER.debug("Family Hub: medicines for the Companion failed: %s", err)
+            return None
+        return st if st["meds"]["items"] else None
 
     def fire(self, uid: str, kind: str, **data: Any) -> None:
         try:
@@ -300,11 +396,13 @@ class Companion:
         except Exception as err:  # noqa: BLE001 - an event listener must never break the action
             _LOGGER.debug("Family Hub: companion event failed: %s", err)
 
-    async def send_message(self, uid: str, text: str, sender: Optional[str] = None, sender_name: str = "") -> dict[str, Any]:
+    async def send_message(self, uid: str, text: str, sender: Optional[str] = None, sender_name: str = "", kind: str = "") -> dict[str, Any]:
         text = str(text or "").strip()[:280]
-        if not text:
+        if not text and kind != "coming":
             raise ValueError("Type a message first.")
         msg = {"id": uuid.uuid4().hex[:12], "text": text, "from": sender or "", "from_name": sender_name, "at": dt_util.utcnow().isoformat(), "ack_at": None}
+        if kind:
+            msg["kind"] = kind  # "coming": a grown-up answered the hug button with "I'm coming" (the screen says it)
         lst = self.data["messages"].setdefault(uid, [])
         lst.append(msg)
         del lst[:-MAX_MESSAGES]
@@ -333,6 +431,87 @@ class Companion:
         await self._save()
         await self.tick()
         self.notify(uid)
+
+    # -- routine windows and more time (2026.11.3) ---------------------------------------------------------------------
+    def extensions(self, uid: str, now: Optional[datetime] = None) -> dict[str, str]:
+        """More time a grown-up gave today: {category: until ISO}, only the ones still to come."""
+        now = now or dt_util.now()
+        out = {}
+        for cat, until in (self.data["extend"].get(uid) or {}).items():
+            u = dt_util.parse_datetime(until) if isinstance(until, str) else None
+            if u is not None and u > now:
+                out[cat] = until
+        return out
+
+    def _open_cat(self, cfg: dict[str, Any], now: datetime) -> Optional[str]:
+        """The routine open now, or the one that closed most recently today."""
+        t = now.hour * 60 + now.minute
+        best = None
+        for cat, (a, b) in windows(cfg, now).items():
+            if a <= t < b:
+                return cat
+            if b <= t and (best is None or b > best[1]):
+                best = (cat, b)
+        return best[0] if best else None
+
+    async def more_time(self, uid: str, category: Optional[str] = None, minutes: int = 30) -> dict[str, str]:
+        cfg = await self.config_for(uid)
+        now = dt_util.now()
+        cat = category if category in ("morning", "afternoon", "night") else self._open_cat(cfg, now)
+        if not cat:
+            raise ValueError("No routine today yet.")
+        a, b = windows(cfg, now)[cat]
+        base = max(now, now.replace(hour=b // 60 % 24, minute=b % 60, second=0, microsecond=0))
+        cur = dt_util.parse_datetime((self.data["extend"].get(uid) or {}).get(cat) or "")
+        if cur is not None and cur > base:
+            base = cur
+        until = base + timedelta(minutes=max(5, min(240, int(minutes or 30))))
+        self.data["extend"].setdefault(uid, {})[cat] = until.isoformat()
+        self.missed_done.pop(f"{uid}|{cat}", None)
+        await self._save()
+        self.fire(uid, "more_time", category=cat, until=until.isoformat())
+        self.notify(uid)
+        return self.extensions(uid, now)
+
+    def _left_today(self, uid: str, cat: str, now: datetime) -> list[str]:
+        routines = self.entry_data.get("routines") or {}
+        wd = now.weekday()
+        return [str(i.get("title") or "") for i in (routines.get("items") or {}).values()
+                if isinstance(i, dict) and i.get("user_id") == uid and i.get("category") == cat and not i.get("done")
+                and (not i.get("days_of_week") or wd in i.get("days_of_week"))]
+
+    async def _check_missed(self, uid: str, cfg: dict[str, Any], profiles: dict[str, Any], now: datetime) -> None:
+        """When a routine's time ends with jobs left, tell the grown-ups (once a day per routine)."""
+        if not cfg["missedNotify"] or not cfg["comfortNotify"]:
+            return
+        t = now.hour * 60 + now.minute
+        today = now.date().isoformat()
+        ext = self.extensions(uid, now)
+        for cat, (a, b) in windows(cfg, now).items():
+            if a >= b or cat in ext:
+                continue
+            u = dt_util.parse_datetime((self.data["extend"].get(uid) or {}).get(cat) or "")
+            end = b
+            if u is not None and dt_util.as_local(u).date() == now.date():
+                lu = dt_util.as_local(u)
+                end = max(b, lu.hour * 60 + lu.minute)
+            key = f"{uid}|{cat}"
+            if not (end <= t < end + 3) or self.missed_done.get(key) == today:
+                continue
+            self.missed_done[key] = today
+            left = self._left_today(uid, cat, now)
+            if not left:
+                continue
+            from . import chores_websocket_api as cws  # noqa: PLC0415
+
+            targets: list[str] = []
+            for parent in cfg["comfortNotify"]:
+                targets.extend((profiles.get(parent) or {}).get("notifyTargets") or [])
+            name = await cws._user_display_name(self.hass, uid)  # noqa: SLF001
+            label = {"morning": "morning routine", "afternoon": "after-school routine", "night": "bedtime routine"}[cat]
+            self.fire(uid, "routine_missed", category=cat, left=", ".join(left))
+            if targets:
+                await cws._send_instant_notification(self.hass, targets, "Family Hub", f"{name}'s {label} time is over, with {len(left)} left: {', '.join(left[:6])}.")  # noqa: SLF001
 
     async def _light(self, entity_id: str, **data: Any) -> None:
         if not entity_id or self.hass.states.get(entity_id) is None:
@@ -396,11 +575,16 @@ class Companion:
         """Every minute: notice each child's part of the day changing, and start the sunrise."""
         settings = await self.settings()
         now = dt_util.now()
-        for uid, profile in _profiles(settings).items():
+        profiles = _profiles(settings)
+        for uid, profile in profiles.items():
             if not isinstance(profile.get("companion"), dict):
                 continue
-            cfg = normalize(profile.get("companion"))
+            cfg = normalize(profile.get("companion"), is_care(profile))
             cfg["_uid"] = uid
+            try:
+                await self._check_missed(uid, cfg, profiles, now)
+            except Exception as err:  # noqa: BLE001 - a note to the grown-ups must never stop the screen's day
+                _LOGGER.debug("Family Hub: companion missed-routine check failed: %s", err)
             mode = self.mode_now(uid, cfg, now)
             old = self.last_mode.get(uid)
             if old != mode:
@@ -433,7 +617,31 @@ class Companion:
         if not targets:
             return
         name = await cws._user_display_name(self.hass, uid)
-        await cws._send_instant_notification(self.hass, targets, "Family Hub", f"{name} pressed the comfort button.")
+        text = f"{name} pressed the help button." if cfg.get("care") else f"{name} pressed the comfort button."
+        # 2026.11.3 (issue #44): answer from the notification - "I'm coming" or a reply, shown and read out on their screen
+        actions = {"actions": [
+            {"action": f"FH_HUG_COMING:{uid}", "title": "I'm coming"},
+            {"action": f"FH_HUG_REPLY:{uid}", "title": "Reply", "behavior": "textInput"},
+        ]}
+        await cws._send_instant_notification(self.hass, targets, "Family Hub", text, actions)
+
+    async def on_phone_action(self, action: str, reply: str, user_id: Optional[str]) -> bool:
+        """A grown-up answered the hug notification on their phone."""
+        if not isinstance(action, str) or not action.startswith("FH_HUG_"):
+            return False
+        kind, _, uid = action.partition(":")
+        if not uid:
+            return False
+        from . import chores_websocket_api as cws  # noqa: PLC0415
+
+        name = (await cws._user_display_name(self.hass, user_id)) if user_id else ""  # noqa: SLF001
+        if kind == "FH_HUG_COMING":
+            await self.send_message(uid, "", user_id, name, kind="coming")
+        elif kind == "FH_HUG_REPLY" and str(reply or "").strip():
+            await self.send_message(uid, str(reply), user_id, name)
+        else:
+            return False
+        return True
 
 
 def get(hass: HomeAssistant) -> Optional[Companion]:
@@ -474,7 +682,14 @@ async def ws_state(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) ->
     if comp is None or not uid:
         connection.send_error(msg["id"], "not_found", "Family Hub is not set up")
         return
-    connection.send_result(msg["id"], await comp.state(uid))
+    st = await comp.state(uid)
+    # 2026.11.3.1: someone's medicines only for them and the grown-ups (not another child's screen)
+    if st.get("meds") is not None:
+        from . import medications  # noqa: PLC0415
+
+        if not await medications.can_see(hass, connection, uid):
+            st = {**st, "meds": None}
+    connection.send_result(msg["id"], st)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "family_hub/companion/subscribe", vol.Required("user_id"): str})
@@ -597,9 +812,43 @@ async def ws_start_timer(hass: HomeAssistant, connection: Any, msg: dict[str, An
     connection.send_result(msg["id"], {"timer": timer})
 
 
+@websocket_api.websocket_command(
+    {vol.Required("type"): "family_hub/companion/more_time", vol.Required("user_id"): str, vol.Optional("category"): str, vol.Optional("minutes"): int}
+)
+@websocket_api.async_response
+async def ws_more_time(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
+    """2026.11.3: a grown-up gives a routine more time today (a sick day, a slow morning)."""
+    comp = get(hass)
+    if comp is None:
+        connection.send_error(msg["id"], "not_found", "Family Hub is not set up")
+        return
+    sender = connection.user.id if connection.user else None
+    if _is_child(await comp.settings(), sender) and not (connection.user and connection.user.is_admin):
+        connection.send_error(msg["id"], "forbidden", "Only a grown-up can give more time.")
+        return
+    try:
+        ext = await comp.more_time(msg["user_id"], msg.get("category"), msg.get("minutes") or 30)
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_format", str(err))
+        return
+    connection.send_result(msg["id"], {"extend": ext})
+
+
 def register(hass: HomeAssistant) -> None:
-    for cmd in (ws_state, ws_subscribe, ws_event, ws_send, ws_set_mode, ws_start_timer):
+    for cmd in (ws_state, ws_subscribe, ws_event, ws_send, ws_set_mode, ws_start_timer, ws_more_time):
         websocket_api.async_register_command(hass, cmd)
+
+    async def _on_phone(event: Any) -> None:
+        comp = get(hass)
+        d = event.data or {}
+        if comp is None or not str(d.get("action") or "").startswith("FH_HUG_"):
+            return
+        try:
+            await comp.on_phone_action(d.get("action"), d.get("reply_text") or "", getattr(event.context, "user_id", None))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Family Hub: answering the hug button from a phone failed: %s", err)
+
+    hass.bus.async_listen("mobile_app_notification_action", _on_phone)
 
     async def _svc_message(call: ServiceCall) -> None:
         comp = get(hass)

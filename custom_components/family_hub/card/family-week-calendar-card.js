@@ -790,6 +790,171 @@ setTimeout(() => { if (host.isConnected && !host.__fhAdopted) resume(host); }, 3
 };
 window.__familyHubKeepAlive = { connected: (h) => connected(h), disconnected, modalOpen, parked, snapshot, resume, track };
 })();
+// 2026.11.3: dates and times the way the signed-in person set them in their Home Assistant profile (window.__fhDates).
+// Language (or the browser's, for "system"), Time format (12 / 24 hours / language / system), Date format
+// (language / system / DMY / MDY / YMD - like Home Assistant, it reorders the numbers of a numeric date only; dates with
+// a month name follow the language) and First day of the week. Every card's date helpers go through this.
+(function () {
+if (window.__fhDates && window.__fhDates.v >= 1) return;
+const cache = new Map();
+const loc = (h) => (h && h.locale) || {};
+const language = (h) => loc(h).language || (h && h.language) || undefined;
+const hour12 = (h) => {
+const tf = loc(h).time_format;
+if (tf === "12") return true;
+if (tf === "24") return false;
+if (tf === "system") {
+try { return new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12; } catch (e) { return undefined; }
+}
+return undefined;
+};
+const fmtr = (l, o) => {
+const key = (l || "") + "|" + JSON.stringify(o);
+let f = cache.get(key);
+if (!f) {
+f = new Intl.DateTimeFormat(l, o);
+if (cache.size > 400) cache.clear();
+cache.set(key, f);
+}
+return f;
+};
+const DATE_KEYS = ["weekday", "era", "year", "month", "day", "dateStyle"];
+const TIME_KEYS = ["hour", "minute", "second", "dayPeriod", "timeStyle", "fractionalSecondDigits"];
+const ORDER = { DMY: ["day", "month", "year"], MDY: ["month", "day", "year"], YMD: ["year", "month", "day"] };
+const NUM = (v) => v === "numeric" || v === "2-digit";
+// kind: "date" (like toLocaleDateString), "time" (toLocaleTimeString) or "datetime" (toLocaleString)
+function format(h, d, opts, kind) {
+if (!(d instanceof Date)) d = new Date(d);
+if (isNaN(d.getTime())) return "";
+const o = Object.assign({}, opts || {});
+const hasDate = DATE_KEYS.some((k) => k in o);
+const hasTime = TIME_KEYS.some((k) => k in o);
+if (!hasDate && !hasTime) {
+if (kind !== "time") Object.assign(o, { year: "numeric", month: "numeric", day: "numeric" });
+if (kind !== "date") Object.assign(o, { hour: "numeric", minute: "2-digit" });
+}
+if ("hour" in o && o.hour12 === undefined && o.hourCycle === undefined) {
+const h12 = hour12(h);
+if (h12 !== undefined) o.hour12 = h12;
+}
+const df = loc(h).date_format;
+const numeric = NUM(o.month) && ("day" in o || "year" in o) && !o.dateStyle;
+let l = language(h);
+if (numeric && df === "system") l = undefined;
+let f;
+try { f = fmtr(l, o); } catch (e) { try { f = fmtr(undefined, o); } catch (e2) { return d.toLocaleString(); } }
+if (!numeric || !ORDER[df] || typeof f.formatToParts !== "function") return f.format(d);
+const parts = f.formatToParts(d);
+const idx = [];
+parts.forEach((p, i) => { if (p.type === "day" || p.type === "month" || p.type === "year") idx.push(i); });
+if (idx.length < 2) return f.format(d);
+const val = {};
+idx.forEach((i) => { val[parts[i].type] = parts[i].value; });
+const sep = parts.slice(idx[0] + 1, idx[1]).map((p) => p.value).join("") || "/";
+const mid = ORDER[df].filter((k) => k in val).map((k) => val[k]).join(sep);
+const join = (a) => a.map((p) => p.value).join("");
+return join(parts.slice(0, idx[0])) + mid + join(parts.slice(idx[idx.length - 1] + 1));
+}
+// 0 = Sunday ... 6 = Saturday; "language" follows the language's region (Sunday when that's unknown)
+function firstWeekday(h) {
+const setting = loc(h).first_weekday;
+const names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+if (setting && names.indexOf(setting) >= 0) return names.indexOf(setting);
+if (!setting) return 0;
+try {
+const lang = language(h);
+if (lang && typeof Intl !== "undefined" && Intl.Locale) {
+const l = new Intl.Locale(lang);
+const info = typeof l.getWeekInfo === "function" ? l.getWeekInfo() : l.weekInfo;
+if (info && info.firstDay) return info.firstDay % 7;
+}
+} catch (e) { /* Sunday */ }
+return 0;
+}
+window.__fhDates = {
+v: 1,
+format,
+date: (h, d, opts) => format(h, d, opts, "date"),
+time: (h, d, opts) => format(h, d, opts || { hour: "numeric", minute: "2-digit" }, "time"),
+dateTime: (h, d, opts) => format(h, d, opts, "datetime"),
+hour12,
+language,
+firstWeekday,
+};
+})();
+// 2026.11.3: event descriptions (GitHub #46). Plain text gets its web links, emails and line breaks made clickable; a description
+// that already has HTML in it (Google and Outlook calendars send some) keeps only safe formatting and safe links.
+(function () {
+if (window.__fhText && window.__fhText.v >= 1) return;
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+const LINK = /\b((?:https?:\/\/|www\.)[^\s<>"']+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi;
+const safeHref = (h) => {
+  const v = String(h || "").trim();
+  if (/^(https?:|mailto:|tel:)/i.test(v)) return v;
+  if (/^www\./i.test(v)) return "https://" + v;
+  return "";
+};
+const linkAttrs = (href) => `href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="fh-link"`;
+// one run of plain text -> escaped html with links
+const linkify = (text) => {
+  const t = String(text == null ? "" : text);
+  let out = "", last = 0, m;
+  LINK.lastIndex = 0;
+  while ((m = LINK.exec(t))) {
+    let word = m[0], tail = "";
+    // leave sentence punctuation and an unmatched closing bracket outside the link
+    while (/[.,;:!?)\]'"]$/.test(word)) {
+      const c = word.slice(-1);
+      if (c === ")" && (word.split("(").length > word.split(")").length - 1)) break;
+      tail = c + tail; word = word.slice(0, -1);
+    }
+    const href = word.includes("@") && !/^(https?:|www\.)/i.test(word) ? "mailto:" + word : safeHref(word);
+    out += esc(t.slice(last, m.index));
+    out += href ? `<a ${linkAttrs(href)}>${esc(word)}</a>` : esc(word);
+    out += esc(tail);
+    last = m.index + m[0].length;
+  }
+  return out + esc(t.slice(last));
+};
+const KEEP = new Set(["B", "STRONG", "I", "EM", "U", "BR", "P", "DIV", "SPAN", "UL", "OL", "LI", "A"]);
+const DROP = new Set(["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "NOSCRIPT", "TITLE", "HEAD", "META", "LINK", "SVG", "MATH"]);
+const walk = (node, inLink) => {
+  let out = "";
+  node.childNodes.forEach((n) => {
+    if (n.nodeType === 3) { out += inLink ? esc(n.nodeValue) : linkify(n.nodeValue); return; }
+    if (n.nodeType !== 1) return;
+    const tag = n.tagName.toUpperCase();
+    if (DROP.has(tag)) return;
+    if (tag === "BR") { out += "<br>"; return; }
+    if (tag === "A") {
+      const href = safeHref(n.getAttribute("href"));
+      const inner = walk(n, true);
+      out += href && !inLink ? `<a ${linkAttrs(href)}>${inner || esc(href)}</a>` : inner;
+      return;
+    }
+    const inner = walk(n, inLink);
+    if (!KEEP.has(tag)) { out += inner; return; }
+    const t = tag.toLowerCase();
+    out += `<${t}>${inner}</${t}>`;
+  });
+  return out;
+};
+window.__fhText = {
+  v: 1,
+  linkify,
+  // text -> safe html for a description: links clickable, line breaks kept
+  descriptionHtml(text) {
+    const t = String(text == null ? "" : text).trim();
+    if (!t) return "";
+    if (/<\/?[a-z][\s\S]*?>/i.test(t) && typeof document !== "undefined") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = t;
+      return walk(tpl.content, false).trim();
+    }
+    return linkify(t).replace(/\r\n|\r|\n/g, "<br>");
+  },
+};
+})();
 // FH-EINK END
 /* FH-SS-ENGINE START - the screensaver's widgets, shared word for word by the calendar card and the
    standalone Screen Saver card (tools/sync_ss_engine.py copies tools/ss_engine.js into both; a test checks they match).
@@ -896,7 +1061,8 @@ function hour12For(hass, fmt) {
   const tf = hass && hass.locale && hass.locale.time_format;
   if (tf === "24") return false;
   if (tf === "12") return true;
-  try { return new Intl.DateTimeFormat(locale(hass), { hour: "numeric" }).resolvedOptions().hour12 !== false; } catch (e) { return true; }
+  // "system" = the browser's own clock (2026.11.3)
+  try { return new Intl.DateTimeFormat(tf === "system" ? undefined : locale(hass), { hour: "numeric" }).resolvedOptions().hour12 !== false; } catch (e) { return true; }
 }
 function timeParts(hass, date, fmt, seconds) {
   const opts = { hour: "numeric", minute: "2-digit", hour12: hour12For(hass, fmt) };
@@ -918,6 +1084,8 @@ function fmtTime(hass, date) {
   try { return new Intl.DateTimeFormat(locale(hass), { hour: "numeric", minute: "2-digit", hour12: hour12For(hass, "auto") }).format(date); } catch (e) { return date.toLocaleTimeString(); }
 }
 function fmtDate(hass, date, opts) {
+  // the Date format in their Home Assistant profile too (see __fhDates)
+  if (typeof window !== "undefined" && window.__fhDates) return window.__fhDates.date(hass, date, opts);
   try { return new Intl.DateTimeFormat(locale(hass), opts).format(date); } catch (e) { return date.toDateString(); }
 }
 const WEATHER_ICONS = {
@@ -6358,6 +6526,46 @@ comes later in paint order. */
 .notify-profile-companion .cmp-mode-btn { background: var(--fc-surface-alt); color: var(--fc-text); }
 .notify-profile-companion .cmp-status { font-size: 12px; color: var(--fc-text-secondary); margin-top: 6px; min-height: 14px; }
 .notify-profile-companion .cmp-status.is-error { color: #c0392b; }
+.notify-profile-meds .med-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 6px; }
+.notify-profile-screen > .remind-hint { margin-bottom: 10px; }
+.notify-profile-companion .cmp-presets { margin: 6px 0; }
+.notify-profile-companion .cmp-guides { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 4px 0 2px 22px; }
+.notify-profile-companion .cmp-guide { border: 1px solid var(--fc-border); border-radius: 10px; padding: 8px; margin: 6px 0; display: flex; flex-direction: column; gap: 6px; }
+.notify-profile-companion .cmp-guide-head, .notify-profile-companion .cmp-guide-step { display: flex; align-items: center; gap: 6px; }
+.notify-profile-companion .cmp-g-icon, .notify-profile-companion .cmp-gs-icon { width: 3em; flex: none; text-align: center; }
+.notify-profile-companion .cmp-g-title, .notify-profile-companion .cmp-gs-say { flex: 1; min-width: 0; }
+.notify-profile-companion .cmp-gs-sec { width: 4.5em; flex: none; }
+.notify-profile-companion .cmp-guide-step { margin-left: 18px; }
+.notify-profile-companion .cmp-guide input { font-size: 13px; padding: 6px 8px; min-height: 0; height: auto; }
+.notify-profile-screen .scr-from { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; color: var(--fc-text-secondary); }
+.notify-profile-screen .scr-from[hidden] { display: none; }
+.notify-profile-screen .scr-from input { width: auto; }
+.notify-profile-meds .med-item { border: 1px solid var(--fc-border); border-radius: 10px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.notify-profile-meds .med-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.notify-profile-meds input[type=text], .notify-profile-meds input[type=time], .notify-profile-meds input[type=number], .notify-profile-meds select { box-sizing: border-box; font: inherit; font-size: 14px; padding: 6px 8px; border: 1px solid var(--fc-border); border-radius: 8px; background: var(--fc-card); color: var(--fc-text); }
+.notify-profile-meds .med-icon { width: 52px; text-align: center; }
+.notify-profile-meds .med-name { flex: 2 1 140px; min-width: 0; }
+.notify-profile-meds .med-dose { flex: 1 1 100px; min-width: 0; }
+.notify-profile-meds .med-note { width: 100%; }
+.notify-profile-meds .med-time { display: inline-flex; align-items: center; gap: 2px; }
+.notify-profile-meds .med-t-x { border: none; background: none; color: var(--fc-text-secondary); cursor: pointer; font-size: 12px; }
+.notify-profile-meds .med-day { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--fc-border); background: var(--fc-card); color: var(--fc-text-secondary); font-weight: 700; cursor: pointer; padding: 0; }
+.notify-profile-meds .med-day.on { background: var(--fc-accent); border-color: var(--fc-accent); color: #fff; }
+.notify-profile-meds .cmp-sub { font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; color: var(--fc-text-secondary); margin: 12px 0 6px; }
+.notify-profile-meds .cmp-field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--fc-text-secondary); max-width: 260px; }
+.notify-profile-meds .cmp-add { border: 1px dashed var(--fc-border); background: none; color: var(--fc-text); border-radius: 8px; padding: 6px 10px; cursor: pointer; font: inherit; font-size: 13px; }
+.notify-profile-meds .cmp-x { border: none; background: none; color: var(--fc-text-secondary); cursor: pointer; font-size: 14px; margin-left: auto; }
+.notify-profile-meds .med-log-row { padding: 2px 0; }
+.notify-profile-meds .remind-check-opt { display: flex; align-items: center; gap: 8px; text-align: left; }
+.notify-profile-meds .remind-check-opt input { width: auto; flex: 0 0 auto; margin: 0; }
+.notify-profile-meds .med-log { display: block; font-style: normal; font-size: 12px; }
+.notify-profile-meds .med-log b { display: block; margin: 6px 0 2px; }
+.notify-profile-meds .med-refill-tag { color: #b06d10; }
+.notify-profile-meds .med-supply .cmp-field, .notify-profile-meds .med-left-row .cmp-field { width: 130px; }
+.notify-profile-meds .med-supply input, .notify-profile-meds .med-left { width: 100%; }
+.notify-profile-meds .med-left-row { align-items: flex-end; }
+.notify-profile-meds .med-left-status { font-size: 12px; color: var(--fc-text-secondary); }
+.notify-profile-meds .med-left-status.is-error { color: #c0392b; }
 .notify-profile-companion .remind-check-opt { display: flex; align-items: center; gap: 8px; text-align: left; }
 .notify-profile-companion .remind-check-opt input { width: auto; flex: 0 0 auto; margin: 0; }
 .notify-profile-wishlist-links { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
@@ -6497,6 +6705,17 @@ comes later in paint order. */
    Add Event modal's item-builder rows and the event-info popup's checkable
    items, since the visual idiom is identical either way. */
 .checklist-item-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+.ev-sl { border-radius: 12px; padding: 8px 10px; margin-bottom: 8px; background: var(--fc-card); border: 2px solid var(--fc-border); }
+.ev-sl-hd { display: flex; align-items: center; gap: 6px; font-size: 14px; }
+.ev-sl-hd span { margin-left: auto; font-size: 12px; font-weight: 700; opacity: .7; }
+.ev-sl-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+.ev-sl-foot button, .ev-sl-use { border: none; border-radius: 999px; min-height: 32px; padding: 0 12px; font-size: 12px; font-weight: 700; cursor: pointer; background: var(--fc-surface2, rgba(0,0,0,.07)); color: var(--fc-text); box-shadow: none; }
+.ev-sl-use { min-height: 40px; padding: 0 18px; font-size: 14px; border-radius: 10px; background: var(--fc-accent); color: var(--fc-accent-text); }
+.ev-sl-rule { font-size: 12px; opacity: .7; flex: 1; }
+.ev-sl-every { display: flex !important; flex-direction: row !important; align-items: center; gap: 8px; margin: 10px 0 6px; font-size: 13px; font-weight: 700; text-transform: none; }
+.ev-sl-every input { width: 20px !important; height: 20px; min-height: 0 !important; flex: 0 0 auto; margin: 0; }
+.ev-sl-every-name { width: 100%; box-sizing: border-box; min-height: 40px; border-radius: 10px; border: 2px solid var(--fc-border); background: var(--fc-card); color: var(--fc-text); font-size: 13px; padding: 0 10px; }
+.ev-sl-use-row { display: flex; justify-content: flex-end; margin-top: 8px; }
 .checklist-item-row-text { flex: 1; }
 .checklist-item-row-text.done { text-decoration: line-through; opacity: 0.55; }
 .checklist-item-check { width: 22px; height: 22px; flex: 0 0 auto; }
@@ -6675,6 +6894,16 @@ instead of the usual stacked field layout. */
 .menu-link-quick-field label { margin-bottom: 0; }
 .add-event-date-btn, .add-event-end-date-btn, .add-event-reminder-date-btn { flex: 0 0 auto; width: 44px; height: 44px; border-radius: 10px; border: 2px solid var(--fc-border); background: var(--fc-card); font-size: 18px; cursor: pointer; box-shadow: var(--fc-shadow); }
 .add-event-tabs { display: flex; gap: 8px; margin-bottom: 4px; }
+.add-event-ics-btn { flex: 0 0 auto; min-height: 40px; padding: 6px 10px; border-radius: 10px; border: 2px dashed var(--fc-border); background: var(--fc-card); color: var(--fc-text-secondary); font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+.add-event-ics-btn:active { opacity: 0.7; }
+.ics-import-box { max-width: 520px; }
+.ics-import-list { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow-y: auto; margin: 8px 0; }
+.ics-import-row { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border: 1px solid var(--fc-border); border-radius: 10px; font-size: 13px; cursor: pointer; }
+.ics-import-row b { display: block; font-size: 14px; }
+.ics-import-row small { color: var(--fc-text-secondary); }
+.ics-import-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.ics-import-status { font-size: 12px; color: var(--fc-text-secondary); min-height: 16px; }
+.ics-import-status.is-error { color: #c0392b; }
 .add-event-tab-btn { flex: 1 1 0; min-height: 40px; padding: 8px 10px; border-radius: 10px; border: 2px solid var(--fc-border); background: var(--fc-card); color: var(--fc-text); font-size: 13px; font-weight: 700; cursor: pointer; box-shadow: var(--fc-shadow); }
 .add-event-tab-btn.active { background: var(--fc-accent); color: var(--fc-accent-text); border-color: var(--fc-accent); }
 .add-event-tab-panel { display: flex; flex-direction: column; gap: 12px; }
@@ -6687,6 +6916,10 @@ instead of the usual stacked field layout. */
 .debug-content .dbg-err { color: #b5583c; font-weight: 700; }
 .event-info-box { width: min(92vw, 420px); }
 .event-info-title { font-size: 20px; font-weight: 800; margin: 0 26px 12px 0; }
+/* GitHub #46: links in event details */
+.event-info-text { overflow-wrap: anywhere; }
+.event-info-text a.fh-link { color: var(--primary-color, #03a9f4); text-decoration: underline; }
+.event-info-text ul, .event-info-text ol { margin: 4px 0; padding-left: 20px; }
 .event-info-row { margin-bottom: 12px; font-size: 14px; }
 .event-info-row .label { font-size: 12px; font-weight: 700; color: var(--fc-text-secondary); text-transform: uppercase; margin-bottom: 2px; }
 .event-info-title-repeats { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 700; color: var(--fc-text-secondary); margin-left: 8px; vertical-align: middle; }
@@ -7655,6 +7888,7 @@ this._plannerMobileMQ.addListener(this._boundPlannerMQChange);
 }
 disconnectedCallback() {
 if (window.__familyHubEink) window.__familyHubEink.detach(this);
+if (this._calSlUnsub) { try { this._calSlUnsub(); } catch (e) { /* gone */ } this._calSlUnsub = null; }
 if (window.__familyCalendarSetScrollLock) window.__familyCalendarSetScrollLock(this, false);
 if (this._modalScrollLockKey && window.__familyCalendarSetScrollLock) window.__familyCalendarSetScrollLock(this._modalScrollLockKey, false);
 if (this._modalScrollGuard) {
@@ -8073,27 +8307,31 @@ cache.set(key, f);
 }
 return f;
 }
+// 2026.11.3: dates and times as set in the person's Home Assistant profile (language, Date format, Time format) - see __fhDates
 _fmtDate(d, opts) {
+if (window.__fhDates) return window.__fhDates.date(this._hass, d, opts);
 try {
 return this._cachedFormatter(this._uiLocale(), opts, "date").format(d);
 } catch (e) {
 return d.toLocaleDateString(undefined, opts);
 }
 }
-_fmtTimeOfDay(d) {
-const opts = { hour: "numeric", minute: "2-digit" };
+_fmtTimeOfDay(d, opts) {
+if (window.__fhDates) return window.__fhDates.time(this._hass, d, opts);
+opts = Object.assign({ hour: "numeric", minute: "2-digit" }, opts || {});
 const hour12 = this._uiHour12();
-if (hour12 !== undefined) opts.hour12 = hour12;
+if (hour12 !== undefined && opts.hour12 === undefined) opts.hour12 = hour12;
 try {
 return this._cachedFormatter(this._uiLocale(), opts, "time").format(d);
 } catch (e) {
 return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 }
 }
-_fmtDateTime(d) {
-const opts = { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" };
+_fmtDateTime(d, opts) {
+if (window.__fhDates) return window.__fhDates.dateTime(this._hass, d, opts);
+opts = Object.assign({ year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }, opts || {});
 const hour12 = this._uiHour12();
-if (hour12 !== undefined) opts.hour12 = hour12;
+if (hour12 !== undefined && opts.hour12 === undefined) opts.hour12 = hour12;
 try {
 return d.toLocaleString(this._uiLocale(), opts);
 } catch (e) {
@@ -8860,7 +9098,7 @@ text += ` (${parts.BYDAY.split(",").map((c) => names[(RRULE_WEEKDAY_CODES.indexO
 }
 if (parts.COUNT) text += ` · ${this._t("event_info.repeat_left", "%n% left", { n: parts.COUNT })}`;
 const until = this._repeatUntil(parts);
-if (until) text += ` · ${this._t("event_info.repeat_until", "until %d%", { d: until.toLocaleDateString() })}`;
+if (until) text += ` · ${this._t("event_info.repeat_until", "until %d%", { d: this._fmtDate(until) })}`;
 return text;
 }
 _isDiscreetMode() {
@@ -9925,6 +10163,10 @@ scrollLocked: false,
 // 2026.11.1.16: Accessibility (household; each device can choose its own - see _a11yDeviceKeys)
 accessibility: { colorVision: "off", highContrast: "off", textScale: "100", font: "theme", motion: "device", bigButtons: "off" },
 preventDuplicateEvents: false,
+// When on, an event that's the exact same name at the same time on several people's calendars is
+// shown as ONE event rendered as a multi-person collage (all their colors), instead of a single
+// pill in the first person's column. Requires/works together with preventDuplicateEvents.
+mergeSharedEvents: false,
 eventCategories: [],
 bottomPadding: 0,
 theme: this._defaultTheme(),
@@ -9969,6 +10211,12 @@ includeInChores: true,
 isChildAccount: false,
 // A sibling flag to isChildAccount above, same admin-only/never-self- service mechanism
 isKioskAccount: false,
+// 2026.11.3: a Care account - a grown-up who needs reminders (a grandparent, say): their Companion screen is the simple Care one
+careAccount: false,
+// 2026.11.3: their medicines, what time, and who hears about a missed dose (checked again by medications.normalize)
+meds: null,
+// 2026.11.3: Google Family Link / Microsoft Family Safety - who they are there and the lock options (see screen_time.py)
+screenTime: null,
 // instant, one-shot push notifications (NOT digest-batched, NOT gated by digestEnabled above)
 notifyRewardClaimed: false,
 notifyChoreApproved: false,
@@ -10613,6 +10861,9 @@ const showNowMarker = typeof parsed.showNowMarker === "boolean" ? parsed.showNow
 const smallScreenMode = typeof parsed.smallScreenMode === "boolean" ? parsed.smallScreenMode : defaults.smallScreenMode;
 const scrollLocked = typeof parsed.scrollLocked === "boolean" ? parsed.scrollLocked : defaults.scrollLocked;
 const preventDuplicateEvents = typeof parsed.preventDuplicateEvents === "boolean" ? parsed.preventDuplicateEvents : defaults.preventDuplicateEvents;
+// Merging a shared event into a multi-person collage is meaningless unless duplicates are collapsed to one event first,
+// so honour it only when preventDuplicateEvents is also on (keeps the two settings from diverging).
+const mergeSharedEvents = typeof parsed.mergeSharedEvents === "boolean" && preventDuplicateEvents ? parsed.mergeSharedEvents : false;
 const eventCategories = this._normalizeEventCategories(parsed.eventCategories);
 const parsedBottomPadding = typeof parsed.bottomPadding === "number" ? parsed.bottomPadding : parseInt(parsed.bottomPadding, 10);
 const bottomPadding = Number.isFinite(parsedBottomPadding) ? Math.max(0, Math.min(2000, Math.round(parsedBottomPadding))) : defaults.bottomPadding;
@@ -10784,6 +11035,7 @@ smallScreenMode,
 scrollLocked,
 accessibility: window.__familyHubEink ? window.__familyHubEink.a11yClean(parsed.accessibility || {}) : defaults.accessibility,
 preventDuplicateEvents,
+mergeSharedEvents,
 eventCategories,
 bottomPadding,
 theme,
@@ -10867,6 +11119,9 @@ isChildAccount: !!p.isChildAccount,
 // see _defaultUserProfile's own comment for the full picture -
 // same "default false, only an explicit true turns it on" convention.
 isKioskAccount: !!p.isKioskAccount,
+careAccount: !!p.careAccount && !p.isChildAccount,
+meds: p.meds && typeof p.meds === "object" && !Array.isArray(p.meds) ? JSON.parse(JSON.stringify(p.meds)) : null,
+screenTime: p.screenTime && typeof p.screenTime === "object" && !Array.isArray(p.screenTime) ? JSON.parse(JSON.stringify(p.screenTime)) : null,
 notifyRewardClaimed: !!p.notifyRewardClaimed,
 notifyChoreApproved: !!p.notifyChoreApproved,
 notifyChoreRejected: !!p.notifyChoreRejected,
@@ -13729,6 +13984,29 @@ newHolidayEvents[row.entity] = [];
 );
 if (fetchId !== this._eventsFetchSeq) return;
 this._holidayEvents = newHolidayEvents;
+// Pre-dedup index of which calendars carry each event (same title + same start time). Dedup below removes the
+// event from every calendar but the first, so this index is the only way to still know every person who shares
+// the event. _eventPeopleEntities consults it (when mergeSharedEvents is on) to render a shared event as one
+// multi-person collage instead of a single-person pill. Built from the raw newEvents before the filter mutates them.
+this._sharedEventIndex = new Map();
+{
+for (const person of people) {
+const list = newEvents[person.entity];
+if (!Array.isArray(list)) continue;
+for (const ev of list) {
+const title = (ev.summary || "").trim().toLowerCase();
+if (!title) continue;
+const st = ev.start && (ev.start.dateTime || ev.start.date);
+if (!st) continue;
+const t = new Date(st).getTime();
+if (!Number.isFinite(t)) continue;
+const startTs = Math.floor(t / 1000);
+const k = title + "::" + startTs;
+if (!this._sharedEventIndex.has(k)) this._sharedEventIndex.set(k, new Set());
+this._sharedEventIndex.get(k).add(person.entity);
+}
+}
+}
 if (this._getSettings().preventDuplicateEvents === true) {
 const seen = new Set();
 for (const person of people) {
@@ -15552,6 +15830,14 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 </div>
 <div class="remind-hint" data-i18n="settings.prevent_duplicate_events_hint">Shows an event once when it's on more than one calendar - the same invite, or the exact same name at the same time - in the first person's column. Off by default. Give separate events different names ("Sam Soccer", "Taylor Soccer") so both show.</div>
 </div>
+<div class="field admin-only-setting">
+<label data-i18n="settings.merge_shared_events_label">Merge shared events into one</label>
+<div class="size-btn-row">
+<button type="button" class="size-btn merge-shared-events-btn" data-value="off" data-i18n="common.off">Off</button>
+<button type="button" class="size-btn merge-shared-events-btn" data-value="on" data-i18n="common.on">On</button>
+</div>
+<div class="remind-hint" data-i18n="settings.merge_shared_events_hint">With Prevent duplicate events on, an event with exactly the same name at the same time on several people's calendars shows once, in everyone's colors, instead of only in the first person's column. Off by default.</div>
+</div>
 <div class="field">
 <label data-i18n="settings.name_pills_label">Name pills — this device only</label>
 <div class="size-btn-row">
@@ -16117,8 +16403,10 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 <span class="notify-profile-account-type-admin-buttons" style="display:contents">
 <button type="button" class="size-btn notify-profile-account-type-btn" data-value="child" data-i18n="settings.account_type_child_btn">Child</button>
 <button type="button" class="size-btn notify-profile-account-type-btn" data-value="kiosk" data-i18n="settings.account_type_kiosk_btn">Kiosk</button>
+<button type="button" class="size-btn notify-profile-account-type-btn" data-value="care" data-i18n="settings.account_type_care_btn">Care</button>
 </span>
 </div>
+<div class="remind-hint" data-i18n="settings.account_type_care_hint">Care: a grown-up who needs reminders, like a grandparent. Their Companion screen is a simple one with big words, the full date, their medicines and an I need help button. Only one of Child, Kiosk or Care.</div>
 <div class="remind-hint" data-i18n="settings.account_type_hint">Chores: on by default - tap to turn off and keep them a full Family Hub member (still shown here, on the Permissions tab, and in Routines) without a Chores board column or Rewards balance, and without offering them as a new chore assignee; tap again to turn back on. Handy for a shared login - a wall-mounted tablet, say - that needs Permissions granted but isn't an actual person. Existing chores/rewards history is never affected. Child/Kiosk (admin-only): you can only be one or the other - picking one turns the other off, and tapping the one that's already on turns it off (neither selected = an ordinary account). Child: when they log into Home Assistant and open this card's own Settings, they'll see even less than an ordinary non-admin does - everything a non-admin already can't see, PLUS the whole Users tab (including this very profile) - a child can never turn this off for themselves. Kiosk: for a shared wall-mounted tablet login, not a real person - restricts Settings the same way, and turning it on also turns on Always-on alarm kiosk and this person's own Kiosk PIN login below as a starting point (you can still flip either back off afterward); new devices reporting in while logged in as a Kiosk account default to participating in Privacy Mode.</div>
 </div>
 <div class="field admin-only-setting">
@@ -16253,6 +16541,20 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 <span class="accordion-chevron">&#9660;</span>
 </button>
 <div class="accordion-body" id="notify-profile-companion-body"><div class="notify-profile-companion"></div></div>
+</div>
+<div class="field notify-profile-meds-field">
+<button type="button" class="accordion-toggle" data-target="notify-profile-meds-body">
+<span class="theme-section-label" data-i18n="settings.section_meds">Medicines</span>
+<span class="accordion-chevron">&#9660;</span>
+</button>
+<div class="accordion-body" id="notify-profile-meds-body"><div class="notify-profile-meds"></div></div>
+</div>
+<div class="field notify-profile-screen-field" hidden>
+<button type="button" class="accordion-toggle" data-target="notify-profile-screen-body">
+<span class="theme-section-label">&#128241; <span data-i18n="settings.section_screen_time">Screen time</span></span>
+<span class="accordion-chevron">&#9660;</span>
+</button>
+<div class="accordion-body" id="notify-profile-screen-body"><div class="notify-profile-screen"></div></div>
 </div>
 <div class="field">
 <button type="button" class="accordion-toggle" data-target="notify-profile-instant-body">
@@ -16405,6 +16707,8 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 <div class="add-event-tabs">
 <button type="button" class="add-event-tab-btn active" data-tab="calendar">&#128197; <span data-i18n="add_event.tab_calendar">Calendar Event</span></button>
 <button type="button" class="add-event-tab-btn" data-tab="reminder">&#128276; <span data-i18n="add_event.tab_reminder">Reminder</span></button>
+<button type="button" class="add-event-ics-btn" title="Import an .ics file" data-i18n-title="add_event.ics_import_title">&#43; .ics</button>
+<input type="file" class="add-event-ics-input" accept=".ics,text/calendar" hidden />
 </div>
 <div class="field add-event-calendar-field">
 <label data-i18n="add_event.calendar_label">Calendar</label>
@@ -17329,6 +17633,13 @@ input.focus();
 root.querySelectorAll(".add-event-tab-btn").forEach((btn) => {
 btn.addEventListener("click", () => this._setAddEventTab(btn.dataset.tab));
 });
+// 2026.11.3: + .ics - import events from a calendar file (an invite, a school calendar, a sports schedule)
+const icsBtn = root.querySelector(".add-event-ics-btn");
+const icsInput = root.querySelector(".add-event-ics-input");
+if (icsBtn && icsInput) {
+icsBtn.addEventListener("click", () => { icsInput.value = ""; icsInput.click(); });
+icsInput.addEventListener("change", () => { if (icsInput.files && icsInput.files[0]) this._importIcsFile(icsInput.files[0]); });
+}
 const remListSelectEl = root.querySelector(".add-event-reminder-list-select");
 if (remListSelectEl) {
 // Switching lists (e.g. from Family to a person's own list) can change whether the picked entity exists yet in Home Assistant
@@ -17481,12 +17792,15 @@ if (userId === undefined || userId === null) return;
 const profile = this._settingsUserProfilesDraft[userId];
 const value = btn.dataset.value;
 const turningOn = !btn.classList.contains("active");
-if (value === "child") {
+if (value === "care") {
+profile.careAccount = turningOn;
+if (turningOn) { profile.isChildAccount = false; profile.isKioskAccount = false; }
+} else if (value === "child") {
 profile.isChildAccount = turningOn;
-if (turningOn) profile.isKioskAccount = false;
+if (turningOn) { profile.isKioskAccount = false; profile.careAccount = false; }
 } else {
 profile.isKioskAccount = turningOn;
-if (turningOn) profile.isChildAccount = false;
+if (turningOn) { profile.isChildAccount = false; profile.careAccount = false; }
 if (turningOn) {
 profile.isAlarmKiosk = true;
 root.querySelectorAll(".notify-profile-alarm-kiosk-btn").forEach((b) => b.classList.toggle("active", b.dataset.value === "on"));
@@ -17497,9 +17811,11 @@ if (kioskLoginCheckEl) kioskLoginCheckEl.checked = true;
 }
 }
 root.querySelectorAll(".notify-profile-account-type-btn").forEach((b) => {
-b.classList.toggle("active", (b.dataset.value === "child" && profile.isChildAccount) || (b.dataset.value === "kiosk" && profile.isKioskAccount));
+b.classList.toggle("active", (b.dataset.value === "child" && profile.isChildAccount) || (b.dataset.value === "kiosk" && profile.isKioskAccount) || (b.dataset.value === "care" && !!profile.careAccount));
 });
 this._applyKioskProfileUi(profile);
+// the Companion's defaults and words are different for a Care account
+this._renderNotifyProfileCompanion(userId);
 });
 });
 root.querySelectorAll(".notify-profile-alarm-kiosk-btn").forEach((btn) => {
@@ -17808,6 +18124,12 @@ const turningOn = btn.dataset.value === "on" && !btn.classList.contains("active"
 root.querySelectorAll(".prevent-duplicate-events-btn").forEach((b) => b.classList.remove("active"));
 btn.classList.add("active");
 if (turningOn) this._showDuplicateMergeInfo();
+});
+});
+root.querySelectorAll(".merge-shared-events-btn").forEach((btn) => {
+btn.addEventListener("click", () => {
+root.querySelectorAll(".merge-shared-events-btn").forEach((b) => b.classList.remove("active"));
+btn.classList.add("active");
 });
 });
 root.querySelectorAll(".name-pills-btn").forEach((btn) => {
@@ -18127,6 +18449,9 @@ badges: Array.isArray(saved.badges) ? saved.badges : [],
 remindersEntity: typeof saved.remindersEntity === "string" ? saved.remindersEntity : "",
 additionalRemindersEntities: [],
 extraEntities: [],
+// GitHub #48: keep what this calendar holds
+...(typeof saved.holiday === "boolean" ? { holiday: saved.holiday } : {}),
+...(FH_SPECIAL_DAY_KINDS.includes(saved.kind) ? { kind: saved.kind } : {}),
 });
 });
 });
@@ -18496,7 +18821,7 @@ const predefinedContainer = this._root.querySelector(".holiday-bg-predefined-lis
 const customContainer = this._root.querySelector(".holiday-bg-custom-list");
 if (!predefinedContainer || !customContainer) return;
 const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-const monthNames = Array.from({ length: 12 }, (_, i) => new Date(2026, i, 1).toLocaleDateString(this._hass && this._hass.language ? this._hass.language : undefined, { month: "long" }));
+const monthNames = Array.from({ length: 12 }, (_, i) => this._fmtDate(new Date(2026, i, 1), { month: "long" }));
 const themes = Array.isArray(this._globalThemes) ? this._globalThemes : [];
 const themeOptions = (selected) => {
 const opt = (t) => `<option value="${esc(t.id)}"${t.id === selected ? " selected" : ""}>${esc(t.name || t.id)}</option>`;
@@ -19043,7 +19368,7 @@ btn.classList.toggle("active", profile.includeInChores !== false);
 root.querySelectorAll(".notify-profile-account-type-btn").forEach((btn) => {
 btn.classList.toggle(
 "active",
-(btn.dataset.value === "child" && !!profile.isChildAccount) || (btn.dataset.value === "kiosk" && !!profile.isKioskAccount)
+(btn.dataset.value === "child" && !!profile.isChildAccount) || (btn.dataset.value === "kiosk" && !!profile.isKioskAccount) || (btn.dataset.value === "care" && !!profile.careAccount)
 );
 });
 this._applyKioskProfileUi(profile);
@@ -19110,6 +19435,8 @@ this._renderNotifyProfileAdditionalRemindersLists(userId);
 this._renderNotifyProfileWishlistLinks(userId);
 this._loadWishlistLinksStatus(userId);
 this._renderNotifyProfileCompanion(userId);
+this._renderNotifyProfileMeds(userId);
+this._renderNotifyProfileScreen(userId);
 const additionalRemindersStatusEl = root.querySelector(".notify-profile-additional-reminders-status");
 if (additionalRemindersStatusEl) {
 additionalRemindersStatusEl.textContent = "";
@@ -19639,19 +19966,62 @@ return { text: this._t("settings.wishlist_links_ok", "%name%: %count% wishes", {
 // -- Family Hub Companion settings on a person's profile (2026.11.1) - see companion.py / family-hub-companion-card.js
 static _companionDefaults() {
 return { wake: "07:00", wakeWeekend: "08:00", bedtime: "19:30", bedtimeWeekend: "20:30", afternoon: "15:30", windDown: 30, wakeWindow: 30, alarm: "chime", sound: "off", soundVolume: 40, nightScreen: "dim", light: "", nightlight: true, sunrise: true, sunriseMinutes: 20, okToWake: true, wakeLight: "green", wakeLights: [], wakeAction: "", comfortNotify: [],
-screens: { myday: true, jobs: true, rewards: true, wishes: true, timers: false, room: false },
+screens: { myday: true, meds: false, jobs: true, rewards: true, wishes: true, timers: false, room: false },
 timers: [{ title: "Reading", minutes: 20, icon: "\u{1F4DA}" }, { title: "Practice", minutes: 15, icon: "\u{1F3B9}" }, { title: "Tidy up", minutes: 10, icon: "\u{1F9F8}" }],
-roomButtons: [], infoSensors: [], customTimer: true, askStars: true, askRewards: true, screensaver: false, screensaverIdle: 5, screensaverSource: "household", screensaverVideoUrl: "", screensaverCamera: "" };
+roomButtons: [], infoSensors: [], customTimer: true, askStars: true, askRewards: true, screensaver: false, screensaverIdle: 5, screensaverSource: "household", screensaverVideoUrl: "", screensaverCamera: "",
+preset: "standard", readAloud: false, twoTapDone: false, hugAllDay: false, routineTiles: false, bigCelebrate: false, timeWindows: false, missedNotify: false, guided: false, checklist: false, plainLook: false, glance: false, guidesOff: [], guides: [] };
+}
+// 2026.11.3: what a Care account's Companion starts with (the same as companion.CARE_DEFAULTS)
+static _companionCareDefaults() {
+return { wake: "07:30", wakeWeekend: "07:30", bedtime: "22:00", bedtimeWeekend: "22:00", alarm: "off", nightlight: false, sunrise: false, wakeLight: "bright", askStars: false, askRewards: false,
+screens: { myday: true, meds: true, jobs: false, rewards: false, wishes: false, timers: false, room: false } };
+}
+// 2026.11.3 (issue #44): how a child's screen works, for any age - a preset, then each part on its own, and guided jobs
+static _companionGuides() {
+return [["teeth", "\u{1FAA5}", "Brush teeth"], ["hands", "\u{1F9FC}", "Wash hands"], ["potty", "\u{1F6BD}", "Potty"], ["dressed", "\u{1F455}", "Get dressed"], ["shoes", "\u{1F45F}", "Shoes and coat"], ["tidy", "\u{1F9F8}", "Tidy up"], ["calm", "\u{1F33F}", "Calm down"]];
+}
+_companionKidHtml(c, t, check) {
+const esc = (x) => __fhEsc(String(x == null ? "" : x));
+const little = c.preset === "little";
+const teen = c.preset === "teen";
+const adult = c.preset === "adult";
+const off = c.guidesOff || [];
+const builtins = FamilyWeekCalendarCard._companionGuides().map(([k, ico, fb]) => `<label class="remind-check-opt"><input type="checkbox" class="cmp-guide-on" value="${k}"${off.indexOf(k) < 0 ? " checked" : ""} /> <span>${ico} ${esc(this._t("companion.g_" + k, fb))}</span></label>`).join("");
+const own = (c.guides || []).map((g, gi) => `<div class="cmp-guide" data-gi="${gi}">
+<div class="cmp-guide-head"><input type="text" class="cmp-g-icon" maxlength="8" placeholder="\u2B50" value="${esc(g.icon)}" /><input type="text" class="cmp-g-title" maxlength="40" placeholder="${t("guide_title_ph", "Job name, like Feed the dog")}" value="${esc(g.title)}" /><button type="button" class="cmp-x cmp-g-x" data-gi="${gi}" title="${t("remove", "Remove")}">\u2715</button></div>
+${(g.steps || []).map((st, si) => `<div class="cmp-guide-step"><input type="text" class="cmp-gs-icon" maxlength="8" placeholder="\u{1F436}" value="${esc(st.icon)}" /><input type="text" class="cmp-gs-say" maxlength="120" placeholder="${t("guide_say_ph", "What to say, like Scoop the food")}" value="${esc(st.say)}" /><input type="number" class="cmp-gs-sec" min="3" max="600" value="${esc(st.seconds || 20)}" /><span>${t("guide_sec", "sec")}</span><button type="button" class="cmp-x cmp-gs-x" data-gi="${gi}" data-si="${si}" title="${t("remove", "Remove")}">\u2715</button></div>`).join("")}
+${(g.steps || []).length < 10 ? `<button type="button" class="cmp-add cmp-gs-add" data-gi="${gi}">+ ${t("guide_add_step", "Add a step")}</button>` : ""}
+</div>`).join("");
+return `<div class="cmp-sub">${t("kid_sub", "How their screen works")}</div>
+<div class="size-btn-row cmp-presets"><button type="button" class="size-btn cmp-preset${little ? " active" : ""}" data-preset="little">${t("preset_little", "Can't read yet")}</button><button type="button" class="size-btn cmp-preset${little || teen || adult ? "" : " active"}" data-preset="standard">${t("preset_standard", "Reads on their own")}</button><button type="button" class="size-btn cmp-preset${teen ? " active" : ""}" data-preset="teen">${t("preset_teen", "Teen")}</button><button type="button" class="size-btn cmp-preset${adult ? " active" : ""}" data-preset="adult">${t("preset_adult", "Adult")}</button></div>
+<div class="remind-hint">${t("preset_hint3", "Pick where they are in life. Can't read yet turns on pictures and reading aloud. Teen and Adult turn on the checklist, the plain look and today at a glance; Adult also turns off stars and rewards. You can still change each one. For an older relative who needs reminders and a help button, pick Care as their account type instead.")}</div>
+${check("readAloud", t("read_aloud", "Read it to me: tapping a picture or a job reads it out, and so do celebrations"))}
+${check("twoTapDone", t("two_tap", "Two taps to finish a job: the first says what it is, the second ticks it (no accidental taps)"))}
+${check("hugAllDay", t("hug_all_day", "The I need a hug button all day, not just at night"))}
+${check("routineTiles", t("routine_tiles", "Routines as big pictures to swipe through, with Morning, After school and Bedtime tabs"))}
+${check("bigCelebrate", t("big_celebrate", "A big celebration when a whole routine is done"))}
+${check("timeWindows", t("time_windows", "Routines can only be ticked during their part of the day (others say Not yet! or Finished for today)"))}
+${check("checklist", t("checklist", "Routines as a checklist: every step at once, ticked in any order (tap again to untick)"))}
+${check("plainLook", t("plain_look", "A plain, grown-up look: smaller pictures, no stars or confetti, no Stay in bed at night"))}
+${check("glance", t("glance", "Today at a glance: what's next with a countdown, the rest of today and the weather"))}
+${check("missedNotify", t("missed_notify", "Tell the grown-ups below when a routine's time ends with jobs left"))}
+<div class="remind-hint">${t("more_time_hint", "On a slow morning or a sick day, give the routine 30 more minutes from the screen's grown-ups menu (hold the clock) or with the button at the bottom here.")}</div>
+${check("guided", t("guided", "Guided jobs: a job done one picture at a time, each read out with a countdown"))}
+<div class="cmp-guides">${builtins}</div>
+<div class="remind-hint">${t("guided_hint", "A job uses a guide when its name matches, like Brush teeth. Add your own for any job: its name, then each step with a picture, the words and how long.")}</div>
+<div class="cmp-guide-list">${own}</div>
+${(c.guides || []).length < 8 ? `<button type="button" class="cmp-add cmp-g-add">+ ${t("guide_add", "Add a guided job")}</button>` : ""}`;
 }
 _renderNotifyProfileCompanion(userId) {
 const root = this._root;
 const box = root && root.querySelector(".notify-profile-companion");
 if (!box) return;
 const draft = this._settingsUserProfilesDraft[userId] || this._defaultUserProfile();
-const c = Object.assign(FamilyWeekCalendarCard._companionDefaults(), draft.companion && typeof draft.companion === "object" ? draft.companion : {});
+const care = !!draft.careAccount && !draft.isChildAccount;
+const c = Object.assign(FamilyWeekCalendarCard._companionDefaults(), care ? FamilyWeekCalendarCard._companionCareDefaults() : {}, draft.companion && typeof draft.companion === "object" ? draft.companion : {});
 const esc = (t) => __fhEsc(String(t == null ? "" : t));
 const t = (k, fb) => esc(this._t("settings.companion_" + k, fb));
-const screens = Object.assign({}, FamilyWeekCalendarCard._companionDefaults().screens, c.screens || {});
+const screens = Object.assign({}, (care ? FamilyWeekCalendarCard._companionCareDefaults() : FamilyWeekCalendarCard._companionDefaults()).screens, c.screens || {});
 const opt = (val, cur, label) => `<option value="${esc(val)}"${String(val) === String(cur) ? " selected" : ""}>${esc(label)}</option>`;
 const time = (key, label) => `<label class="cmp-field"><span>${label}</span><input type="time" class="cmp-in" data-key="${key}" value="${esc(c[key])}" /></label>`;
 const check = (key, label) => `<label class="remind-check-opt"><input type="checkbox" class="cmp-in" data-key="${key}"${c[key] ? " checked" : ""} /> <span>${label}</span></label>`;
@@ -19660,12 +20030,13 @@ const names = {};
 (this._notifyProfileUsersCache || []).forEach((u) => { if (u && u.id) names[u.id] = u.name || u.id; });
 const parents = members.map((id) => `<label class="remind-check-opt"><input type="checkbox" class="cmp-parent" value="${esc(id)}"${(c.comfortNotify || []).indexOf(id) >= 0 ? " checked" : ""} /> <span>${esc(names[id] || id)}</span></label>`).join("");
 box.innerHTML = `
-<div class="remind-hint">${t("intro", "For a child's own screen by their bed: add the Family Hub Companion card to a dashboard on that screen. Their routines, chores and stars come from Family Hub; these set their day.")}</div>
+<div class="remind-hint">${care ? t("intro_care", "A Care account's Companion: big words, the full date, their next appointment, their medicines and an I need help button. Add the Family Hub Companion card to a dashboard on a screen in their home.") : t("intro2", "Their own screen, for anyone in the family: a child's bedside clock, a teenager's phone, a grown-up's desk. Add the Family Hub Companion card to a dashboard on that screen. Their routines, chores, medicines and calendar come from Family Hub; these set their day.")}</div>
 <div class="cmp-sub">${t("screens", "What's on their screen")}</div>
-<div class="cmp-screens">${[["myday", "\u{1F4C5}", t("screen_myday", "My day")], ["jobs", "✅", t("screen_jobs", "Jobs")], ["rewards", "⭐", t("screen_rewards", "Rewards")], ["wishes", "\u{1F381}", t("screen_wishes", "Wish list")], ["timers", "⏱️", t("screen_timers", "Timers")], ["room", "\u{1F4A1}", t("screen_room", "Room buttons")]].map(([k, ico, label]) => `<label class="remind-check-opt"><input type="checkbox" class="cmp-screen" value="${k}"${screens[k] ? " checked" : ""} /> <span>${ico} ${label}</span></label>`).join("")}</div>
+<div class="cmp-screens">${[["myday", "\u{1F4C5}", t("screen_myday", "My day")], ["meds", "\u{1F48A}", t("screen_meds", "Medicines")], ["jobs", "✅", t("screen_jobs", "Jobs")], ["rewards", "⭐", t("screen_rewards", "Rewards")], ["wishes", "\u{1F381}", t("screen_wishes", "Wish list")], ["timers", "⏱️", t("screen_timers", "Timers")], ["room", "\u{1F4A1}", t("screen_room", "Room buttons")]].map(([k, ico, label]) => `<label class="remind-check-opt"><input type="checkbox" class="cmp-screen" value="${k}"${screens[k] ? " checked" : ""} /> <span>${ico} ${label}</span></label>`).join("")}</div>
 <div class="remind-hint">${t("screens_hint", "The clock is always there. Wish list needs their wish list set above; Room buttons need at least one button below.")}</div>
 ${check("askStars", t("ask_stars", "Jobs has an Ask for stars button (a grown-up approves it)"))}
 ${check("askRewards", t("ask_rewards", "Rewards has an Ask for a new reward button (a grown-up sets its stars and approves it)"))}
+${care ? "" : this._companionKidHtml(c, t, check)}
 <div class="cmp-sub">${t("timers", "Timers they can start")}</div>
 <div class="cmp-timer-list">${(c.timers || []).slice(0, 12).map((tm, i) => `<div class="cmp-timer-row"><input type="text" class="cmp-timer-icon" maxlength="8" placeholder="⏱️" value="${esc(tm.icon)}" /><input type="text" class="cmp-timer-title" maxlength="30" placeholder="${t("timer_title", "Reading")}" value="${esc(tm.title)}" /><input type="number" class="cmp-timer-min" min="1" max="180" value="${esc(tm.minutes)}" /><span>${t("timer_min", "min")}</span><input type="number" class="cmp-timer-stars" min="0" max="20" value="${esc(tm.stars || 0)}" title="${t("timer_stars_title", "Stars for finishing it")}" /><span>⭐</span><button type="button" class="cmp-x" data-list="timers" data-i="${i}" title="${t("remove", "Remove")}">✕</button></div>`).join("")}</div>
 ${(c.timers || []).length < 12 ? `<button type="button" class="cmp-add" data-list="timers">+ ${t("add_timer", "Add a timer")}</button>` : ""}
@@ -19718,12 +20089,12 @@ ${check("sunrise", t("sunrise", "Sunrise: slowly brighten before wake-up, then t
 <label class="cmp-field"><span>${t("wake_light", "When it's time to get up")}</span><select class="cmp-in" data-key="wakeLight">${opt("green", c.wakeLight, this._t("settings.companion_wake_green", "Green: ok to get up, then off"))}${opt("bright", c.wakeLight, this._t("settings.companion_wake_bright", "Bright light, stays on"))}${opt("sunrise", c.wakeLight, this._t("settings.companion_wake_sunrise", "Stay as the sunrise ended"))}</select></label>
 </div>
 <label class="cmp-field"><span>${t("wake_action", "Also at wake-up, run (scene, script or automation)")}</span><span class="cmp-pick"><input type="text" class="cmp-in cmp-light" data-key="wakeAction" data-pick="action" autocomplete="off" placeholder="scene.good_morning" value="${esc(c.wakeAction)}" /></span></label>
-<div class="cmp-sub">${t("comfort", "\"I need a hug\" button tells")}</div>
+<div class="cmp-sub">${care ? t("help_tells", "\"I need help\" button tells") : t("comfort", "\"I need a hug\" button tells")}</div>
 <div class="cmp-parents">${parents || `<div class="remind-hint">${t("no_parents", "Nobody else is in Family Hub yet.")}</div>`}</div>
 <div class="remind-hint">${t("comfort_hint", "They get a notification on their phone (their own Notify devices). Automations can use family_hub_companion_event too.")}</div>
 <div class="cmp-sub">${t("message", "Send a message to their screen")}</div>
 <div class="cmp-msg-row"><input type="text" class="cmp-msg" maxlength="280" placeholder="${t("message_placeholder", "Dinner in 5 minutes!")}" /><button type="button" class="cmp-send-btn">${t("send", "Send")}</button></div>
-<div class="cmp-row"><button type="button" class="cmp-mode-btn" data-mode="bedtime">${t("bedtime_now", "Bedtime now")}</button><button type="button" class="cmp-mode-btn" data-mode="auto">${t("back_to_schedule", "Back to the schedule")}</button></div>
+<div class="cmp-row"><button type="button" class="cmp-mode-btn" data-mode="bedtime">${t("bedtime_now", "Bedtime now")}</button><button type="button" class="cmp-mode-btn" data-mode="auto">${t("back_to_schedule", "Back to the schedule")}</button>${!care && c.timeWindows ? `<button type="button" class="cmp-more-time">\u23F3 ${t("more_time", "30 more minutes for the routine")}</button>` : ""}</div>
 <div class="cmp-status"></div>
 `;
 box.querySelectorAll(".cmp-in, .cmp-parent, .cmp-screen").forEach((el) => el.addEventListener("change", () => this._syncNotifyProfileCompanionFromDom(userId)));
@@ -19748,6 +20119,36 @@ cc[key] = (cc[key] || []).filter((x, i) => i !== Number(btn.dataset.i));
 this._renderNotifyProfileCompanion(userId);
 }));
 box.querySelectorAll("[data-pick]").forEach((input) => this._companionPicker(input, userId));
+// 2026.11.3: the preset sets every part at once (each can still be changed after)
+box.querySelectorAll(".cmp-preset").forEach((btn) => btn.addEventListener("click", () => {
+this._syncNotifyProfileCompanionFromDom(userId);
+const cc = this._settingsUserProfilesDraft[userId].companion;
+const on = btn.dataset.preset === "little";
+const teenOn = btn.dataset.preset === "teen" || btn.dataset.preset === "adult";
+cc.preset = btn.dataset.preset;
+["readAloud", "twoTapDone", "hugAllDay", "routineTiles", "bigCelebrate", "guided"].forEach((k) => { cc[k] = on; });
+["checklist", "plainLook", "glance"].forEach((k) => { cc[k] = teenOn; });
+if (btn.dataset.preset === "adult") {
+  // a grown-up's own screen: no stars to earn
+  cc.screens = Object.assign({}, FamilyWeekCalendarCard._companionDefaults().screens, cc.screens || {}, { rewards: false, wishes: false });
+  cc.askStars = false;
+  cc.askRewards = false;
+}
+this._renderNotifyProfileCompanion(userId);
+}));
+box.querySelectorAll(".cmp-guide-on, .cmp-guide input").forEach((el) => el.addEventListener("change", () => this._syncNotifyProfileCompanionFromDom(userId)));
+const editGuides = (fn) => {
+this._syncNotifyProfileCompanionFromDom(userId);
+const cc = this._settingsUserProfilesDraft[userId].companion;
+cc.guides = (cc.guides || []).map((g) => ({ title: g.title, icon: g.icon, steps: (g.steps || []).slice() }));
+fn(cc.guides);
+this._renderNotifyProfileCompanion(userId);
+};
+const addG = box.querySelector(".cmp-g-add");
+if (addG) addG.addEventListener("click", () => { editGuides((gs) => gs.push({ title: "", icon: "", steps: [{ icon: "", say: "", seconds: 20 }] })); const ts = box.querySelectorAll(".cmp-g-title"); if (ts.length) ts[ts.length - 1].focus(); });
+box.querySelectorAll(".cmp-g-x").forEach((b) => b.addEventListener("click", () => editGuides((gs) => gs.splice(Number(b.dataset.gi), 1))));
+box.querySelectorAll(".cmp-gs-add").forEach((b) => b.addEventListener("click", () => editGuides((gs) => { const g = gs[Number(b.dataset.gi)]; if (g) g.steps.push({ icon: "", say: "", seconds: 20 }); })));
+box.querySelectorAll(".cmp-gs-x").forEach((b) => b.addEventListener("click", () => editGuides((gs) => { const g = gs[Number(b.dataset.gi)]; if (g) g.steps.splice(Number(b.dataset.si), 1); })));
 box.querySelectorAll(".cmp-play").forEach((btn) => btn.addEventListener("click", (e) => { e.preventDefault(); this._companionPreview(btn); }));
 box.querySelectorAll(".cmp-sel-play select").forEach((sel) => sel.addEventListener("change", () => {
 const btn = sel.parentNode.querySelector(".cmp-play");
@@ -19769,6 +20170,15 @@ await this._hass.connection.sendMessagePromise({ type: "family_hub/companion/sen
 input.value = "";
 setStatus(this._t("settings.companion_sent", "Sent. It's on their screen now."), false);
 this._loadCompanionStatus(userId);
+} catch (e) {
+setStatus((e && e.message) || this._t("settings.companion_send_failed", "Couldn't send it."), true);
+}
+});
+const moreBtn = box.querySelector(".cmp-more-time");
+if (moreBtn) moreBtn.addEventListener("click", async () => {
+try {
+await this._hass.connection.sendMessagePromise({ type: "family_hub/companion/more_time", user_id: userId, minutes: 30 });
+setStatus(this._t("settings.companion_more_time_done", "30 more minutes for their routine."), false);
 } catch (e) {
 setStatus((e && e.message) || this._t("settings.companion_send_failed", "Couldn't send it."), true);
 }
@@ -19904,6 +20314,13 @@ minutes: Math.max(1, Math.min(180, parseInt(row.querySelector(".cmp-timer-min").
 stars: Math.max(0, Math.min(20, parseInt(row.querySelector(".cmp-timer-stars").value, 10) || 0)),
 })).slice(0, 12);
 c.roomButtons = keep(".cmp-room", 6);
+// 2026.11.3: guided jobs - the built-in ones that are on, and their own (empty rows stay while being filled in)
+if (box.querySelector(".cmp-guide-on")) c.guidesOff = Array.from(box.querySelectorAll(".cmp-guide-on")).filter((el) => !el.checked).map((el) => el.value);
+if (box.querySelector(".cmp-guides")) c.guides = Array.from(box.querySelectorAll(".cmp-guide")).map((g) => ({
+icon: g.querySelector(".cmp-g-icon").value.trim(),
+title: g.querySelector(".cmp-g-title").value.trim(),
+steps: Array.from(g.querySelectorAll(".cmp-guide-step")).map((st) => ({ icon: st.querySelector(".cmp-gs-icon").value.trim(), say: st.querySelector(".cmp-gs-say").value.trim(), seconds: Math.max(3, Math.min(600, parseInt(st.querySelector(".cmp-gs-sec").value, 10) || 20)) })).slice(0, 10),
+})).slice(0, 8);
 this._settingsUserProfilesDraft[userId].companion = c;
 }
 async _loadCompanionStatus(userId) {
@@ -19916,10 +20333,225 @@ if (!status || status.textContent || this._notifyProfileEditingUserId !== userId
 const msgs = (st && st.messages) || [];
 const last = msgs[msgs.length - 1];
 if (!last) return;
-const when = (iso) => { try { return new Date(iso).toLocaleTimeString(this._uiLocale ? this._uiLocale() : undefined, { hour: "numeric", minute: "2-digit" }); } catch (e) { return ""; } };
+const when = (iso) => { try { return this._fmtTimeOfDay(new Date(iso)); } catch (e) { return ""; } };
 status.textContent = last.ack_at
 ? this._t("settings.companion_last_seen", "Last message \"%text%\" - seen at %time%", { text: last.text, time: when(last.ack_at) })
 : this._t("settings.companion_last_unseen", "Last message \"%text%\" - not seen yet", { text: last.text });
+}
+// -- Screen time on a person's profile (2026.11.3) - see screen_time.py: who they are on Google Family Link and
+// Microsoft Family Safety, show what's left, lock until today's jobs are done, and the safety unlock. Only shown when
+// one of the two integrations is installed in Home Assistant.
+_screenDraft(userId) {
+const prof = this._settingsUserProfilesDraft[userId] || (this._settingsUserProfilesDraft[userId] = this._defaultUserProfile());
+const c = prof.screenTime && typeof prof.screenTime === "object" ? prof.screenTime : {};
+prof.screenTime = { google: c.google || "", microsoft: c.microsoft || "", showLeft: c.showLeft !== false, lockUntilJobs: !!c.lockUntilJobs, lockFrom: /^\d\d:\d\d$/.test(c.lockFrom || "") ? c.lockFrom : "15:00", safetyUnlock: [30, 60, 120, 180, 240].indexOf(Number(c.safetyUnlock)) >= 0 ? Number(c.safetyUnlock) : 120 };
+return prof.screenTime;
+}
+async _renderNotifyProfileScreen(userId) {
+const field = this._root && this._root.querySelector(".notify-profile-screen-field");
+const box = this._root && this._root.querySelector(".notify-profile-screen");
+if (!field || !box) return;
+if (!this._screenState && this._hass && this._hass.connection) {
+try { this._screenState = await this._hass.connection.sendMessagePromise({ type: "family_hub/screen_time/state" }); } catch (e) { this._screenState = { installed: [], children: [], people: {} }; }
+}
+const st = this._screenState || { installed: [], children: [], people: {} };
+if (this._notifyProfileEditingUserId !== userId) return;
+const installed = st.installed || [];
+field.hidden = !installed.length;
+if (!installed.length) return;
+const c = this._screenDraft(userId);
+const esc = (t) => __fhEsc(String(t == null ? "" : t));
+const t = (k, fb, vars) => esc(this._t("settings.screen_" + k, fb, vars));
+const onOff = (key, on) => `<div class="size-btn-row"><button type="button" class="size-btn scr-onoff${on ? "" : " active"}" data-key="${key}" data-value="0">${esc(this._t("common.off", "Off"))}</button><button type="button" class="size-btn scr-onoff${on ? " active" : ""}" data-key="${key}" data-value="1">${esc(this._t("common.on", "On"))}</button></div>`;
+const services = [["familylink", "google", t("google", "Google Family Link")], ["microsoft_family_safety", "microsoft", t("microsoft", "Microsoft Family Safety")]].filter(([p]) => installed.indexOf(p) >= 0);
+const linked = ((st.people || {})[userId] || {}).services || [];
+const pickers = services.map(([provider, key, label]) => {
+const kids = (st.children || []).filter((k) => k.provider === provider);
+const auto = linked.find((x) => x.provider === provider);
+const autoLabel = auto && !c[key] ? this._t("settings.screen_auto_found", "Same first name (%name%)", { name: auto.name }) : this._t("settings.screen_auto", "Same first name");
+return `<div class="field"><label>${label}</label><select class="scr-link" data-key="${key}">
+<option value=""${!c[key] ? " selected" : ""}>${esc(autoLabel)}</option>
+<option value="none"${c[key] === "none" ? " selected" : ""}>${t("not_linked", "Not linked")}</option>
+${kids.map((k) => `<option value="${esc(k.id)}"${c[key] === k.id ? " selected" : ""}>${esc(k.name)}${k.devices && k.devices.length ? " (" + esc(k.devices.join(", ")) + ")" : ""}</option>`).join("")}
+</select></div>`;
+}).join("");
+const safety = [[30, this._t("settings.screen_min", "%n% min", { n: 30 })], [60, this._t("settings.screen_hour", "1 hour")], [120, this._t("settings.screen_hours", "%n% hours", { n: 2 })], [180, this._t("settings.screen_hours", "%n% hours", { n: 3 })], [240, this._t("settings.screen_hours", "%n% hours", { n: 4 })]];
+box.innerHTML = `
+<div class="remind-hint">${t("intro", "Their phone, tablet, Xbox or PC through Google Family Link or Microsoft Family Safety in Home Assistant. Family Hub only touches their own devices.")}</div>
+${pickers}
+<div class="field"><label>${t("show_left", "Show screen time left")}</label>${onOff("showLeft", c.showLeft)}<div class="remind-hint">${t("show_left_hint", "On their Companion screen, the kid views and their Right Now tile.")}</div></div>
+<div class="field"><label>${t("lock_jobs", "Lock their phone until today's jobs are done")}</label>${onOff("lockUntilJobs", c.lockUntilJobs)}
+<label class="scr-from"${c.lockUntilJobs ? "" : " hidden"}><span>${t("lock_from", "Starting at")}</span> <input type="time" class="scr-lock-from" value="${esc(c.lockFrom)}" /></label></div>
+<div class="field"><label>${t("safety", "Safety unlock after")}</label><select class="scr-safety">${safety.map(([v, l]) => `<option value="${v}"${Number(c.safetyUnlock) === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>
+<div class="remind-hint">${t("safety_hint", "A device Family Hub locked always unlocks after this, even if a job is forgotten. Family Hub never unlocks a device it didn't lock, like one locked for bedtime.")}</div></div>`;
+box.querySelectorAll(".scr-link").forEach((el) => el.addEventListener("change", () => { c[el.dataset.key] = el.value; }));
+box.querySelectorAll(".scr-onoff").forEach((b) => b.addEventListener("click", () => {
+c[b.dataset.key] = b.dataset.value === "1";
+box.querySelectorAll(`.scr-onoff[data-key="${b.dataset.key}"]`).forEach((x) => x.classList.toggle("active", x === b));
+if (b.dataset.key === "lockUntilJobs") { const f = box.querySelector(".scr-from"); if (f) f.hidden = !c.lockUntilJobs; }
+}));
+const from = box.querySelector(".scr-lock-from");
+if (from) from.addEventListener("change", () => { if (/^\d\d:\d\d$/.test(from.value)) c.lockFrom = from.value; });
+const saf = box.querySelector(".scr-safety");
+if (saf) saf.addEventListener("change", () => { c.safetyUnlock = Number(saf.value) || 120; });
+}
+// -- Medicines on a person's profile (2026.11.3) - see medications.py; shown on their Companion (Care) screen
+_medsDraft(userId) {
+const prof = this._settingsUserProfilesDraft[userId] || (this._settingsUserProfilesDraft[userId] = this._defaultUserProfile());
+const m = prof.meds && typeof prof.meds === "object" ? prof.meds : {};
+prof.meds = { items: Array.isArray(m.items) ? m.items : [], alertAfter: m.alertAfter == null ? 30 : m.alertAfter, alertUsers: Array.isArray(m.alertUsers) ? m.alertUsers : [], remindMe: !!m.remindMe, inRoutines: m.inRoutines !== false };
+return prof.meds;
+}
+_renderNotifyProfileMeds(userId) {
+const box = this._root && this._root.querySelector(".notify-profile-meds");
+if (!box) return;
+const m = this._medsDraft(userId);
+const esc = (t) => __fhEsc(String(t == null ? "" : t));
+const t = (k, fb, vars) => esc(this._t("settings.meds_" + k, fb, vars));
+const DAYS = [[6, this._t("settings.meds_day_sun", "S")], [0, this._t("settings.meds_day_mon", "M")], [1, this._t("settings.meds_day_tue", "T")], [2, this._t("settings.meds_day_wed", "W")], [3, this._t("settings.meds_day_thu", "T")], [4, this._t("settings.meds_day_fri", "F")], [5, this._t("settings.meds_day_sat", "S")]];
+const members = ((this._getSettings().memberUserIds) || []).filter((id) => id !== userId);
+const names = {};
+(this._notifyProfileUsersCache || []).forEach((u) => { if (u && u.id) names[u.id] = u.name || u.id; });
+const items = m.items.map((it, i) => {
+const times = Array.isArray(it.times) ? it.times : [];
+const days = Array.isArray(it.days) ? it.days : [];
+const asNeeded = !!it._asNeeded || (!times.length && it.name && !it._new);
+return `<div class="med-item" data-i="${i}">
+<div class="med-row"><input type="text" class="med-icon" maxlength="8" placeholder="\u{1F48A}" value="${esc(it.icon)}" /><input type="text" class="med-name" maxlength="60" placeholder="${t("name_placeholder", "Medicine, like Metformin")}" value="${esc(it.name)}" /><input type="text" class="med-dose" maxlength="40" placeholder="${t("dose_placeholder", "1 pill, 500 mg")}" value="${esc(it.dose)}" /><button type="button" class="cmp-x med-x" data-i="${i}" title="${t("remove", "Remove")}">&#10005;</button></div>
+<div class="med-row med-times">${asNeeded ? "" : times.map((tm, j) => `<span class="med-time"><input type="time" class="med-t" value="${esc(tm)}" /><button type="button" class="med-t-x" data-i="${i}" data-j="${j}">&#10005;</button></span>`).join("") + (times.length < 6 ? `<button type="button" class="cmp-add med-t-add" data-i="${i}">+ ${t("add_time", "Time")}</button>` : "")}
+<label class="remind-check-opt"><input type="checkbox" class="med-asneeded"${asNeeded ? " checked" : ""} /> <span>${t("as_needed", "As needed")}</span></label></div>
+${asNeeded ? "" : `<div class="med-row med-days">${DAYS.map(([d, l]) => `<button type="button" class="med-day${!days.length || days.indexOf(d) >= 0 ? " on" : ""}" data-d="${d}">${esc(l)}</button>`).join("")}</div>`}
+<input type="text" class="med-note" maxlength="120" placeholder="${t("note_placeholder", "Note, like: with food")}" value="${esc(it.note)}" />
+<label class="remind-check-opt"><input type="checkbox" class="med-track"${it.trackSupply ? " checked" : ""} /> <span>${t("track", "Count how many are left and say when it's time for a refill")}</span></label>
+${it.trackSupply ? `<div class="med-row med-supply">
+<label class="cmp-field"><span>${t("per_dose", "Each dose uses")}</span><input type="number" class="med-perdose" min="0.25" max="50" step="0.25" value="${esc(it.perDose == null ? 1 : it.perDose)}" /></label>
+<label class="cmp-field"><span>${t("pack_size", "A refill brings")}</span><input type="number" class="med-pack" min="0" max="2000" step="1" value="${esc(it.packSize || "")}" placeholder="30" /></label>
+${asNeeded
+? `<label class="cmp-field"><span>${t("refill_at", "Running low at (left)")}</span><input type="number" class="med-refill-at" min="0" max="2000" step="1" value="${esc(it.refillAt == null ? 10 : it.refillAt)}" /></label>`
+: `<label class="cmp-field"><span>${t("refill_days", "Running low at (days left)")}</span><input type="number" class="med-refill-days" min="0" max="60" step="1" value="${esc(it.refillDays == null ? 7 : it.refillDays)}" /></label>`}
+</div>
+<div class="med-row med-left-row"><label class="cmp-field"><span>${t("left_now", "Left now")}</span><input type="number" class="med-left" min="0" max="5000" step="1" data-id="${esc(it.id)}" placeholder="${t("left_placeholder", "count them")}" /></label><button type="button" class="cmp-add med-left-save" data-id="${esc(it.id)}">${t("left_save", "Save count")}</button>${it.packSize ? `<button type="button" class="cmp-add med-refilled" data-id="${esc(it.id)}">\u{1F504} ${t("refilled", "Refilled")} (+${esc(it.packSize)})</button>` : ""}<span class="med-left-status" data-id="${esc(it.id)}"></span></div>` : ""}
+</div>`;
+}).join("");
+const opt = (v, label) => `<option value="${v}"${Number(m.alertAfter) === v ? " selected" : ""}>${esc(label)}</option>`;
+box.innerHTML = `
+<div class="remind-hint">${t("intro", "Their medicines and when to take them. They show on their Companion screen (turn on Medicines there) with a big Taken button, and anyone in Family Hub can mark one as taken.")}</div>
+<div class="med-list">${items}</div>
+${m.items.length < 20 ? `<button type="button" class="cmp-add med-add">+ ${t("add", "Add a medicine")}</button>` : ""}
+<div class="cmp-sub">${t("missed", "If a dose is missed")}</div>
+<label class="cmp-field"><span>${t("alert_after", "Tell someone after")}</span><select class="med-alert-after">${opt(0, this._t("settings.meds_alert_off", "Don't tell anyone"))}${[15, 30, 60, 120].map((n) => opt(n, this._t("settings.meds_alert_min", "%n% min", { n }))).join("")}</select></label>
+<div class="med-alert-users">${members.map((id) => `<label class="remind-check-opt"><input type="checkbox" class="med-alert-user" value="${esc(id)}"${m.alertUsers.indexOf(id) >= 0 ? " checked" : ""} /> <span>${esc(names[id] || id)}</span></label>`).join("") || `<div class="remind-hint">${t("no_people", "Nobody else is in Family Hub yet.")}</div>`}</div>
+<div class="remind-hint">${t("alert_hint", "They get a notification on their phone (their own Notify devices). Automations can use family_hub_medication_due, _taken and _missed.")}</div>
+<label class="remind-check-opt"><input type="checkbox" class="med-remind-me"${m.remindMe ? " checked" : ""} /> <span>${t("remind_me", "Also remind them on their own phone at each time")}</span></label>
+<label class="remind-check-opt"><input type="checkbox" class="med-in-routines"${m.inRoutines !== false ? " checked" : ""} /> <span>${t("in_routines", "Show each dose in their routines, to tick off there")}</span></label>
+<div class="cmp-sub">${t("log", "This week")}</div>
+<div class="med-log remind-hint">${t("log_loading", "Saved medicines show what was taken here.")}</div>
+`;
+const sync = () => this._syncNotifyProfileMedsFromDom(userId);
+box.querySelectorAll("input, select").forEach((el) => el.addEventListener("change", sync));
+box.querySelectorAll(".med-name, .med-dose, .med-note, .med-icon").forEach((el) => el.addEventListener("input", sync));
+const again = () => { sync(); this._renderNotifyProfileMeds(userId); };
+box.querySelectorAll(".med-asneeded").forEach((el) => el.addEventListener("change", () => {
+sync();
+const it = m.items[Number(el.closest(".med-item").dataset.i)];
+if (it) { it._asNeeded = el.checked; it._new = false; if (el.checked) it.times = []; else if (!it.times.length) it.times = ["08:00"]; }
+this._renderNotifyProfileMeds(userId);
+}));
+box.querySelectorAll(".med-day").forEach((b) => b.addEventListener("click", () => { b.classList.toggle("on"); again(); }));
+box.querySelectorAll(".med-track").forEach((el) => el.addEventListener("change", again));
+// what's left is counted on Home Assistant (it goes down with every dose), so these save right away
+const supplyMsg = (id, text, isError) => { const st = box.querySelector(`.med-left-status[data-id="${id}"]`); if (st) { st.textContent = text; st.classList.toggle("is-error", !!isError); } };
+const sendSupply = async (id, extra) => {
+try {
+await this._hass.connection.sendMessagePromise(Object.assign({ type: "family_hub/meds/set_supply", user_id: userId, med_id: id }, extra));
+supplyMsg(id, this._t("settings.meds_left_saved", "Saved."));
+this._loadMedsLog(userId);
+} catch (e) {
+supplyMsg(id, (e && e.code === "invalid_format") || /isn't on their list/.test((e && e.message) || "") ? this._t("settings.meds_save_first", "Tap Done to save this medicine first, then open it again.") : (e && e.message) || "?", true);
+}
+};
+box.querySelectorAll(".med-left-save").forEach((b) => b.addEventListener("click", () => {
+const input = box.querySelector(`.med-left[data-id="${b.dataset.id}"]`);
+const n = parseFloat(input && input.value);
+if (!isFinite(n) || n < 0) { supplyMsg(b.dataset.id, this._t("settings.meds_left_number", "Type how many are left."), true); return; }
+sendSupply(b.dataset.id, { left: n });
+}));
+box.querySelectorAll(".med-refilled").forEach((b) => b.addEventListener("click", () => sendSupply(b.dataset.id, { refill: true })));
+box.querySelectorAll(".med-t-add").forEach((b) => b.addEventListener("click", () => { sync(); const it = m.items[Number(b.dataset.i)]; it.times = (it.times || []).concat([it.times && it.times.length ? "20:00" : "08:00"]); this._renderNotifyProfileMeds(userId); }));
+box.querySelectorAll(".med-t-x").forEach((b) => b.addEventListener("click", () => { sync(); const it = m.items[Number(b.dataset.i)]; it.times = it.times.filter((x, j) => j !== Number(b.dataset.j)); this._renderNotifyProfileMeds(userId); }));
+box.querySelectorAll(".med-x").forEach((b) => b.addEventListener("click", () => { sync(); m.items.splice(Number(b.dataset.i), 1); this._renderNotifyProfileMeds(userId); }));
+const add = box.querySelector(".med-add");
+if (add) add.addEventListener("click", () => {
+sync();
+m.items.push({ id: "m" + Date.now().toString(36), name: "", dose: "", icon: "", times: ["08:00"], days: [], note: "", _new: true });
+this._renderNotifyProfileMeds(userId);
+const names2 = box.querySelectorAll(".med-name");
+if (names2.length) names2[names2.length - 1].focus();
+});
+this._loadMedsLog(userId);
+}
+_syncNotifyProfileMedsFromDom(userId) {
+const box = this._root && this._root.querySelector(".notify-profile-meds");
+if (!box) return;
+const m = this._medsDraft(userId);
+box.querySelectorAll(".med-item").forEach((row) => {
+const it = m.items[Number(row.dataset.i)];
+if (!it) return;
+it.icon = row.querySelector(".med-icon").value.trim();
+it.name = row.querySelector(".med-name").value.trim();
+it.dose = row.querySelector(".med-dose").value.trim();
+it.note = row.querySelector(".med-note").value.trim();
+const track = row.querySelector(".med-track");
+it.trackSupply = !!(track && track.checked);
+const num = (sel, fb) => { const el = row.querySelector(sel); const n = el ? parseFloat(el.value) : NaN; return isFinite(n) ? n : fb; };
+if (row.querySelector(".med-perdose")) it.perDose = num(".med-perdose", 1);
+if (row.querySelector(".med-pack")) it.packSize = num(".med-pack", 0);
+if (row.querySelector(".med-refill-days")) it.refillDays = num(".med-refill-days", 7);
+if (row.querySelector(".med-refill-at")) it.refillAt = num(".med-refill-at", 10);
+const asNeeded = row.querySelector(".med-asneeded").checked;
+it.times = asNeeded ? [] : Array.from(row.querySelectorAll(".med-t")).map((el) => el.value).filter((v, i, a) => /^\d\d:\d\d$/.test(v) && a.indexOf(v) === i).sort();
+const dayBtns = row.querySelectorAll(".med-day");
+if (dayBtns.length) {
+const on = Array.from(dayBtns).filter((b) => b.classList.contains("on")).map((b) => Number(b.dataset.d)).sort();
+it.days = on.length === 7 ? [] : on;
+}
+});
+const sel = box.querySelector(".med-alert-after");
+if (sel) m.alertAfter = Number(sel.value) || 0;
+m.alertUsers = Array.from(box.querySelectorAll(".med-alert-user:checked")).map((el) => el.value);
+const rm = box.querySelector(".med-remind-me");
+m.remindMe = !!(rm && rm.checked);
+const ir = box.querySelector(".med-in-routines");
+if (ir) m.inRoutines = !!ir.checked;
+}
+async _loadMedsLog(userId) {
+if (!this._hass || !this._hass.connection) return;
+let st = null;
+try { st = await this._hass.connection.sendMessagePromise({ type: "family_hub/meds/state", user_id: userId, history_days: 6 }); } catch (e) { return; }
+const el = this._root && this._root.querySelector(".notify-profile-meds .med-log");
+if (!el || this._notifyProfileEditingUserId !== userId || !st || !st.meds || !st.meds.items.length) return;
+const esc = (t) => __fhEsc(String(t == null ? "" : t));
+const loc = this._uiLocale ? this._uiLocale() : undefined;
+const at = (iso) => { try { return this._fmtTimeOfDay(new Date(iso)); } catch (e) { return ""; } };
+const hhmm = (s) => { const p = String(s).split(":"); const d = new Date(); d.setHours(Number(p[0]) || 0, Number(p[1]) || 0, 0, 0); return at(d.toISOString()); };
+const ICON = { taken: "✅", skipped: "⏭️", missed: "❌", due: "⏰", soon: "·", later: "·" };
+const today = (st.today || []).filter((d) => d.time).map((d) => `<div class="med-log-row">${ICON[d.status] || "·"} ${esc(hhmm(d.time))} ${esc(d.med.name)}${d.status === "taken" && d.taken_at ? ` <small>${esc(this._t("settings.meds_taken_at", "taken %time%", { time: at(d.taken_at) }))}</small>` : ""}</div>`).join("");
+const days = (st.history || []).map((h) => {
+const doses = h.doses.filter((d) => d.time);
+if (!doses.length) return "";
+const took = doses.filter((d) => d.status === "taken").length;
+let label = h.date;
+try { const p = h.date.split("-"); label = this._fmtDate(new Date(+p[0], +p[1] - 1, +p[2]), { weekday: "short", month: "short", day: "numeric" }); } catch (e) { /* the date */ }
+return `<div class="med-log-row">${took === doses.length ? "✅" : "⚠️"} ${esc(label)}: ${esc(this._t("settings.meds_took_of", "%n% of %total% taken", { n: took, total: doses.length }))}</div>`;
+}).join("");
+const sup = st.supply || {};
+const supplyRows = st.meds.items.filter((it) => sup[it.id]).map((it) => {
+const sp = sup[it.id];
+const days = sp.days_left !== null && sp.days_left !== undefined ? " " + this._t("settings.meds_about_days", "(about %n% days)", { n: sp.days_left }) : "";
+return `<div class="med-log-row">${sp.out ? "\u{1F534}" : sp.low ? "\u{1F7E0}" : "\u{1F7E2}"} ${esc(it.name)}: ${esc(this._t("settings.meds_n_left", "%n% left", { n: sp.left }))}${esc(days)}${sp.low || sp.out ? ` <strong class="med-refill-tag">${esc(this._t("settings.meds_refill_soon", "time for a refill"))}</strong>` : ""}</div>`;
+}).join("");
+const noSupply = st.meds.items.filter((it) => it.trackSupply && !sup[it.id]).map((it) => `<div class="med-log-row">\u26AA ${esc(it.name)}: ${esc(this._t("settings.meds_not_counted", "type what's left above to start counting"))}</div>`).join("");
+el.innerHTML = (supplyRows || noSupply ? `<b>${esc(this._t("settings.meds_supply", "What's left"))}</b>${supplyRows}${noSupply}` : "") + `<b>${esc(this._t("settings.meds_today", "Today"))}</b>${today || `<div>${esc(this._t("settings.meds_none_today", "Nothing scheduled today."))}</div>`}${days}`;
 }
 _renderNotifyProfileWishlistLinks(userId, focusLast) {
 const root = this._root;
@@ -20597,6 +21229,7 @@ if (!overflows) hint.classList.remove("expanded");
 });
 }
 _openSettings() {
+this._screenState = null; // 2026.11.3: Family Link / Family Safety looked up again each time Settings opens
 const root = this._root;
 this._refreshCalendarEntitiesDatalist();
 this._fetchHaCalendarColors().then(() => this._syncNotifyProfileCalendarColorBtn());
@@ -20665,6 +21298,9 @@ btn.classList.toggle("active", btn.dataset.value === (settings.greyOutPastEvents
 });
 root.querySelectorAll(".prevent-duplicate-events-btn").forEach((btn) => {
 btn.classList.toggle("active", btn.dataset.value === (settings.preventDuplicateEvents === true ? "on" : "off"));
+});
+root.querySelectorAll(".merge-shared-events-btn").forEach((btn) => {
+btn.classList.toggle("active", btn.dataset.value === (settings.mergeSharedEvents === true ? "on" : "off"));
 });
 this._settingsCategoriesDraft = (settings.eventCategories || []).map((c) => Object.assign({}, c));
 this._renderSettingsCategories();
@@ -21529,6 +22165,9 @@ who: Array.isArray(b.who) ? b.who.filter((u) => typeof u === "string" && u) : []
 }))
 .filter((b) => b.text || b.match || b.hideMatch),
 remindersEntity: (p.remindersEntity || "").trim(),
+// GitHub #48: what the calendar holds (Events / Holidays / Birthdays / Special days) - this was never saved, so only a
+// calendar whose name guesses it ("Feiertage") kept Holidays, and Birthdays always went back to Events
+...(() => { const k = this._calendarKind(p); return { holiday: k === "holiday", ...(k && k !== "holiday" ? { kind: k } : {}) }; })(),
 }));
 // Per-user notification profiles - edited live in _settingsUserProfilesDraft by the Users tab and its nested modals
 const userProfiles = this._settingsUserProfilesDraft || {};
@@ -21584,6 +22223,8 @@ const activeNowBtn = root.querySelector(".now-marker-btn.active");
 const showNowMarker = activeNowBtn ? activeNowBtn.dataset.value === "on" : true;
 const activePreventDuplicateEventsBtn = root.querySelector(".prevent-duplicate-events-btn.active");
 const preventDuplicateEvents = activePreventDuplicateEventsBtn ? activePreventDuplicateEventsBtn.dataset.value === "on" : false;
+const activeMergeSharedEventsBtn = root.querySelector(".merge-shared-events-btn.active");
+const mergeSharedEvents = activeMergeSharedEventsBtn ? activeMergeSharedEventsBtn.dataset.value === "on" : false;
 // this device only - see _getSmallScreenMode's own comment for why this is no longer part of settingsObj/family_hub/set_settings below
 const activeTopBarStyleBtn = root.querySelector(".top-bar-style-btn.active");
 const smallScreenMode = activeTopBarStyleBtn ? activeTopBarStyleBtn.dataset.value === "minimal" : false;
@@ -21877,6 +22518,7 @@ showPersonPictures,
 mapsProvider,
 showNowMarker,
 preventDuplicateEvents,
+mergeSharedEvents,
 eventCategories: this._normalizeEventCategories(this._settingsCategoriesDraft || this._getSettings().eventCategories),
 // smallScreenMode deliberately NOT included here any more - see _getSmallScreenMode's own comment.
 scrollLocked,
@@ -22245,6 +22887,13 @@ return detail && detail.isReminder && detail.todoUid
 ? this._checklistKeyForReminder(detail.calendarEntity, detail.todoUid)
 : this._checklistKeyForEvent(detail);
 }
+// 2026.11.3.19: lists marked Event on the To-Do Lists card come first, with a calendar mark
+async _eventListFirst(candidates) {
+let types = {};
+try { const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/list_types/get" }); types = (r && r.types) || {}; } catch (e) { /* older Family Hub */ }
+const ev = (candidates || []).filter((c) => types[c.entity_id] === "event").map((c) => Object.assign({}, c, { name: "\u{1F4C5} " + c.name }));
+return ev.concat((candidates || []).filter((c) => types[c.entity_id] !== "event"));
+}
 // Every todo.* entity in this Home Assistant instance, for the "use an existing list" picker in the checklist section of the Add Event modal.
 async _fetchTodoListCandidates() {
 if (this._todoListCandidates) return this._todoListCandidates;
@@ -22265,10 +22914,47 @@ const extra = (this._eventPeopleOverrides && this._eventPeopleOverrides[key]) ||
 const tagged = this._parseEventHashtags(`${summary || ""} ${description || ""}`).entities;
 const known = new Set((people || this._getPeople()).map((p) => p.entity));
 const entities = [calendarEntity];
-[...extra, ...tagged].forEach((e) => {
+[...extra, ...tagged, ...this._autoPeopleForEvent(calendarEntity, start, summary, known)].forEach((e) => {
 if (known.has(e) && !entities.includes(e)) entities.push(e);
 });
 return entities;
+}
+// When mergeSharedEvents is on and the SAME event (same title + same start time) exists on more than one person's
+// calendar, return the OTHER calendars that carry it. Lets a shared "Family Dinner" show as one multi-person event
+// (a collage of everyone's colors) instead of a single pill in the first calendar's column - without any manual
+// override. Off by default; requires preventDuplicateEvents (enforced in the settings parse). Reads the pre-dedup
+// _sharedEventIndex built in _fetchEvents, falling back to a scan of this._events if it's not there yet.
+_autoPeopleForEvent(calendarEntity, start, summary, known) {
+if (this._getSettings().mergeSharedEvents !== true) return [];
+const title = (summary || "").trim().toLowerCase();
+if (!title) return [];
+let startTs;
+if (start instanceof Date) startTs = Math.floor(start.getTime() / 1000);
+else if (typeof start === "number") startTs = Math.floor(start / 1000);
+else return [];
+const knownSet = known || new Set(this._getPeople().map((p) => p.entity));
+const out = [];
+const set = this._sharedEventIndex && this._sharedEventIndex.get(title + "::" + startTs);
+if (set) {
+set.forEach((ent) => {
+if (ent !== calendarEntity && knownSet.has(ent) && !out.includes(ent)) out.push(ent);
+});
+return out;
+}
+// Fallback: the index isn't populated yet - scan each person's fetched events directly.
+for (const person of this._getPeople()) {
+const ent = person.entity;
+if (!ent || ent === calendarEntity) continue;
+const evs = (this._events && this._events[ent]) || [];
+for (const ev of evs) {
+if ((ev.summary || "").trim().toLowerCase() !== title) continue;
+const st = ev.start && (ev.start.dateTime || ev.start.date);
+if (!st) continue;
+const t = new Date(st).getTime();
+if (Number.isFinite(t) && Math.floor(t / 1000) === startTs) { out.push(ent); break; }
+}
+}
+return out;
 }
 // Hashtags: #Emma (a person: their name in Settings > Users, or a calendar's name) shows the event on
 // their calendar too; #Sports (a category's name) gives it that category. Case and spaces don't
@@ -22642,6 +23328,75 @@ statusEl.textContent = savedMinutes.length
 if (statusEl) statusEl.textContent = __fhT("text.couldn_t_save_try_again", "Couldn't save - try again");
 }
 }
+// 2026.11.3.18: saved lists on events (see saved_lists.py) - a saved list attached to this event, plus every saved
+// list whose "events called" text is in this event's name (the baseball bag shows under every game). Each event
+// gets its own ticks, shared live with every screen.
+async _calSlSubscribe() {
+if (this._calSlUnsub || this._calSlSubbing || !this._hass || !this._hass.connection) return;
+this._calSlSubbing = true;
+try {
+this._calSlUnsub = await this._hass.connection.subscribeMessage((m) => {
+  this._calSl = m || { lists: [], event_ticks: {} };
+  if (this._eventInfoOpenId) this._renderEventInfoSavedLists(this._eventInfoOpenId);
+}, { type: "family_hub/saved_lists/subscribe" });
+} catch (e) { this._calSl = this._calSl || { lists: [], event_ticks: {} }; /* an older Family Hub */ }
+this._calSlSubbing = false;
+}
+_calSlForDetail(detail) {
+const sl = this._calSl;
+if (!sl || !detail) return [];
+const key = this._checklistKeyForDetail(detail);
+const rec = (this._eventChecklists || {})[key];
+const name = String(detail.summary || "").toLowerCase();
+const out = [];
+(sl.lists || []).forEach((l) => {
+const attached = !!(rec && rec.mode === "saved" && rec.list_id === l.id);
+const byRule = !!(l.event_match && name.includes(String(l.event_match).toLowerCase()));
+if (attached || byRule) out.push({ list: l, attached, byRule });
+});
+return out;
+}
+_renderEventInfoSavedLists(id) {
+const root = this._root;
+const box = root && root.querySelector(".event-info-saved-content");
+const detail = this._eventDetails && this._eventDetails[id];
+if (!box || !detail) return;
+const key = this._checklistKeyForDetail(detail);
+const ticks = ((this._calSl && this._calSl.event_ticks) || {})[key] || {};
+const found = this._calSlForDetail(detail);
+box.innerHTML = found.map(({ list, byRule }) => {
+const tk = new Set((ticks[list.id] || []).map((x) => String(x).toLowerCase()));
+const n = list.items.filter((x) => tk.has(x.toLowerCase())).length;
+const rows = list.items.map((line, i) => {
+  const on = tk.has(line.toLowerCase());
+  return `<label class="checklist-item-row"><input type="checkbox" class="checklist-item-check ev-sl-check" data-list="${__fhEsc(list.id)}" data-n="${i}" ${on ? "checked" : ""} /><span class="checklist-item-row-text${on ? " done" : ""}">${__fhEsc(line)}</span></label>`;
+}).join("");
+return `<div class="ev-sl"><div class="ev-sl-hd">&#128203; <b>${__fhEsc(list.name)}</b><span>${n}/${list.items.length}${n && n === list.items.length ? " &#127881;" : ""}</span></div>${rows}
+  <div class="ev-sl-foot">${n ? `<button type="button" class="ev-sl-reset" data-list="${__fhEsc(list.id)}">&#8634; ${this._t("event_info.saved_untick", "Untick all")}</button>` : ""}
+  ${byRule ? `<span class="ev-sl-rule">${__fhEsc(this._t("event_info.saved_rule", "On every event called “%name%”", { name: list.event_match }))}</span><button type="button" class="ev-sl-stop" data-list="${__fhEsc(list.id)}">${this._t("event_info.saved_stop", "Stop")}</button>` : ""}</div></div>`;
+}).join("");
+const send = (m) => this._hass.connection.sendMessagePromise(m).then((r) => { if (r && Array.isArray(r.lists)) this._calSl = r; }).catch(() => {});
+box.querySelectorAll(".ev-sl-check").forEach((cb) => cb.addEventListener("change", async () => {
+const l = found.find((f) => f.list.id === cb.dataset.list);
+if (!l) return;
+const line = l.list.items[+cb.dataset.n];
+const sp = cb.nextElementSibling;
+if (sp) sp.classList.toggle("done", cb.checked);
+await send({ type: "family_hub/saved_lists/event_tick", key, list_id: l.list.id, line, on: cb.checked });
+this._renderEventInfoSavedLists(id);
+}));
+box.querySelectorAll(".ev-sl-reset").forEach((b) => b.addEventListener("click", async () => {
+await send({ type: "family_hub/saved_lists/event_tick", key, list_id: b.dataset.list, reset: true });
+this._renderEventInfoSavedLists(id);
+}));
+box.querySelectorAll(".ev-sl-stop").forEach((b) => b.addEventListener("click", async () => {
+const l = found.find((f) => f.list.id === b.dataset.list);
+if (!l) return;
+await send({ type: "family_hub/saved_lists/save", list_id: l.list.id, name: l.list.name, items: l.list.items, event_match: "" });
+this._renderEventInfoSavedLists(id);
+this._renderEventInfoChecklistSection(id);
+}));
+}
 // attachable checklists - the event-info popup's read/edit half of the feature
 async _renderEventInfoChecklistSection(id) {
 const root = this._root;
@@ -22650,6 +23405,13 @@ const detail = this._eventDetails && this._eventDetails[id];
 if (!content || !detail) return;
 const key = this._checklistKeyForDetail(detail);
 const record = (this._eventChecklists || {})[key];
+this._calSlSubscribe();
+this._renderEventInfoSavedLists(id);
+if (record && record.mode === "saved") {
+content.innerHTML = `<button type="button" class="event-info-checklist-unlink-btn">&#128279; ${this._t("event_info.checklist_unlink", "Unlink this list")}</button>`;
+content.querySelector(".event-info-checklist-unlink-btn").addEventListener("click", () => this._saveEventInfoChecklistRecord(id, detail, null));
+return;
+}
 if (!record) {
 content.innerHTML = `<button type="button" class="event-info-checklist-add-btn">&#10133; ${this._t("event_info.checklist_add", "Add a checklist")}</button>`;
 const btn = content.querySelector(".event-info-checklist-add-btn");
@@ -22778,7 +23540,9 @@ content.innerHTML = `
 <div class="checklist-mode-btn-row">
 <button type="button" class="size-btn event-info-checklist-builder-mode-btn active" data-value="custom">${this._t("add_event.checklist_mode_custom", "Just for this")}</button>
 <button type="button" class="size-btn event-info-checklist-builder-mode-btn" data-value="existing">${this._t("add_event.checklist_mode_existing", "Use an existing list")}</button>
+<button type="button" class="size-btn event-info-checklist-builder-mode-btn" data-value="saved">${this._t("add_event.checklist_mode_saved", "Use a saved list")}</button>
 </div>
+<div class="field event-info-checklist-builder-saved-field" style="display:none"></div>
 <div class="field event-info-checklist-builder-existing-field" style="display:none">
 <select class="hour-select event-info-checklist-builder-existing-select"></select>
 </div>
@@ -22790,11 +23554,15 @@ content.querySelectorAll(".event-info-checklist-builder-mode-btn").forEach((btn)
 btn.addEventListener("click", async () => {
   content.querySelectorAll(".event-info-checklist-builder-mode-btn").forEach((b) => b.classList.toggle("active", b === btn));
   const isExisting = btn.dataset.value === "existing";
+  const isSaved = btn.dataset.value === "saved";
   content.querySelector(".event-info-checklist-builder-existing-field").style.display = isExisting ? "" : "none";
-  content.querySelector(".event-info-checklist-builder-custom-field").style.display = isExisting ? "none" : "";
+  content.querySelector(".event-info-checklist-builder-custom-field").style.display = isExisting || isSaved ? "none" : "";
+  const savedField = content.querySelector(".event-info-checklist-builder-saved-field");
+  savedField.style.display = isSaved ? "" : "none";
+  if (isSaved) this._renderSavedListPicker(id, detail, savedField);
   if (isExisting) {
     const select = content.querySelector(".event-info-checklist-builder-existing-select");
-    const candidates = await this._fetchTodoListCandidates();
+    const candidates = await this._eventListFirst(await this._fetchTodoListCandidates());
     if (select && candidates) {
       select.innerHTML = candidates.length
         ? candidates
@@ -22810,6 +23578,35 @@ btn.addEventListener("click", async () => {
 });
 this._wireEventInfoChecklistAddRow(content, (text) => {
 this._saveEventInfoChecklistRecord(id, detail, { mode: "custom", items: [{ text, done: false }] });
+});
+}
+// "Use a saved list": pick one, just for this event or on every event with this name
+async _renderSavedListPicker(id, detail, field) {
+await this._calSlSubscribe();
+const lists = (this._calSl && this._calSl.lists) || [];
+if (!lists.length) {
+field.innerHTML = `<div class="remind-hint">${this._t("add_event.saved_none", "No saved lists yet. Make one from a shopping list's ⋯ menu.")}</div>`;
+return;
+}
+const name = String(detail.summary || "").replace(/\s+/g, " ").trim().slice(0, 80);
+field.innerHTML = `<select class="hour-select ev-sl-pick">${lists.map((l) => `<option value="${__fhEsc(l.id)}">${__fhEsc(l.name)} (${l.items.length})</option>`).join("")}</select>
+<label class="ev-sl-every"><input type="checkbox" class="ev-sl-every-check" ${detail.isReminder ? "" : "checked"} /> <span>${this._t("add_event.saved_every", "Every time, for events called")}</span></label>
+<input type="text" class="ev-sl-every-name" maxlength="80" value="${__fhEsc(name)}" />
+<div class="ev-sl-use-row"><button type="button" class="ev-sl-use">${this._t("add_event.saved_use", "Use this list")}</button></div>`;
+field.querySelector(".ev-sl-use").addEventListener("click", async () => {
+const l = lists.find((x) => x.id === field.querySelector(".ev-sl-pick").value);
+if (!l) return;
+const every = field.querySelector(".ev-sl-every-check").checked;
+const match = field.querySelector(".ev-sl-every-name").value.trim();
+if (every && match) {
+  try {
+    const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/saved_lists/save", list_id: l.id, name: l.name, items: l.items, event_match: match });
+    if (r && Array.isArray(r.lists)) this._calSl = r;
+  } catch (e) { /* the section shows what's saved */ }
+  this._renderEventInfoChecklistSection(id);
+  return;
+}
+this._saveEventInfoChecklistRecord(id, detail, { mode: "saved", list_id: l.id });
 });
 }
 // Single save/detach path for every checklist mutation the popup makes - upserts (or, with checklist=null
@@ -22896,9 +23693,9 @@ rows.push(`<div class="event-info-row event-info-category-row"><div class="label
 }
 rows.push(`<div class="event-info-row event-info-remind-row"><div class="label">${this._t("event_info.remind_me", "Remind me")}</div><div class="event-info-remind-content"></div></div>`);
 // attachable checklists - this popup opens for a standalone to-do Reminder (Add Event modal's Reminder tab) too
-rows.push(`<div class="event-info-row event-info-checklist-row"><div class="label">${this._t("event_info.checklist", "Checklist")}</div><div class="event-info-checklist-content"></div></div>`);
+rows.push(`<div class="event-info-row event-info-checklist-row"><div class="label">${this._t("event_info.checklist", "Checklist")}</div><div class="event-info-saved-content"></div><div class="event-info-checklist-content"></div></div>`);
 if (detail.description) {
-rows.push(`<div class="event-info-row"><div class="label">${this._t("event_info.details", "Details")}</div>${detail.description}</div>`);
+rows.push(`<div class="event-info-row"><div class="label">${this._t("event_info.details", "Details")}</div><div class="event-info-text">${(window.__fhText ? window.__fhText.descriptionHtml(detail.description) : __fhEsc(detail.description))}</div></div>`);
 }
 const mealDateKey = this._dateKey(detail.start);
 const mealBlocks = this._getBlocksForDay(detail.start);
@@ -23114,7 +23911,15 @@ return;
 btn.disabled = false;
 btn.textContent = `\u{1F5D1} ${this._t("event_info.delete_event_btn", "Delete event")}`;
 btn.addEventListener("click", async () => {
-if (
+// 2026.11.3: one of a repeating series asks which ones, the same as editing does (the choice is the confirmation)
+let recurrenceId;
+let recurrenceRange;
+if ((detail.rrule || detail.recurrenceId) && detail.recurrenceId) {
+const scope = await this._showRecurEditScopePicker({ del: true });
+if (!scope) return;
+if (scope !== "all") recurrenceId = detail.recurrenceId;
+if (scope === "future") recurrenceRange = "THISANDFUTURE";
+} else if (
 !window.confirm(
 this._t(
 "event_info.delete_confirm",
@@ -23131,6 +23936,8 @@ await this._hass.connection.sendMessagePromise({
 type: "family_hub/calendar/delete_event",
 entity_id: detail.calendarEntity,
 uid: detail.uid,
+...(recurrenceId ? { recurrence_id: recurrenceId } : {}),
+...(recurrenceRange ? { recurrence_range: recurrenceRange } : {}),
 });
 } catch (e) {
 window.alert(
@@ -23585,13 +24392,14 @@ await this._fetchEvents();
 }
 _showRecurEditScopePicker(opts) {
 const move = !!(opts && opts.move);
+const del = !!(opts && opts.del);
 const noFuture = !!(opts && opts.noFuture);
 return new Promise((resolve) => {
 const overlay = document.createElement("div");
 overlay.className = "modal-overlay recur-scope-overlay open";
 overlay.innerHTML = `
 <div class="modal-box recur-scope-box">
-<h2>${move ? this._t("event_info.move_scope_title", "Move which events?") : this._t("event_info.recur_scope_title", "Which events?")}</h2>
+<h2>${move ? this._t("event_info.move_scope_title", "Move which events?") : del ? this._t("event_info.delete_scope_title", "Delete which events?") : this._t("event_info.recur_scope_title", "Which events?")}</h2>
 <div class="recur-scope-actions">
 <button type="button" class="recur-scope-btn" data-scope="this">${this._t("event_info.recur_scope_this", "This event")}</button>
 ${noFuture ? "" : `<button type="button" class="recur-scope-btn" data-scope="future">${this._t("event_info.recur_scope_future", "This and following events")}</button>`}
@@ -27637,7 +28445,7 @@ async _renderAddEventChecklistExistingSelect() {
 const root = this._root;
 const select = root.querySelector(".add-event-checklist-existing-select");
 if (!select) return;
-const candidates = await this._fetchTodoListCandidates();
+const candidates = await this._eventListFirst(await this._fetchTodoListCandidates());
 if (!candidates) return;
 const previous = select.value;
 select.innerHTML = candidates.length
@@ -27691,6 +28499,184 @@ warn.style.display = "";
 } else {
 warn.style.display = "none";
 }
+}
+// -- Import an .ics file into Add event (2026.11.3) ------------------------------------------------------------------
+// One event fills the form to check and save; several (or a repeating one) are listed to add in one go.
+static _parseIcs(text) {
+const lines = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n[ \t]/g, "").split("\n");
+const unesc = (v) => String(v || "").replace(/\\n/gi, "\n").replace(/\\([,;\\])/g, "$1");
+const pad = (n) => String(n).padStart(2, "0");
+const tzOffset = (tz, ms) => {
+try {
+const parts = new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date(ms));
+const g = (t) => Number((parts.find((p) => p.type === t) || {}).value);
+return Date.UTC(g("year"), g("month") - 1, g("day"), g("hour") % 24, g("minute"), g("second")) - ms;
+} catch (e) { return null; }
+};
+// -> { allDay, date: Date (local) }
+const when = (prop) => {
+if (!prop) return null;
+const v = prop.value.trim();
+const m = v.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/);
+if (!m) return null;
+const [y, mo, d] = [Number(m[1]), Number(m[2]) - 1, Number(m[3])];
+if (!m[4] || /VALUE=DATE(;|$)/i.test(prop.params) && !/DATE-TIME/i.test(prop.params)) return { allDay: true, date: new Date(y, mo, d) };
+const h = Number(m[4]); const mi = Number(m[5]); const sec = Number(m[6] || 0);
+if (m[7]) return { allDay: false, date: new Date(Date.UTC(y, mo, d, h, mi, sec)) };
+const tz = (prop.params.match(/TZID=("?)([^;:"]+)\1/i) || [])[2];
+if (tz) {
+const guess = Date.UTC(y, mo, d, h, mi, sec);
+const off = tzOffset(tz, guess);
+if (off !== null) {
+const off2 = tzOffset(tz, guess - off);
+return { allDay: false, date: new Date(guess - (off2 === null ? off : off2)) };
+}
+}
+return { allDay: false, date: new Date(y, mo, d, h, mi, sec) };
+};
+const duration = (v) => {
+const m = String(v || "").match(/^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i);
+if (!m) return null;
+return (m[1] === "-" ? -1 : 1) * ((((Number(m[2] || 0) * 7 + Number(m[3] || 0)) * 24 + Number(m[4] || 0)) * 60 + Number(m[5] || 0)) * 60 + Number(m[6] || 0)) * 1000;
+};
+const events = [];
+let cur = null;
+let depth = 0;
+lines.forEach((line) => {
+if (/^BEGIN:VEVENT$/i.test(line)) { cur = {}; depth = 0; return; }
+if (!cur) return;
+if (/^BEGIN:/i.test(line)) { depth++; return; }
+if (/^END:/i.test(line) && depth) { depth--; return; }
+if (/^END:VEVENT$/i.test(line)) {
+const start = when(cur.DTSTART);
+if (start && !/CANCELLED/i.test((cur.STATUS || {}).value || "")) {
+let end = when(cur.DTEND);
+if (!end && cur.DURATION) { const ms = duration(cur.DURATION.value); if (ms !== null) end = { allDay: start.allDay, date: new Date(start.date.getTime() + ms) }; }
+if (!end || end.date <= start.date) end = { allDay: start.allDay, date: start.allDay ? new Date(start.date.getFullYear(), start.date.getMonth(), start.date.getDate() + 1) : new Date(start.date.getTime() + 3600000) };
+const day = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const tm = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+// an all-day DTEND is the day after; the form and Home Assistant both want the last day / the day after respectively
+const lastDay = start.allDay ? new Date(end.date.getFullYear(), end.date.getMonth(), end.date.getDate() - 1) : end.date;
+events.push({
+summary: unesc((cur.SUMMARY || {}).value || "").trim() || "(No title)",
+description: unesc((cur.DESCRIPTION || {}).value || "").trim(),
+location: unesc((cur.LOCATION || {}).value || "").trim(),
+allDay: start.allDay,
+startDate: day(start.date), endDate: day(lastDay), endDateExclusive: day(end.date),
+startTime: start.allDay ? "" : tm(start.date), endTime: start.allDay ? "" : tm(end.date),
+start: start.date,
+rrule: ((cur.RRULE || {}).value || "").trim(),
+});
+}
+cur = null;
+return;
+}
+if (depth) return;
+const m = line.match(/^([A-Za-z-]+)((?:;[^:]*)?):(.*)$/);
+if (!m) return;
+const name = m[1].toUpperCase();
+if (!cur[name]) cur[name] = { params: m[2] || "", value: m[3] };
+});
+events.sort((a, b) => a.start - b.start);
+return events;
+}
+async _importIcsFile(file) {
+let text = "";
+try { text = await file.text(); } catch (e) { text = ""; }
+const events = FamilyWeekCalendarCard._parseIcs(text);
+if (!events.length) {
+this._setAddEventError(this._t("add_event.ics_none", "No events found in that file."));
+return;
+}
+this._setAddEventError("");
+if (events.length === 1 && !events[0].rrule) this._fillAddEventFromIcs(events[0]);
+else this._showIcsImportList(events);
+}
+_fillAddEventFromIcs(ev) {
+const root = this._root;
+if (this._addEventActiveTab === "reminder") this._setAddEventTab("calendar");
+const set = (sel, v) => { const el = root.querySelector(sel); if (el) { el.value = v; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); } };
+set(".add-event-title", ev.summary.slice(0, 120));
+const allDayBtn = root.querySelector(`.add-event-allday-btn[data-value="${ev.allDay ? "on" : "off"}"]`);
+if (allDayBtn && !allDayBtn.classList.contains("active")) allDayBtn.click();
+set(".add-event-date", ev.startDate);
+set(".add-event-end-date", ev.endDate !== ev.startDate ? ev.endDate : "");
+if (!ev.allDay) { set(".add-event-start-time", ev.startTime); set(".add-event-end-time", ev.endTime); }
+set(".add-event-location", ev.location.slice(0, 120));
+set(".add-event-description", ev.description.slice(0, 255));
+this._showToast(this._t("add_event.ics_filled", "Filled in from the file - check it and tap Save."));
+}
+_showIcsImportList(events) {
+const esc = (v) => __fhEsc(String(v == null ? "" : v));
+const sel = this._root.querySelector(".add-event-calendar-select");
+const entity = sel ? sel.value : "";
+const people = this._getPeople();
+const calName = (people.find((p) => p.entity === entity) || {}).name || entity;
+const loc = this._uiLocale ? this._uiLocale() : undefined;
+const whenText = (ev) => {
+let d = ev.startDate;
+try { d = this._fmtDate(ev.start, ev.start.getFullYear() !== new Date().getFullYear() ? { weekday: "short", month: "short", day: "numeric", year: "numeric" } : { weekday: "short", month: "short", day: "numeric" }); } catch (e) { /* the date */ }
+if (ev.allDay) return d + (ev.endDate !== ev.startDate ? " - " + ev.endDate : "");
+let t = ev.startTime;
+try { t = this._fmtTimeOfDay(ev.start); } catch (e) { /* the time */ }
+return `${d}, ${t}`;
+};
+const overlay = document.createElement("div");
+overlay.className = "modal-overlay ics-import-overlay open";
+overlay.innerHTML = `<div class="modal-box ics-import-box">
+<h2>${esc(this._t("add_event.ics_title", "Import events"))}</h2>
+<div class="remind-hint">${esc(this._t("add_event.ics_to", "Adding to %calendar%. Untick any you don't want.", { calendar: calName }))}</div>
+<div class="ics-import-list">${events.map((ev, i) => `<label class="ics-import-row"><input type="checkbox" class="ics-import-check" data-i="${i}" checked /><span><b>${esc(ev.summary)}${ev.rrule ? " \u{1F501}" : ""}</b><small>${esc(whenText(ev))}${ev.location ? " · " + esc(ev.location) : ""}</small></span></label>`).join("")}</div>
+<div class="ics-import-status"></div>
+<div class="ics-import-actions"><button type="button" class="recur-scope-btn ics-import-cancel">${esc(this._t("common.cancel", "Cancel"))}</button><button type="button" class="recur-scope-btn ics-import-go"></button></div>
+</div>`;
+const status = overlay.querySelector(".ics-import-status");
+const go = overlay.querySelector(".ics-import-go");
+const count = () => overlay.querySelectorAll(".ics-import-check:checked").length;
+const label = () => { const n = count(); go.textContent = n === 1 ? this._t("add_event.ics_add_one", "Add 1 event") : this._t("add_event.ics_add_n", "Add %n% events", { n }); go.disabled = !n; };
+label();
+overlay.querySelectorAll(".ics-import-check").forEach((c) => c.addEventListener("change", label));
+const close = () => overlay.remove();
+overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
+overlay.querySelector(".ics-import-cancel").addEventListener("click", close);
+go.addEventListener("click", async () => {
+const picked = Array.from(overlay.querySelectorAll(".ics-import-check:checked")).map((c) => events[Number(c.dataset.i)]);
+if (!entity || !picked.length) return;
+go.disabled = true;
+let done = 0;
+const failed = [];
+for (const ev of picked) {
+const event = { summary: ev.summary.slice(0, 255) };
+if (ev.description) event.description = ev.description;
+if (ev.location) event.location = ev.location;
+if (ev.allDay) { event.start_date = ev.startDate; event.end_date = ev.endDateExclusive; }
+else {
+// the end's own day (an overnight event ends the next day)
+event.start_date_time = `${ev.startDate} ${ev.startTime}:00`;
+event.end_date_time = `${ev.endDate} ${ev.endTime}:00`;
+}
+if (ev.rrule) event.rrule = ev.rrule;
+try {
+await this._hass.connection.sendMessagePromise({ type: "family_hub/calendar/create_event", entity_id: entity, event });
+done++;
+} catch (err) {
+failed.push(`${ev.summary}: ${(err && err.message) || err}`);
+}
+status.textContent = this._t("add_event.ics_progress", "Added %n% of %total%...", { n: done, total: picked.length });
+}
+if (failed.length) {
+status.classList.add("is-error");
+status.textContent = this._t("add_event.ics_some_failed", "Added %n%. These didn't work: %list%", { n: done, list: failed.join("; ") });
+go.disabled = false;
+if (done) this._fetchEvents();
+return;
+}
+close();
+this._closeAddEvent();
+this._showToast(this._t("add_event.ics_done", "Added %n% events.", { n: done }));
+await this._fetchEvents();
+});
+this._root.appendChild(overlay);
 }
 _setAddEventError(message) {
 const box = this._root && this._root.querySelector(".add-event-error");
@@ -28276,7 +29262,7 @@ const rows = [];
 rows.push(`<div class="event-info-row"><div class="label">${this._t("event_info.chore", "Chore")}</div><span class="event-info-chip" style="background:${color};color:${this._textColorFor(color)}">\u{1F9F9} ${__fhEsc(detail.personName || "")}</span></div>`);
 rows.push(`<div class="event-info-row"><div class="label">${this._t("event_info.chore_due", "Due")}</div>${__fhEsc(when)}</div>`);
 if (detail.choreStars) rows.push(`<div class="event-info-row"><div class="label">${this._t("event_info.chore_stars", "Stars")}</div>\u2B50 ${detail.choreStars}</div>`);
-if (detail.description) rows.push(`<div class="event-info-row"><div class="label">${this._t("event_info.details", "Details")}</div>${__fhEsc(detail.description)}</div>`);
+if (detail.description) rows.push(`<div class="event-info-row"><div class="label">${this._t("event_info.details", "Details")}</div><div class="event-info-text">${(window.__fhText ? window.__fhText.descriptionHtml(detail.description) : __fhEsc(detail.description))}</div></div>`);
 if (detail.choreAssignedTo) {
 rows.push(`<div class="event-info-row event-info-chore-done-row"><button type="button" class="event-info-reminder-done-btn event-info-chore-done-btn">${this._t("event_info.chore_mark_done", "\u2705 Mark done")}</button><div class="event-info-chore-status remind-hint"></div></div>`);
 } else {

@@ -1359,7 +1359,8 @@ class FamilyHubActiveTimersCard extends HTMLElement {
     if (tf === "12") opts.hour12 = true;
     let time;
     try {
-      time = d.toLocaleTimeString(lang, opts);
+      // as set in their Home Assistant profile when the other Family Hub cards are loaded (__fhDates)
+      time = window.__fhDates ? window.__fhDates.time(this._hass, d) : d.toLocaleTimeString(lang, opts);
     } catch (e) {
       time = d.toLocaleTimeString();
     }
@@ -1367,7 +1368,7 @@ class FamilyHubActiveTimersCard extends HTMLElement {
     if (d.toDateString() === today.toDateString()) return time;
     let day;
     try {
-      day = d.toLocaleDateString(lang, { weekday: "short", month: "short", day: "numeric" });
+      day = window.__fhDates ? window.__fhDates.date(this._hass, d, { weekday: "short", month: "short", day: "numeric" }) : d.toLocaleDateString(lang, { weekday: "short", month: "short", day: "numeric" });
     } catch (e) {
       day = d.toDateString();
     }

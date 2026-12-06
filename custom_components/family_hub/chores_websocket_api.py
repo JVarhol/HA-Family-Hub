@@ -741,13 +741,18 @@ async def _make_is_chores_eligible(entry_data: dict[str, Any]):
 # -------------------------------------------------------------------------- Chores
 
 
-@websocket_api.websocket_command({vol.Required("type"): "family_hub/chores/list"})
+@websocket_api.websocket_command({vol.Required("type"): "family_hub/chores/list", vol.Optional("include_bin"): bool})
 @websocket_api.async_response
 async def ws_list_chores(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
-    connection.send_result(msg["id"], {"chores": list(entry_data["chores"].values())})
+    chores = list(entry_data["chores"].values())
+    # 2026.11.3.11: a chore still waiting in someone's bin (daily chores) isn't theirs yet, so only the Chores card,
+    # which shows the bins, asks for those (include_bin); the Companion, Today and the calendar don't see them
+    if not msg.get("include_bin"):
+        chores = [c for c in chores if not chore_engine.is_waiting_in_bin(c)]
+    connection.send_result(msg["id"], {"chores": chores})
 
 
 @websocket_api.websocket_command(
@@ -771,7 +776,9 @@ async def ws_chores_schedule(hass: HomeAssistant, connection: websocket_api.Acti
         end = end.replace(tzinfo=dt_util.get_default_time_zone())
     if end - start > timedelta(days=62):
         end = start + timedelta(days=62)
-    connection.send_result(msg["id"], chore_engine.project_schedule(entry_data["chores"], start, end))
+    # chores still waiting in someone's bin aren't scheduled for anyone yet (daily chores)
+    live = {k: c for k, c in entry_data["chores"].items() if not chore_engine.is_waiting_in_bin(c)}
+    connection.send_result(msg["id"], chore_engine.project_schedule(live, start, end))
 
 
 @websocket_api.websocket_command(
@@ -815,6 +822,10 @@ async def ws_chores_schedule(hass: HomeAssistant, connection: websocket_api.Acti
         vol.Optional(CHORE_KEY_ROTATION_START_INDEX): vol.Any(int, None),
         # 2026.11.1.7: "next" / "bin" / "skip" when the person is away (see presence.py)
         vol.Optional("away_mode"): vol.Any(str, None),
+        # 2026.11.3: lock their devices while it's being done (see screen_time.py)
+        vol.Optional("screen_lock"): vol.Any(dict, None),
+        vol.Optional("estimate_minutes"): vol.Any(int, None),
+        vol.Optional("in_bin"): bool,
     }
 )
 @websocket_api.async_response
@@ -901,6 +912,10 @@ async def ws_create_chore(hass: HomeAssistant, connection: websocket_api.ActiveC
         vol.Optional(CHORE_KEY_ROTATION_START_INDEX): vol.Any(int, None),
         # 2026.11.1.7: "next" / "bin" / "skip" when the person is away (see presence.py)
         vol.Optional("away_mode"): vol.Any(str, None),
+        # 2026.11.3: lock their devices while it's being done (see screen_time.py)
+        vol.Optional("screen_lock"): vol.Any(dict, None),
+        vol.Optional("estimate_minutes"): vol.Any(int, None),
+        vol.Optional("in_bin"): bool,
     }
 )
 @websocket_api.async_response
@@ -1320,6 +1335,8 @@ async def ws_get_rewards_state(hass: HomeAssistant, connection: websocket_api.Ac
         vol.Optional("alarm_audience"): str,
         # 2026.11.2: only these people can get it (empty or left out = everyone)
         vol.Optional("for_users"): [str],
+        # 2026.11.3: minutes of screen time it adds (Family Link / Family Safety, see screen_time.py)
+        vol.Optional("screen_minutes"): vol.Any(int, None),
         vol.Optional("elevation_token"): str,
     }
 )
@@ -1344,6 +1361,7 @@ async def ws_add_catalog_item(hass: HomeAssistant, connection: websocket_api.Act
             timer_minutes=msg.get("timer_minutes"),
             alarm_audience=msg.get("alarm_audience"),
             for_users=msg.get("for_users"),
+            screen_minutes=msg.get("screen_minutes"),
         )
     except reward_engine.RewardError as err:
         connection.send_error(msg["id"], err.code, str(err))
@@ -1368,6 +1386,8 @@ async def ws_add_catalog_item(hass: HomeAssistant, connection: websocket_api.Act
         vol.Optional("timer_minutes"): vol.Any(int, None),
         vol.Optional("alarm_audience"): str,
         vol.Optional("for_users"): [str],
+        # 2026.11.3: minutes of screen time it adds (Family Link / Family Safety, see screen_time.py)
+        vol.Optional("screen_minutes"): vol.Any(int, None),
     }
 )
 @websocket_api.async_response
@@ -2001,10 +2021,19 @@ async def ws_list_routines(hass: HomeAssistant, connection: websocket_api.Active
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
-    connection.send_result(
-        msg["id"],
-        {"items": list(entry_data["routines"].get("items", {}).values()), "categories": list(ROUTINE_CATEGORIES)},
-    )
+    items = list(entry_data["routines"].get("items", {}).values())
+    # 2026.11.3.5: today's medicine doses join the person's routines - only for people allowed to see their medicines
+    from . import medications  # noqa: PLC0415
+
+    meds = medications.get(hass)
+    if meds is not None:
+        try:
+            for uid in await meds.people_with_meds():
+                if await medications.can_see(hass, connection, uid):
+                    items.extend(await meds.routine_items_for(uid))
+        except Exception as err:  # noqa: BLE001 - medicines must never break the routines list
+            _LOGGER.debug("Family Hub: medicine routine items failed: %s", err)
+    connection.send_result(msg["id"], {"items": items, "categories": list(ROUTINE_CATEGORIES)})
 
 
 # Read-only, no permission gate (same as ws_list_routines/ws_list_chores - it's just a menu of suggestions, not anyone's actual data)
@@ -2218,6 +2247,24 @@ async def ws_toggle_routine_item(hass: HomeAssistant, connection: websocket_api.
     entry_data = _entry_data_or_error(hass, connection, msg["id"])
     if entry_data is None:
         return
+    from . import medications  # noqa: PLC0415
+
+    med = medications.parse_routine_id(msg["item_id"])
+    if med is not None:
+        # a medicine dose in a routine (2026.11.3.5): ticking it marks the dose taken, unticking takes that back
+        uid, key = med
+        meds = medications.get(hass)
+        if meds is None or not await medications.can_see(hass, connection, uid):
+            connection.send_error(msg["id"], "forbidden", "Only they or a grown-up can mark their medicine.")
+            return
+        try:
+            await meds.log_dose(uid, key, _actor_id(connection), undo=not msg["done"])
+        except ValueError as err:
+            connection.send_error(msg["id"], "not_found", str(err))
+            return
+        item = next((i for i in await meds.routine_items_for(uid) if i["id"] == msg["item_id"]), None)
+        connection.send_result(msg["id"], {"item": item or {"id": msg["item_id"], "done": msg["done"]}})
+        return
     existing = entry_data["routines"].get("items", {}).get(msg["item_id"])
     was_done = bool(existing.get("done")) if existing else False
     try:
@@ -2310,7 +2357,9 @@ async def ws_reorder_routine_items(hass: HomeAssistant, connection: websocket_ap
         )
         return
     try:
-        items = routine_engine.reorder_items(entry_data["routines"], msg["user_id"], msg["category"], msg["item_ids"])
+        # medicine doses (med:...) always sit in time order; only real items are reordered
+        ids = [i for i in msg["item_ids"] if not str(i).startswith("med:")]
+        items = routine_engine.reorder_items(entry_data["routines"], msg["user_id"], msg["category"], ids)
     except routine_engine.RoutineError as err:
         connection.send_error(msg["id"], err.code, str(err))
         return

@@ -54,6 +54,10 @@ from . import wishlist_links
 from . import people as people_mod
 from . import days_off as days_off_mod
 from . import companion
+from . import medications
+from . import screen_time
+from . import daily_chores
+from . import saved_lists
 from . import routine_engine
 from . import store as chores_store
 from . import chores_websocket_api as chores_ws_api
@@ -2360,6 +2364,14 @@ async def _ws_set_settings(
                 # 2026.11.1: the child's Companion settings, the same way
                 if isinstance(_prof, dict) and "companion" not in _prof and isinstance(_old, dict) and isinstance(_old.get("companion"), dict):
                     _prof["companion"] = dict(_old["companion"])
+                # 2026.11.3: their medicines and Care account, the same way
+                if isinstance(_prof, dict) and "meds" not in _prof and isinstance(_old, dict) and isinstance(_old.get("meds"), dict):
+                    _prof["meds"] = dict(_old["meds"])
+                if isinstance(_prof, dict) and "careAccount" not in _prof and isinstance(_old, dict) and "careAccount" in _old:
+                    _prof["careAccount"] = bool(_old["careAccount"])
+                # 2026.11.3: their screen time (Family Link / Family Safety), the same way
+                if isinstance(_prof, dict) and "screenTime" not in _prof and isinstance(_old, dict) and isinstance(_old.get("screenTime"), dict):
+                    _prof["screenTime"] = dict(_old["screenTime"])
         if SETTINGS_KEY_NOTIFY_PROFILES_MIGRATED not in new_settings and existing.get(SETTINGS_KEY_NOTIFY_PROFILES_MIGRATED):
             new_settings[SETTINGS_KEY_NOTIFY_PROFILES_MIGRATED] = True
         # Root cause: the exact same class of bug this handler's own docstring already describes for SETTINGS_KEY_NOTIFY_PROFILES_MIGRATED and kiosk
@@ -3265,6 +3277,8 @@ async def _ws_get_calendar_delete_support(
         vol.Required("entity_id"): str,
         vol.Required("uid"): str,
         vol.Optional("recurrence_id"): vol.Any(str, None),
+        # 2026.11.3: "THISANDFUTURE" deletes this one and every later one in the series (like editing does)
+        vol.Optional("recurrence_range"): vol.Any(str, None),
     }
 )
 @websocket_api.async_response
@@ -3292,7 +3306,11 @@ async def _ws_delete_calendar_event(
         connection.send_error(msg["id"], "not_supported", "This calendar doesn't support deleting events.")
         return
     try:
-        await entity.async_delete_event(msg["uid"], recurrence_id=msg.get("recurrence_id"))
+        rng = msg.get("recurrence_range") if msg.get("recurrence_range") == "THISANDFUTURE" and msg.get("recurrence_id") else None
+        if rng:
+            await entity.async_delete_event(msg["uid"], recurrence_id=msg.get("recurrence_id"), recurrence_range=rng)
+        else:
+            await entity.async_delete_event(msg["uid"], recurrence_id=msg.get("recurrence_id"))
     except Exception as err:  # noqa: BLE001 - surfaced to the caller as-is, nothing here to recover
         _LOGGER.warning("Family Hub: failed to delete calendar event on %s: %s", msg["entity_id"], err)
         connection.send_error(msg["id"], "unknown_error", f"Could not delete this event: {err}")
@@ -3600,6 +3618,12 @@ async def _ws_people_move_to_login(hass: HomeAssistant, connection: websocket_ap
         return
     companion_obj = entry_data.get("companion")
     extra = [companion_obj.store] if companion_obj is not None and getattr(companion_obj, "store", None) is not None else []
+    meds_obj = entry_data.get("meds")
+    if meds_obj is not None and getattr(meds_obj, "store", None) is not None:
+        extra.append(meds_obj.store)
+    screen_obj = entry_data.get("screen_time")
+    if screen_obj is not None and getattr(screen_obj, "store", None) is not None:
+        extra.append(screen_obj.store)
     await people_mod.async_move_to_user(hass, entry_data, old, new, extra_stores=extra)
     # settings: everything already says `new`; they're just not Family Hub-only any more
     settings = dict(await store.async_load() or {})
@@ -8931,6 +8955,13 @@ async def _ws_set_event_checklist(
                 connection.send_error(msg["id"], "invalid_format", '"existing" mode needs entity_id')
                 return
             checklists[key] = {"mode": "existing", "entity_id": entity_id}
+        elif mode == "saved":
+            # 2026.11.3.18: a saved list (see saved_lists.py); its ticks for this event live with the saved lists
+            list_id = str(checklist.get("list_id") or "")
+            if not list_id:
+                connection.send_error(msg["id"], "invalid_format", '"saved" mode needs list_id')
+                return
+            checklists[key] = {"mode": "saved", "list_id": list_id}
         elif mode == "custom":
             items = []
             for raw in checklist.get("items") or []:
@@ -8950,7 +8981,7 @@ async def _ws_set_event_checklist(
             else:
                 checklists.pop(key, None)
         else:
-            connection.send_error(msg["id"], "invalid_format", 'checklist.mode must be "existing" or "custom"')
+            connection.send_error(msg["id"], "invalid_format", 'checklist.mode must be "existing", "custom" or "saved"')
             return
     else:
         checklists.pop(key, None)
@@ -9569,7 +9600,7 @@ async def _poll_chore_due_reminders(
     now = now or dt_util.utcnow()
     changed = False
     for chore in chores.values():
-        if chore.get("status") != CHORE_STATUS_OPEN:
+        if chore.get("status") != CHORE_STATUS_OPEN or chore_engine.is_waiting_in_bin(chore):
             continue
         due = dt_util.parse_datetime(str(chore.get("due_date"))) if chore.get("due_date") else None
         if due is None:
@@ -10005,7 +10036,7 @@ async def _build_daily_digest_sections(
         chores = (entry_data or {}).get("chores") or {}
         pending = [
             c for c in chores.values()
-            if c.get("status") == CHORE_STATUS_OPEN and c.get("assigned_to") == user_id
+            if c.get("status") == CHORE_STATUS_OPEN and c.get("assigned_to") == user_id and not chore_engine.is_waiting_in_bin(c)
         ]
         if pending:
             built_sections.append({
@@ -11178,6 +11209,14 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     wishlist_links.register(hass)
     # 2026.11.1: Family Hub Companion - a child's bedside screen (see companion.py)
     companion.register(hass)
+    # 2026.11.3: medicines (see medications.py)
+    medications.register(hass)
+    # 2026.11.3: screen time through Google Family Link / Microsoft Family Safety (see screen_time.py)
+    screen_time.register(hass)
+    # 2026.11.3.11: daily chores - each person dealt their amount every day (see daily_chores.py)
+    daily_chores.register(hass)
+    # 2026.11.3.17: saved shopping lists (see saved_lists.py)
+    saved_lists.register(hass)
     # menu suggestions / can_edit_menu - see the design note above _encode_dish_description for which of these is genuinely backend-enforced and
     websocket_api.async_register_command(hass, _ws_get_menu_suggestions)
     websocket_api.async_register_command(hass, _ws_add_menu_suggestion)
@@ -11668,6 +11707,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await _companion.async_load()
     _wl_entry_data["companion"] = _companion
     _wl_entry_data["cancel_companion_tick"] = async_track_time_change(hass, _companion.tick, second=5)
+    # 2026.11.3: medicines - what's been taken, and the every-minute due / missed check (see medications.py)
+    _meds = medications.Medications(hass, _wl_entry_data, medications.store_for(hass, entry.entry_id))
+    await _meds.async_load()
+    _wl_entry_data["meds"] = _meds
+    _wl_entry_data["cancel_meds_tick"] = async_track_time_change(hass, _meds.tick, second=20)
+    # 2026.11.3: screen time - locks while a chore is done or until today's jobs are, extra time from rewards
+    _screen = screen_time.ScreenTime(hass, _wl_entry_data, screen_time.store_for(hass, entry.entry_id))
+    await _screen.async_load()
+    _wl_entry_data["screen_time"] = _screen
+    _wl_entry_data["cancel_screen_time_tick"] = async_track_time_change(hass, _screen.tick, second=35)
+    _wl_entry_data["screen_time_unsubs"] = screen_time.listen(hass, _screen)
+    # 2026.11.3.11: daily chores - checked every minute, dealt once a day at the deal time
+    _daily = daily_chores.DailyChores(hass, _wl_entry_data, daily_chores.store_for(hass, entry.entry_id))
+    await _daily.async_load()
+    _wl_entry_data["daily_chores"] = _daily
+    _wl_entry_data["cancel_daily_chores_tick"] = async_track_time_change(hass, _daily.tick, second=50)
+    # 2026.11.3.12: gentle nudges - a chore finished, or a button tapped on a nudge (see nudges.py)
+    from . import nudges as _nudges  # noqa: PLC0415
+
+    _wl_entry_data["nudge_unsubs"] = _nudges.listen(hass, _daily)
 
     # v1.168.74: every stored timer fires on its exact second again after a
     # restart (the sweep is only the backstop).
@@ -11757,9 +11816,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_data["cancel_settings_history"]()
     # the two native timer.* bus listeners need their own
     # unsubscribes, or they keep firing against a torn-down entry.
-    for key in ("cancel_timer_finished", "cancel_timer_cancelled", "cancel_alarm_phone_action", "cancel_wishlist_links", "cancel_wishlist_links_first", "cancel_companion_tick"):
+    for key in ("cancel_timer_finished", "cancel_timer_cancelled", "cancel_alarm_phone_action", "cancel_wishlist_links", "cancel_wishlist_links_first", "cancel_companion_tick", "cancel_meds_tick", "cancel_screen_time_tick", "cancel_daily_chores_tick"):
         if entry_data and entry_data.get(key):
             entry_data[key]()
+    for unsub in list((entry_data or {}).get("screen_time_unsubs") or []) + list((entry_data or {}).get("nudge_unsubs") or []):
+        try:
+            unsub()
+        except Exception:  # noqa: BLE001
+            pass
     # v1.168.74: per-timer exact-second schedules
     for unsub in list(((entry_data or {}).get("timer_unsubs") or {}).values()):
         try:

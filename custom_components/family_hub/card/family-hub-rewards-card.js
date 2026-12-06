@@ -790,6 +790,171 @@ setTimeout(() => { if (host.isConnected && !host.__fhAdopted) resume(host); }, 3
 };
 window.__familyHubKeepAlive = { connected: (h) => connected(h), disconnected, modalOpen, parked, snapshot, resume, track };
 })();
+// 2026.11.3: dates and times the way the signed-in person set them in their Home Assistant profile (window.__fhDates).
+// Language (or the browser's, for "system"), Time format (12 / 24 hours / language / system), Date format
+// (language / system / DMY / MDY / YMD - like Home Assistant, it reorders the numbers of a numeric date only; dates with
+// a month name follow the language) and First day of the week. Every card's date helpers go through this.
+(function () {
+if (window.__fhDates && window.__fhDates.v >= 1) return;
+const cache = new Map();
+const loc = (h) => (h && h.locale) || {};
+const language = (h) => loc(h).language || (h && h.language) || undefined;
+const hour12 = (h) => {
+const tf = loc(h).time_format;
+if (tf === "12") return true;
+if (tf === "24") return false;
+if (tf === "system") {
+try { return new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12; } catch (e) { return undefined; }
+}
+return undefined;
+};
+const fmtr = (l, o) => {
+const key = (l || "") + "|" + JSON.stringify(o);
+let f = cache.get(key);
+if (!f) {
+f = new Intl.DateTimeFormat(l, o);
+if (cache.size > 400) cache.clear();
+cache.set(key, f);
+}
+return f;
+};
+const DATE_KEYS = ["weekday", "era", "year", "month", "day", "dateStyle"];
+const TIME_KEYS = ["hour", "minute", "second", "dayPeriod", "timeStyle", "fractionalSecondDigits"];
+const ORDER = { DMY: ["day", "month", "year"], MDY: ["month", "day", "year"], YMD: ["year", "month", "day"] };
+const NUM = (v) => v === "numeric" || v === "2-digit";
+// kind: "date" (like toLocaleDateString), "time" (toLocaleTimeString) or "datetime" (toLocaleString)
+function format(h, d, opts, kind) {
+if (!(d instanceof Date)) d = new Date(d);
+if (isNaN(d.getTime())) return "";
+const o = Object.assign({}, opts || {});
+const hasDate = DATE_KEYS.some((k) => k in o);
+const hasTime = TIME_KEYS.some((k) => k in o);
+if (!hasDate && !hasTime) {
+if (kind !== "time") Object.assign(o, { year: "numeric", month: "numeric", day: "numeric" });
+if (kind !== "date") Object.assign(o, { hour: "numeric", minute: "2-digit" });
+}
+if ("hour" in o && o.hour12 === undefined && o.hourCycle === undefined) {
+const h12 = hour12(h);
+if (h12 !== undefined) o.hour12 = h12;
+}
+const df = loc(h).date_format;
+const numeric = NUM(o.month) && ("day" in o || "year" in o) && !o.dateStyle;
+let l = language(h);
+if (numeric && df === "system") l = undefined;
+let f;
+try { f = fmtr(l, o); } catch (e) { try { f = fmtr(undefined, o); } catch (e2) { return d.toLocaleString(); } }
+if (!numeric || !ORDER[df] || typeof f.formatToParts !== "function") return f.format(d);
+const parts = f.formatToParts(d);
+const idx = [];
+parts.forEach((p, i) => { if (p.type === "day" || p.type === "month" || p.type === "year") idx.push(i); });
+if (idx.length < 2) return f.format(d);
+const val = {};
+idx.forEach((i) => { val[parts[i].type] = parts[i].value; });
+const sep = parts.slice(idx[0] + 1, idx[1]).map((p) => p.value).join("") || "/";
+const mid = ORDER[df].filter((k) => k in val).map((k) => val[k]).join(sep);
+const join = (a) => a.map((p) => p.value).join("");
+return join(parts.slice(0, idx[0])) + mid + join(parts.slice(idx[idx.length - 1] + 1));
+}
+// 0 = Sunday ... 6 = Saturday; "language" follows the language's region (Sunday when that's unknown)
+function firstWeekday(h) {
+const setting = loc(h).first_weekday;
+const names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+if (setting && names.indexOf(setting) >= 0) return names.indexOf(setting);
+if (!setting) return 0;
+try {
+const lang = language(h);
+if (lang && typeof Intl !== "undefined" && Intl.Locale) {
+const l = new Intl.Locale(lang);
+const info = typeof l.getWeekInfo === "function" ? l.getWeekInfo() : l.weekInfo;
+if (info && info.firstDay) return info.firstDay % 7;
+}
+} catch (e) { /* Sunday */ }
+return 0;
+}
+window.__fhDates = {
+v: 1,
+format,
+date: (h, d, opts) => format(h, d, opts, "date"),
+time: (h, d, opts) => format(h, d, opts || { hour: "numeric", minute: "2-digit" }, "time"),
+dateTime: (h, d, opts) => format(h, d, opts, "datetime"),
+hour12,
+language,
+firstWeekday,
+};
+})();
+// 2026.11.3: event descriptions (GitHub #46). Plain text gets its web links, emails and line breaks made clickable; a description
+// that already has HTML in it (Google and Outlook calendars send some) keeps only safe formatting and safe links.
+(function () {
+if (window.__fhText && window.__fhText.v >= 1) return;
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+const LINK = /\b((?:https?:\/\/|www\.)[^\s<>"']+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi;
+const safeHref = (h) => {
+  const v = String(h || "").trim();
+  if (/^(https?:|mailto:|tel:)/i.test(v)) return v;
+  if (/^www\./i.test(v)) return "https://" + v;
+  return "";
+};
+const linkAttrs = (href) => `href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="fh-link"`;
+// one run of plain text -> escaped html with links
+const linkify = (text) => {
+  const t = String(text == null ? "" : text);
+  let out = "", last = 0, m;
+  LINK.lastIndex = 0;
+  while ((m = LINK.exec(t))) {
+    let word = m[0], tail = "";
+    // leave sentence punctuation and an unmatched closing bracket outside the link
+    while (/[.,;:!?)\]'"]$/.test(word)) {
+      const c = word.slice(-1);
+      if (c === ")" && (word.split("(").length > word.split(")").length - 1)) break;
+      tail = c + tail; word = word.slice(0, -1);
+    }
+    const href = word.includes("@") && !/^(https?:|www\.)/i.test(word) ? "mailto:" + word : safeHref(word);
+    out += esc(t.slice(last, m.index));
+    out += href ? `<a ${linkAttrs(href)}>${esc(word)}</a>` : esc(word);
+    out += esc(tail);
+    last = m.index + m[0].length;
+  }
+  return out + esc(t.slice(last));
+};
+const KEEP = new Set(["B", "STRONG", "I", "EM", "U", "BR", "P", "DIV", "SPAN", "UL", "OL", "LI", "A"]);
+const DROP = new Set(["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "NOSCRIPT", "TITLE", "HEAD", "META", "LINK", "SVG", "MATH"]);
+const walk = (node, inLink) => {
+  let out = "";
+  node.childNodes.forEach((n) => {
+    if (n.nodeType === 3) { out += inLink ? esc(n.nodeValue) : linkify(n.nodeValue); return; }
+    if (n.nodeType !== 1) return;
+    const tag = n.tagName.toUpperCase();
+    if (DROP.has(tag)) return;
+    if (tag === "BR") { out += "<br>"; return; }
+    if (tag === "A") {
+      const href = safeHref(n.getAttribute("href"));
+      const inner = walk(n, true);
+      out += href && !inLink ? `<a ${linkAttrs(href)}>${inner || esc(href)}</a>` : inner;
+      return;
+    }
+    const inner = walk(n, inLink);
+    if (!KEEP.has(tag)) { out += inner; return; }
+    const t = tag.toLowerCase();
+    out += `<${t}>${inner}</${t}>`;
+  });
+  return out;
+};
+window.__fhText = {
+  v: 1,
+  linkify,
+  // text -> safe html for a description: links clickable, line breaks kept
+  descriptionHtml(text) {
+    const t = String(text == null ? "" : text).trim();
+    if (!t) return "";
+    if (/<\/?[a-z][\s\S]*?>/i.test(t) && typeof document !== "undefined") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = t;
+      return walk(tpl.content, false).trim();
+    }
+    return linkify(t).replace(/\r\n|\r|\n/g, "<br>");
+  },
+};
+})();
 // FH-EINK END
 // FH-MODAL-SCROLL START - source: tools/modal_scroll_guard.js, copied into each card by tools/sync_modal_scroll_guard.py
 // 2026.11.1.13: the page behind a card's open popup doesn't scroll. Home Assistant's dashboard layout can make a card's
@@ -1808,6 +1973,8 @@ class FamilyHubRewardsCard extends HTMLElement {
     this._config = {
       title: (config && config.title) || "Rewards",
       fab_position: config && config.fab_position === "card" ? "card" : "dashboard",
+      // GitHub #43 - see _addButtonHidden
+      hide_add_button: config ? config.hide_add_button : undefined,
       theme_override: (config && typeof config.theme_override === "string") ? config.theme_override : "",
       // which people this card shows at all (Home Assistant user ids, picked in the card editor's "People on this card" list).
       people: Array.isArray(config && config.people) ? config.people.filter((id) => typeof id === "string" && id) : [],
@@ -1842,6 +2009,7 @@ class FamilyHubRewardsCard extends HTMLElement {
     this._ensureTranslationsLoaded();
     // Keeps the shared screensaver controller's own hass reference fresh on every update (not just the first)
     if (window.__familyHubScreenSaver) window.__familyHubScreenSaver.updateHass(hass);
+    this._applyAddButton();
     if (first) this._firstLoadPromise = this._initFirstLoad();
   }
   async _initFirstLoad() {
@@ -1920,8 +2088,8 @@ class FamilyHubRewardsCard extends HTMLElement {
       (state) => {
         this.style.setProperty("--fh-fab-offset", `${state.offsetPx}px`);
         // hideForModal is true while ANY Family Hub card on this dashboard has a full-screen modal open
-        const fab = this._root && this._root.querySelector(".add-reward-fab");
-        if (fab) fab.hidden = !!state.hideForModal;
+        this._fabModalHidden = !!state.hideForModal;
+        this._applyAddButton();
       },
       { takesSlot: !cardRelative }
     );
@@ -1962,6 +2130,7 @@ class FamilyHubRewardsCard extends HTMLElement {
   }
   disconnectedCallback() {
     if (window.__familyHubEink) window.__familyHubEink.detach(this);
+    if (this._addBtnTimer) { clearInterval(this._addBtnTimer); this._addBtnTimer = null; }
     if (window.__familyHubModalScroll) window.__familyHubModalScroll.unwatch(this);
     if (this._interval) clearInterval(this._interval);
     this._interval = null;
@@ -1981,6 +2150,45 @@ class FamilyHubRewardsCard extends HTMLElement {
     return { columns: 8, min_columns: 6, max_columns: 12, min_rows: 6 };
   }
   // while a kiosk PIN elevation is active (this._kioskElevation - a local mirror of window.__familyHubKioskSession's shared state
+  // GitHub #43: the input_boolean.rewards_fab_enabled helper (off = hidden), or hide_add_button: true, an entity id (hidden while it is "on"), a time window "08:00-17:00", or a list of these.
+  // A grown-up who logs in on the board with their PIN still gets the + button back.
+  _addButtonHidden() {
+    if (this._kioskElevation && this._kioskElevation.is_admin) return false;
+    // A helper named "Rewards Fab Enabled" (input_boolean.rewards_fab_enabled): turned off, the + button hides.
+    const sw = this._hass && this._hass.states && this._hass.states["input_boolean.rewards_fab_enabled"];
+    if (sw && String(sw.state).toLowerCase() === "off") return true;
+    const rule = this._config && this._config.hide_add_button;
+    if (rule === undefined || rule === null || rule === false || rule === "") return false;
+    const rules = Array.isArray(rule) ? rule : [rule];
+    const now = new Date();
+    const mins = now.getHours() * 60 + now.getMinutes();
+    return rules.some((r) => {
+      if (r === true) return true;
+      if (typeof r !== "string") return false;
+      const s = r.trim();
+      const m = s.match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+      if (m) {
+        const a = (+m[1]) * 60 + (+m[2]);
+        const b = (+m[3]) * 60 + (+m[4]);
+        if (a === b) return false;
+        return a < b ? (mins >= a && mins < b) : (mins >= a || mins < b);
+      }
+      if (/^[a-z_]+\.[a-z0-9_]+$/i.test(s)) {
+        const st = this._hass && this._hass.states && this._hass.states[s];
+        return !!st && ["on", "true", "home", "open"].includes(String(st.state).toLowerCase());
+      }
+      return s.toLowerCase() === "true";
+    });
+  }
+  _applyAddButton() {
+    const fab = this._root && this._root.querySelector(".add-reward-fab");
+    if (!fab) return;
+    const hide = !!this._fabModalHidden || this._addButtonHidden();
+    if (fab.hidden !== hide) fab.hidden = hide;
+    const timed = [].concat((this._config && this._config.hide_add_button) || []).some((r) => typeof r === "string" && r.includes(":") && r.includes("-"));
+    if (timed && !this._addBtnTimer) this._addBtnTimer = setInterval(() => this._applyAddButton(), 30000);
+    if (!timed && this._addBtnTimer) { clearInterval(this._addBtnTimer); this._addBtnTimer = null; }
+  }
   _isAdmin() {
     if (this._kioskElevation) return !!this._kioskElevation.is_admin;
     return !!(this._hass && this._hass.user && this._hass.user.is_admin);
@@ -2204,29 +2412,33 @@ class FamilyHubRewardsCard extends HTMLElement {
     }
     return undefined;
   }
+  // dates and times as set in the person's Home Assistant profile (language, date format, time format) - see __fhDates
   _fmtDate(d, opts) {
+    if (window.__fhDates) return window.__fhDates.date(this._hass, d, opts);
     try {
       return d.toLocaleDateString(this._uiLocale(), opts);
     } catch (e) {
       return d.toLocaleDateString(undefined, opts);
     }
   }
-  _fmtTimeOfDay(d) {
-    const opts = { hour: "numeric", minute: "2-digit" };
+  _fmtTimeOfDay(d, opts) {
+    if (window.__fhDates) return window.__fhDates.time(this._hass, d, opts);
+    const o = Object.assign({ hour: "numeric", minute: "2-digit" }, opts || {});
     const hour12 = this._uiHour12();
-    if (hour12 !== undefined) opts.hour12 = hour12;
+    if (hour12 !== undefined && o.hour12 === undefined) o.hour12 = hour12;
     try {
-      return d.toLocaleTimeString(this._uiLocale(), opts);
+      return d.toLocaleTimeString(this._uiLocale(), o);
     } catch (e) {
       return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
     }
   }
-  _fmtDateTime(d) {
-    const opts = { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" };
+  _fmtDateTime(d, opts) {
+    if (window.__fhDates) return window.__fhDates.dateTime(this._hass, d, opts);
+    const o = Object.assign({ year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }, opts || {});
     const hour12 = this._uiHour12();
-    if (hour12 !== undefined) opts.hour12 = hour12;
+    if (hour12 !== undefined && o.hour12 === undefined) o.hour12 = hour12;
     try {
-      return d.toLocaleString(this._uiLocale(), opts);
+      return d.toLocaleString(this._uiLocale(), o);
     } catch (e) {
       return d.toLocaleString();
     }
@@ -2360,6 +2572,7 @@ class FamilyHubRewardsCard extends HTMLElement {
   _onKioskElevationChanged(elevation) {
     this._kioskElevation = elevation;
     if (!this._root) return;
+    this._applyAddButton();
     this._updateKioskLoginUi();
     // Everything on the card (whose balance is "mine", which action buttons show) is derived from _myUserId/_hasPermission
     this._render();
@@ -2786,8 +2999,27 @@ class FamilyHubRewardsCard extends HTMLElement {
       // keep whatever we had
     }
     this._render();
+    this._fetchScreen();
     // The Star History modal (if open) shows redemption/bank-usage rows pulled from these same lists, filtered client-side
     if (this._root.querySelector(".star-history-modal").classList.contains("open")) this._renderStarHistoryModal();
+  }
+  // -- Screen time (2026.11.3): Google Family Link / Microsoft Family Safety through Home Assistant (see screen_time.py)
+  async _fetchScreen() {
+    if (!this._hass || !this._hass.connection) return;
+    let st = null;
+    try { st = await this._hass.connection.sendMessagePromise({ type: "family_hub/screen_time/state" }); } catch (e) { st = null; }
+    const was = JSON.stringify(this._screen || null);
+    this._screen = st || null;
+    if (JSON.stringify(this._screen) !== was) this._render();
+  }
+  _screenInstalled() {
+    return !!(this._screen && (this._screen.installed || []).length);
+  }
+  // "📱 45 min left today" for someone linked, when their profile shows it
+  _screenLeftHtml(uid) {
+    const p = this._screen && this._screen.people && this._screen.people[uid];
+    if (!p || !p.show_left || p.left == null) return "";
+    return `<div class="kid-screen">&#128241; ${this._esc(this._t("screen.left_today", "%n% min left today", { n: Math.round(p.left) }))}</div>`;
   }
   _userName(id) {
     const u = this._users.find((x) => x.id === id);
@@ -3157,7 +3389,8 @@ class FamilyHubRewardsCard extends HTMLElement {
     `;
     this._root = root;
     // A fixed round + button in the bottom-right corner, pixel-for-pixel matching family-week-calendar-card.js's own add-event-fab and
-    root.querySelector(".add-reward-fab").addEventListener("click", () => this._openCreateRewardModal());
+    this._applyAddButton();
+    root.querySelector(".add-reward-fab").addEventListener("click", () => this._addButtonHidden() ? null : this._openCreateRewardModal());
     root.querySelectorAll(".modal-overlay").forEach((ov) => {
       ov.addEventListener("click", (e) => {
         if (e.target === ov) ov.classList.remove("open");
@@ -3355,6 +3588,9 @@ class FamilyHubRewardsCard extends HTMLElement {
       ${!isEdit ? this._libraryPickerHtml("rewards") : ""}
       <div class="field"><label>${this._t("rewards.modal.title_label", "Title")}</label><input type="text" class="m-title" placeholder="${this._t("rewards.modal.title_placeholder", "Movie night")}"></div>
       ${canPrice ? `<div class="field"><label>${this._t("rewards.modal.cost_label", "Cost (stars)")}</label><input type="number" class="m-cost" min="0" placeholder="5"></div>` : ""}
+      ${canPrice && this._screenInstalled() ? `<label class="m-screen-row"><input type="checkbox" class="m-screen-on" /> &#128241; ${this._esc(this._t("screen.adds_time", "Adds screen time on their phone"))}</label>
+      <div class="field m-screen-minutes-field" hidden><label>${this._esc(this._t("screen.minutes", "Minutes"))}</label><input type="number" class="m-screen-minutes" min="1" max="480" value="30">
+      <div class="m-hint">${this._esc(this._t("screen.minutes_hint", "Added to today's screen time (Google Family Link or Microsoft Family Safety) as soon as they get it - or when a grown-up marks it done, if it needs one."))}</div></div>` : ""}
       ${
         canPrice
           ? `
@@ -3452,6 +3688,8 @@ class FamilyHubRewardsCard extends HTMLElement {
     }
     const colorInput = box.querySelector(".m-color");
     if (colorInput) colorInput.addEventListener("input", () => { colorInput.dataset.touched = "true"; });
+    const screenOn = box.querySelector(".m-screen-on");
+    if (screenOn) screenOn.addEventListener("change", () => { box.querySelector(".m-screen-minutes-field").hidden = !screenOn.checked; });
     const redeemModeSelect = box.querySelector(".m-redeem-mode");
     if (redeemModeSelect) {
       redeemModeSelect.addEventListener("change", () => {
@@ -3471,6 +3709,11 @@ class FamilyHubRewardsCard extends HTMLElement {
         box.querySelector(".m-stack-label").value = existingItem.stack_unit_label || "";
         box.querySelector(".m-requires-fulfillment").checked = !!existingItem.requires_fulfillment;
         this._setRewardForUsers(box, existingItem.for_users || []);
+        if (screenOn) {
+          screenOn.checked = Number(existingItem.screen_minutes) > 0;
+          box.querySelector(".m-screen-minutes-field").hidden = !screenOn.checked;
+          if (screenOn.checked) box.querySelector(".m-screen-minutes").value = existingItem.screen_minutes;
+        }
       }
       const iconToggle = box.querySelector(".m-icon-toggle");
       iconToggle.dataset.icon = existingItem.icon || "";
@@ -3638,6 +3881,8 @@ class FamilyHubRewardsCard extends HTMLElement {
           alarm_audience: box.querySelector(".m-alarm-audience").value,
           for_users: this._rewardForUsers(box),
         };
+        const scrOn = box.querySelector(".m-screen-on");
+        if (scrOn) payload.screen_minutes = scrOn.checked ? Math.max(1, Math.min(480, parseInt(box.querySelector(".m-screen-minutes").value, 10) || 30)) : 0;
         if (redeemMode === "banked") {
           payload.stack_unit_amount = parseFloat(box.querySelector(".m-stack-amount").value) || 1;
           payload.stack_unit_label = (box.querySelector(".m-stack-label").value || "").trim();
@@ -3659,6 +3904,8 @@ class FamilyHubRewardsCard extends HTMLElement {
           alarm_audience: box.querySelector(".m-alarm-audience").value,
           for_users: this._rewardForUsers(box),
         };
+        const scrOn = box.querySelector(".m-screen-on");
+        if (scrOn) payload.screen_minutes = scrOn.checked ? Math.max(1, Math.min(480, parseInt(box.querySelector(".m-screen-minutes").value, 10) || 30)) : 0;
         if (redeemMode === "banked") {
           payload.stack_unit_amount = parseFloat(box.querySelector(".m-stack-amount").value) || 1;
           payload.stack_unit_label = (box.querySelector(".m-stack-label").value || "").trim();
@@ -4035,6 +4282,7 @@ class FamilyHubRewardsCard extends HTMLElement {
         ${forBadge}
         ${modeBadge}
         ${timerBadge}
+        ${Number(item.screen_minutes) > 0 ? `<div class="catalog-screen">&#128241; ${this._esc(this._t("screen.plus_min", "+%n% min", { n: Number(item.screen_minutes) }))}</div>` : ""}
         ${bankDisplay}
         ${runningRow}
         <button class="claim-btn" data-id="${item.id}" data-timer="${timerMinutes}" ${affordable && !blockedByOtherTimer && !isMyRunningItem ? "" : "disabled"} ${blockedByOtherTimer ? `title="${this._t("rewards.catalog.blocked_by_other_timer_title", "You've already got &quot;%title%&quot; running", { title: this._esc(myRewardTimer.title || this._t("rewards.catalog.generic_reward", "a reward")) })}"` : ""}>${isMyRunningItem ? this._t("rewards.catalog.running_btn", "Running") : claimLabel}</button>
@@ -4169,7 +4417,7 @@ class FamilyHubRewardsCard extends HTMLElement {
     if (days <= 0) return this._t("rewards.kid.today", "today");
     if (days === 1) return this._t("rewards.kid.yesterday", "yesterday");
     if (days < 7) {
-      try { return d.toLocaleDateString(this._uiLocale(), { weekday: "short" }); } catch (e) { /* fall through */ }
+      try { return this._fmtDate(d, { weekday: "short" }); } catch (e) { /* fall through */ }
     }
     return this._fmtDate(d);
   }
@@ -4273,6 +4521,7 @@ class FamilyHubRewardsCard extends HTMLElement {
           ${this._kidAvatarHtml(uid, "kid-big")}
           <div class="kid-nm">${this._esc(this._userName(uid))}</div>
           <div class="kid-count">&#11088; ${bal}<small>${this._esc(this._t("rewards.kid.to_spend", "stars to spend"))}</small></div>
+          ${this._screenLeftHtml(uid)}
           ${goalHtml}
           ${this._goalsInRewardsEnabled() ? this._kidGoalsHtml(uid, color) : ""}
           ${waitHtml}
@@ -4479,6 +4728,10 @@ class FamilyHubRewardsCard extends HTMLElement {
       ha-card.kid-mode .title { font-size: 24px; }
       .has-pic { color: transparent !important; }
       .kid-body { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
+      .kid-screen { font-size: 15px; font-weight: 700; padding: 4px 12px; border-radius: 999px; background: rgba(0, 0, 0, 0.06); }
+      .catalog-screen { font-size: 12px; font-weight: 700; color: var(--fc-text-secondary); }
+      .m-screen-row { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; font-weight: 600; }
+      .m-screen-minutes-field[hidden] { display: none; }
       .kid-jar { flex: 0 1 300px; min-width: 240px; border-radius: 24px; padding: 18px 16px; display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center;
         background: linear-gradient(180deg, color-mix(in srgb, var(--kid-c) 32%, var(--fc-bg)), color-mix(in srgb, var(--kid-c) 12%, var(--fc-bg))); }
       .kid-big { width: 96px; height: 96px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 44px; font-weight: 800; color: #fff; border: 5px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.14); background-size: cover; background-position: center; }

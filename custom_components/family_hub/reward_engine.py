@@ -197,6 +197,7 @@ def add_catalog_item(
     timer_minutes: Any = None,
     alarm_audience: Any = None,
     for_users: Any = None,
+    screen_minutes: Any = None,
 ) -> dict[str, Any]:
     """adds four optional fields on top of the original title/cost/ icon/color"""
     title = str(title or "").strip()
@@ -231,6 +232,8 @@ def add_catalog_item(
         REWARD_KEY_ALARM_AUDIENCE: timer_engine.normalize_alarm_audience(alarm_audience),
         # only these people can get it (empty = everyone)
         "for_users": _for_users(for_users),
+        # 2026.11.3: minutes of screen time it adds on their Family Link / Family Safety devices (0 = none)
+        "screen_minutes": _screen_minutes(screen_minutes),
     }
     rewards.setdefault("catalog", []).append(item)
     return item
@@ -281,7 +284,16 @@ def update_catalog_item(rewards: dict[str, Any], item_id: str, **fields: Any) ->
         item["stack_unit_label"] = str(fields["stack_unit_label"] or "").strip()
     if "for_users" in fields:
         item["for_users"] = _for_users(fields["for_users"])
+    if "screen_minutes" in fields:
+        item["screen_minutes"] = _screen_minutes(fields["screen_minutes"])
     return item
+
+
+def _screen_minutes(raw: Any) -> int:
+    try:
+        return max(0, min(480, int(float(raw or 0))))
+    except (TypeError, ValueError):
+        return 0
 
 
 def delete_catalog_item(rewards: dict[str, Any], item_id: str) -> None:
@@ -334,6 +346,8 @@ def fire_reward_event(hass: Any, rewards: dict[str, Any], event: str, record: di
     minutes = item.get("timer_minutes")
     if minutes:
         payload["timer_minutes"] = minutes
+    if item.get("screen_minutes"):
+        payload["screen_minutes"] = item["screen_minutes"]
     if record.get("granted"):
         payload["reason"] = record.get("grant_reason") or ""
     try:

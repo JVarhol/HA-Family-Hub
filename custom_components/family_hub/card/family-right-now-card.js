@@ -790,6 +790,171 @@ setTimeout(() => { if (host.isConnected && !host.__fhAdopted) resume(host); }, 3
 };
 window.__familyHubKeepAlive = { connected: (h) => connected(h), disconnected, modalOpen, parked, snapshot, resume, track };
 })();
+// 2026.11.3: dates and times the way the signed-in person set them in their Home Assistant profile (window.__fhDates).
+// Language (or the browser's, for "system"), Time format (12 / 24 hours / language / system), Date format
+// (language / system / DMY / MDY / YMD - like Home Assistant, it reorders the numbers of a numeric date only; dates with
+// a month name follow the language) and First day of the week. Every card's date helpers go through this.
+(function () {
+if (window.__fhDates && window.__fhDates.v >= 1) return;
+const cache = new Map();
+const loc = (h) => (h && h.locale) || {};
+const language = (h) => loc(h).language || (h && h.language) || undefined;
+const hour12 = (h) => {
+const tf = loc(h).time_format;
+if (tf === "12") return true;
+if (tf === "24") return false;
+if (tf === "system") {
+try { return new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12; } catch (e) { return undefined; }
+}
+return undefined;
+};
+const fmtr = (l, o) => {
+const key = (l || "") + "|" + JSON.stringify(o);
+let f = cache.get(key);
+if (!f) {
+f = new Intl.DateTimeFormat(l, o);
+if (cache.size > 400) cache.clear();
+cache.set(key, f);
+}
+return f;
+};
+const DATE_KEYS = ["weekday", "era", "year", "month", "day", "dateStyle"];
+const TIME_KEYS = ["hour", "minute", "second", "dayPeriod", "timeStyle", "fractionalSecondDigits"];
+const ORDER = { DMY: ["day", "month", "year"], MDY: ["month", "day", "year"], YMD: ["year", "month", "day"] };
+const NUM = (v) => v === "numeric" || v === "2-digit";
+// kind: "date" (like toLocaleDateString), "time" (toLocaleTimeString) or "datetime" (toLocaleString)
+function format(h, d, opts, kind) {
+if (!(d instanceof Date)) d = new Date(d);
+if (isNaN(d.getTime())) return "";
+const o = Object.assign({}, opts || {});
+const hasDate = DATE_KEYS.some((k) => k in o);
+const hasTime = TIME_KEYS.some((k) => k in o);
+if (!hasDate && !hasTime) {
+if (kind !== "time") Object.assign(o, { year: "numeric", month: "numeric", day: "numeric" });
+if (kind !== "date") Object.assign(o, { hour: "numeric", minute: "2-digit" });
+}
+if ("hour" in o && o.hour12 === undefined && o.hourCycle === undefined) {
+const h12 = hour12(h);
+if (h12 !== undefined) o.hour12 = h12;
+}
+const df = loc(h).date_format;
+const numeric = NUM(o.month) && ("day" in o || "year" in o) && !o.dateStyle;
+let l = language(h);
+if (numeric && df === "system") l = undefined;
+let f;
+try { f = fmtr(l, o); } catch (e) { try { f = fmtr(undefined, o); } catch (e2) { return d.toLocaleString(); } }
+if (!numeric || !ORDER[df] || typeof f.formatToParts !== "function") return f.format(d);
+const parts = f.formatToParts(d);
+const idx = [];
+parts.forEach((p, i) => { if (p.type === "day" || p.type === "month" || p.type === "year") idx.push(i); });
+if (idx.length < 2) return f.format(d);
+const val = {};
+idx.forEach((i) => { val[parts[i].type] = parts[i].value; });
+const sep = parts.slice(idx[0] + 1, idx[1]).map((p) => p.value).join("") || "/";
+const mid = ORDER[df].filter((k) => k in val).map((k) => val[k]).join(sep);
+const join = (a) => a.map((p) => p.value).join("");
+return join(parts.slice(0, idx[0])) + mid + join(parts.slice(idx[idx.length - 1] + 1));
+}
+// 0 = Sunday ... 6 = Saturday; "language" follows the language's region (Sunday when that's unknown)
+function firstWeekday(h) {
+const setting = loc(h).first_weekday;
+const names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+if (setting && names.indexOf(setting) >= 0) return names.indexOf(setting);
+if (!setting) return 0;
+try {
+const lang = language(h);
+if (lang && typeof Intl !== "undefined" && Intl.Locale) {
+const l = new Intl.Locale(lang);
+const info = typeof l.getWeekInfo === "function" ? l.getWeekInfo() : l.weekInfo;
+if (info && info.firstDay) return info.firstDay % 7;
+}
+} catch (e) { /* Sunday */ }
+return 0;
+}
+window.__fhDates = {
+v: 1,
+format,
+date: (h, d, opts) => format(h, d, opts, "date"),
+time: (h, d, opts) => format(h, d, opts || { hour: "numeric", minute: "2-digit" }, "time"),
+dateTime: (h, d, opts) => format(h, d, opts, "datetime"),
+hour12,
+language,
+firstWeekday,
+};
+})();
+// 2026.11.3: event descriptions (GitHub #46). Plain text gets its web links, emails and line breaks made clickable; a description
+// that already has HTML in it (Google and Outlook calendars send some) keeps only safe formatting and safe links.
+(function () {
+if (window.__fhText && window.__fhText.v >= 1) return;
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+const LINK = /\b((?:https?:\/\/|www\.)[^\s<>"']+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi;
+const safeHref = (h) => {
+  const v = String(h || "").trim();
+  if (/^(https?:|mailto:|tel:)/i.test(v)) return v;
+  if (/^www\./i.test(v)) return "https://" + v;
+  return "";
+};
+const linkAttrs = (href) => `href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="fh-link"`;
+// one run of plain text -> escaped html with links
+const linkify = (text) => {
+  const t = String(text == null ? "" : text);
+  let out = "", last = 0, m;
+  LINK.lastIndex = 0;
+  while ((m = LINK.exec(t))) {
+    let word = m[0], tail = "";
+    // leave sentence punctuation and an unmatched closing bracket outside the link
+    while (/[.,;:!?)\]'"]$/.test(word)) {
+      const c = word.slice(-1);
+      if (c === ")" && (word.split("(").length > word.split(")").length - 1)) break;
+      tail = c + tail; word = word.slice(0, -1);
+    }
+    const href = word.includes("@") && !/^(https?:|www\.)/i.test(word) ? "mailto:" + word : safeHref(word);
+    out += esc(t.slice(last, m.index));
+    out += href ? `<a ${linkAttrs(href)}>${esc(word)}</a>` : esc(word);
+    out += esc(tail);
+    last = m.index + m[0].length;
+  }
+  return out + esc(t.slice(last));
+};
+const KEEP = new Set(["B", "STRONG", "I", "EM", "U", "BR", "P", "DIV", "SPAN", "UL", "OL", "LI", "A"]);
+const DROP = new Set(["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "NOSCRIPT", "TITLE", "HEAD", "META", "LINK", "SVG", "MATH"]);
+const walk = (node, inLink) => {
+  let out = "";
+  node.childNodes.forEach((n) => {
+    if (n.nodeType === 3) { out += inLink ? esc(n.nodeValue) : linkify(n.nodeValue); return; }
+    if (n.nodeType !== 1) return;
+    const tag = n.tagName.toUpperCase();
+    if (DROP.has(tag)) return;
+    if (tag === "BR") { out += "<br>"; return; }
+    if (tag === "A") {
+      const href = safeHref(n.getAttribute("href"));
+      const inner = walk(n, true);
+      out += href && !inLink ? `<a ${linkAttrs(href)}>${inner || esc(href)}</a>` : inner;
+      return;
+    }
+    const inner = walk(n, inLink);
+    if (!KEEP.has(tag)) { out += inner; return; }
+    const t = tag.toLowerCase();
+    out += `<${t}>${inner}</${t}>`;
+  });
+  return out;
+};
+window.__fhText = {
+  v: 1,
+  linkify,
+  // text -> safe html for a description: links clickable, line breaks kept
+  descriptionHtml(text) {
+    const t = String(text == null ? "" : text).trim();
+    if (!t) return "";
+    if (/<\/?[a-z][\s\S]*?>/i.test(t) && typeof document !== "undefined") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = t;
+      return walk(tpl.content, false).trim();
+    }
+    return linkify(t).replace(/\r\n|\r|\n/g, "<br>");
+  },
+};
+})();
 // FH-EINK END
 // Holiday themes, shared by every Family Hub card: a holiday background can switch the theme
 // while it's showing. The backend works out the dates (family_hub/holiday_themes/get); this
@@ -1198,29 +1363,33 @@ class FamilyRightNowCard extends HTMLElement {
     }
     return undefined;
   }
+  // dates and times as set in the person's Home Assistant profile (language, date format, time format) - see __fhDates
   _fmtDate(d, opts) {
+    if (window.__fhDates) return window.__fhDates.date(this._hass, d, opts);
     try {
       return d.toLocaleDateString(this._uiLocale(), opts);
     } catch (e) {
       return d.toLocaleDateString(undefined, opts);
     }
   }
-  _fmtTimeOfDay(d) {
-    const opts = { hour: "numeric", minute: "2-digit" };
+  _fmtTimeOfDay(d, opts) {
+    if (window.__fhDates) return window.__fhDates.time(this._hass, d, opts);
+    const o = Object.assign({ hour: "numeric", minute: "2-digit" }, opts || {});
     const hour12 = this._uiHour12();
-    if (hour12 !== undefined) opts.hour12 = hour12;
+    if (hour12 !== undefined && o.hour12 === undefined) o.hour12 = hour12;
     try {
-      return d.toLocaleTimeString(this._uiLocale(), opts);
+      return d.toLocaleTimeString(this._uiLocale(), o);
     } catch (e) {
       return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
     }
   }
-  _fmtDateTime(d) {
-    const opts = { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" };
+  _fmtDateTime(d, opts) {
+    if (window.__fhDates) return window.__fhDates.dateTime(this._hass, d, opts);
+    const o = Object.assign({ year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }, opts || {});
     const hour12 = this._uiHour12();
-    if (hour12 !== undefined) opts.hour12 = hour12;
+    if (hour12 !== undefined && o.hour12 === undefined) o.hour12 = hour12;
     try {
-      return d.toLocaleString(this._uiLocale(), opts);
+      return d.toLocaleString(this._uiLocale(), o);
     } catch (e) {
       return d.toLocaleString();
     }
@@ -1265,7 +1434,9 @@ class FamilyRightNowCard extends HTMLElement {
       this._dataInterval = setInterval(() => {
         this._fetchSettings();
         this._refreshAll();
+        this._fetchScreen();
       }, 60 * 1000);
+      this._fetchScreen();
     }
     if (!this._tickInterval) {
       // A separate 1-second tick keeps the clock, the "Free"/"until" progress bars
@@ -1501,6 +1672,21 @@ class FamilyRightNowCard extends HTMLElement {
     return Object.keys(profiles).some((uid) => profiles[uid] && profiles[uid].primaryCalendar === entity && profiles[uid].isChildAccount);
   }
   // "No school" for a child / "No work" for a grown-up, today (or "... tomorrow"), from Family Hub's day-off entities
+  // 2026.11.3: screen time left (Google Family Link / Microsoft Family Safety, see screen_time.py), when their profile shows it
+  async _fetchScreen() {
+    if (!this._hass || !this._hass.connection) return;
+    try { this._screen = await this._hass.connection.sendMessagePromise({ type: "family_hub/screen_time/state" }); } catch (e) { this._screen = null; }
+  }
+  _screenPillHtml(entity) {
+    const people = (this._screen && this._screen.people) || {};
+    const profiles = this._getSettings().userProfiles || {};
+    const uid = Object.keys(profiles).find((u) => profiles[u] && profiles[u].primaryCalendar === entity);
+    const p = uid && people[uid];
+    if (!p) return "";
+    if (p.locked_by_family_hub) return `<span class="sensor-pill screen-pill locked" title="${this._t("right_now.screen_locked_title", "Family Hub locked their phone till the job's done")}">\u{1F512} ${this._t("right_now.screen_locked", "Locked")}</span>`;
+    if (!p.show_left || p.left == null) return "";
+    return `<span class="sensor-pill screen-pill" title="${this._t("right_now.screen_title", "Screen time left today")}">\u{1F4F1} ${this._t("right_now.screen_left", "%n% min", { n: Math.round(p.left) })}</span>`;
+  }
   _dayOffPillHtml(entity) {
     const states = (this._hass && this._hass.states) || {};
     const kind = this._isChildCalendar(entity) ? "school" : "work";
@@ -2098,8 +2284,8 @@ class FamilyRightNowCard extends HTMLElement {
     if (days <= 0) return "";
     if (days === 1) return this._t("right_now.tomorrow", "Tomorrow");
     try {
-      if (days < 7) return b.toLocaleDateString(this._uiLocale(), { weekday: "short" });
-      return b.toLocaleDateString(this._uiLocale(), { weekday: "short", month: "short", day: "numeric" });
+      if (days < 7) return this._fmtDate(b, { weekday: "short" });
+      return this._fmtDate(b, { weekday: "short", month: "short", day: "numeric" });
     } catch (e) {
       return b.toDateString();
     }
@@ -2623,6 +2809,7 @@ ha-card.embedded {
     <div class="person-name">${displayName}</div>
     ${presenceHtml}
     ${this._dayOffPillHtml(person.entity)}
+    ${this._screenPillHtml(person.entity)}
     ${sensorsHtml}
   </div>
   ${currentHtml}

@@ -234,7 +234,8 @@ class FamilyHubPersonChoresTodoListEntity(_ChoresListBase):
         return self._user_id
 
     def _includes(self, chore: dict[str, Any]) -> bool:
-        return chore.get("assigned_to") == self._user_id
+        # a chore still waiting in their bin (daily chores, 2026.11.3.11) isn't on their list until it's dealt
+        return chore.get("assigned_to") == self._user_id and not (chore.get("in_bin") and not chore.get("dealt_on") and chore.get("status") == "open")
 
     def _status(self, chore: dict[str, Any]):
         if chore.get("status") in (CHORE_STATUS_APPROVED, CHORE_STATUS_PENDING_VERIFICATION):
