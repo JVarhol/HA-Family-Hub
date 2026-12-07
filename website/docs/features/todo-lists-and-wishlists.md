@@ -12,6 +12,66 @@ The **To-Do Lists card** (`family-hub-todo-card`) is a separate, optional card: 
 
 Each list you add shows up as its own column: shopping lists, reminders lists, project lists, whatever `todo.*` entities you have. Pick which ones show (and in what order) from the card's **+** button → **List(s)** tab (no YAML editing needed after the card is placed). See [To-Do Lists card](/docs/cards/todo-lists). The board layout is adjustable too: stack 1 to 4 rows of columns, and optionally turn on "Fit to screen" so everything scales to fit without scrolling.
 
+## Descriptions
+
+An item's description shows under its name, smaller and greyed out, so a wall panel shows "Milk · 2 x 1 l" without opening each item (2026.12.1+). Links in it can be tapped. Long descriptions stop after two lines; tap the item for the whole thing.
+
+The **+** button's **Add Item** tab has **Description (optional)** for lists that can hold one (Bring!, Local To-do, Google Tasks, CalDAV and others; it's hidden for lists that can't). On a Bring! list it becomes the item's specification, so the name stays "Milk" and Bring!'s own matching and icons keep working.
+
+To show names only, turn on **Hide item descriptions** in the card's settings (`hide_descriptions: true`).
+
+![A Bring! list with Milch 2 x 1 l, Äpfel 1 kg, Braeburn and Butter 250 g](/img/screenshots/todo-descriptions.webp)
+
+## How many (- / + buttons) {#how-many}
+
+On shopping lists each item has **−** and **+** buttons with the amount between them (2026.12.1+). Tap to change how many. The amount is kept the same way you'd type it: in the name ("Milk x3") if the item already has an x in its name or the list has no descriptions, otherwise as a number in the description. Back to 1 removes it. An item with a real note keeps the note and gets the x in its name.
+
+**Shopping** is a list type. On the card's **List(s)** tab, every list has a type: **Shopping**, **Wish list**, **Event** or **Other**. Set it once and it's that type on every screen, with a tag on the list (SHOPPING, WISH LIST, EVENT). It works for lists other integrations make too: mark a Bring! or OurGroceries list as Shopping and it gets − / +, saved lists and prices. A list you haven't set is guessed: `todo.shopping_list`, or "shopping" or "groceries" in its name. Event lists come first (with 📅) when you attach an existing list to a calendar event. One card can still pick its own shopping lists with `shopping_lists`. To hide the − / + buttons, use `quantity_buttons: false`.
+
+![One card with all five kinds of list: a shopping list, an ordinary list, an event list, a wish list and a Grocy list](/img/screenshots/todo-list-types.webp)
+
+### Picking lists
+
+The **List(s)** tab has a search box for all your lists, and groups you can open: **Shopping lists**, **Wish lists**, **Event lists**, **Other lists**, **Grocy lists** and **All lists**. Each shows how many of its lists are on this card. Tick a list to put it on the card, and change its type right there.
+
+Grocy lists get − and + too. They change Grocy's own amount and keep its unit, so "Chicken breast (2 lb)" becomes "(3 lb)".
+
+![The List(s) tab: a search box, then Shopping lists, Wish lists, Event lists, Other lists, Grocy lists and All lists, each list with its type](/img/screenshots/todo-lists-tab.webp)
+
+## Saved lists
+
+Saved lists are the lists you buy again and again: "Weekly basics", "Taco night", "Costco run". They're kept by Family Hub, so there's nothing to set up, and everyone in the house shares them. Tap **⋯** in the header of a shopping list or Grocy list (2026.12.1+):
+
+- **📋 Saved lists** opens them. For each one:
+  - **Add to (your list)** puts its items on the list. Anything already on the list is skipped. On a Grocy list, "Milk x2" is added as Milk with an amount of 2.
+  - **Open & tick off** lets you shop straight from the saved list without changing your shopping list. The ticks are shared live, so two people in the store see each other's ticks. **Untick all** starts it fresh.
+  - **Edit** changes the name and items (one per line, "Milk x2" for two), or deletes it. ▲ ▼ change the order.
+- **💾 Save as a list** saves what's on the list now as a new saved list.
+![The ⋯ menu on a shopping list: Saved lists, Save as a list, Clear ticked and Clear list](/img/screenshots/todo-shop-menu.webp)
+
+![Saved lists: the list of saved lists, shopping from Taco night with 3 of 6 ticked, editing Weekly basics, and Clear list asking first](/img/screenshots/todo-saved-lists.webp)
+
+- **Clear ticked** removes everything ticked off. **🧹 Clear list** empties the list. Both ask first.
+
+A saved list can also show under calendar events, like a baseball bag list under every game. See [Saved lists on events](/docs/features/reminders-and-countdown).
+
+To hide the ⋯ menu on a card, use `saved_lists: false`.
+
+## Woolworths prices
+
+If you're in Australia and have the **Woolworths prices** integration (`woolies`, installed separately in `custom_components/woolies`), the To-Do Lists card uses it on your shopping lists (2026.12.1+):
+
+![A shopping list with a price on each item, a Special in red, Sam picking a product for the eggs, and About at Woolworths $21.10](/img/screenshots/todo-woolies.webp)
+
+- **A price on each item**, times how many: "Milk x2" in the name, or just a number in the description ("6" bananas). Specials get 🔥.
+- **About at Woolworths** under the list adds it up, with how many were priced, not found and on special.
+- **Tap a price** to search Woolworths and tap the product you buy. It's remembered for that item on every screen, and its picture shows next to the item (tap it to open it on Woolworths). The item keeps its own name, so Bring! and other lists aren't affected. **Forget my choice** goes back to the best match.
+- **🔒 Sam**: while someone is picking a product for an item, nobody else can.
+
+![Picking a product for Milk: four Woolworths milks with their prices and price per litre](/img/screenshots/todo-woolies-pick.webp)
+
+Prices show on `todo.shopping_list` and on any list with "shopping" or "groceries" in its name. To pick the lists yourself, set **Woolworths prices on these lists** in the card's settings (`woolies_lists`), or turn it off with `woolies: false`. Prices are asked again every half hour. If Woolworths doesn't answer, the list just shows no prices and keeps working.
+
 ## Drag and drop
 
 Items can be dragged within a column to reorder them, or dragged onto a different column to move them to that list entirely; both update the real `todo.*` entity immediately (no separate save step). This works across however many rows your board layout uses.
@@ -129,4 +189,5 @@ This works well for a child's list: put the things they're saving up for on thei
 When a Grocy instance is connected (Settings → Devices & Services → Family Hub → Configure → Grocy), the same board can also show Grocy's own shopping list(s) as columns alongside your ordinary `todo.*` lists, picked the same way, from the **+** button → List(s). These are read and written directly against Grocy, not mirrored into a `todo.*` entity.
 
 - **Put Away**: checking off a Grocy shopping-list item offers a Put Away action that fuzzy-matches it against your actual Grocy products (the same matching approach used elsewhere in Family Hub for recipe ingredients), so a shopping-list row that was never explicitly linked to a product can still be added to your stock correctly.
+- A Grocy item's **note** shows under its name, like a description (2026.12.1.1+). **Hide item descriptions** hides these too.
 - Dragging items between a Grocy list and a regular `todo.*` list works the same as dragging between any two columns on the board.

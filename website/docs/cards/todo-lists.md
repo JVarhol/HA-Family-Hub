@@ -28,6 +28,12 @@ fab_position: dashboard  # or "card"
 | `include_grocy_shopping_lists` | `false` | **Also show Grocy shopping list(s)**. Which Grocy lists is picked in the **+** button → **List(s)** tab. |
 | `kid_view` | `false` | **Kid-friendly wish lists**: wish lists show as big pictures with hearts, and no prices or claims. See [Kid-Friendly Views](/docs/features/kid-friendly-views). |
 | `hide_prices` | `false` | **Hide prices on wish lists**: no prices on this card's wish lists. See [Hiding prices](/docs/features/todo-lists-and-wishlists#hiding-prices). |
+| `hide_descriptions` | `false` | **Hide item descriptions**: items show only their name, not the description under it. See [Descriptions](/docs/features/todo-lists-and-wishlists#descriptions). |
+| `shopping_lists` | auto | **Shopping lists**: which lists get the - / + buttons (and Woolworths prices). Default: `todo.shopping_list` and lists named shopping or groceries. |
+| `quantity_buttons` | `true` | **- / + buttons for how many** on shopping lists. See [How many](/docs/features/todo-lists-and-wishlists#how-many). |
+| `saved_lists` | `true` | **Saved lists and clear buttons** under shopping and Grocy lists. See [Saved lists](/docs/features/todo-lists-and-wishlists#saved-lists). |
+| `woolies_lists` | shopping lists | **Woolworths prices on these lists** (needs the `woolies` integration). See [Woolworths prices](/docs/features/todo-lists-and-wishlists#woolworths-prices). |
+| `woolies` | `true` | `false` turns Woolworths prices off on this card. |
 | `fab_position` | `dashboard` | **+ button position**. See [All Cards](/docs/card-configuration#the--button-position). |
 | `theme_override` | device theme | Pin this card to one theme. |
 

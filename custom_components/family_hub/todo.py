@@ -148,7 +148,7 @@ class _ChoresListBase(TodoListEntity):
     @property
     def todo_items(self) -> Optional[list[TodoItem]]:
         chores = self._entry_data.get("chores") or {}
-        return [self._item(chore) for chore in chores.values() if self._includes(chore)]
+        return [self._item(chore) for chore in chores.values() if self._includes(chore) and chore.get("status") not in ("scheduled", "expired")]
 
     async def _save(self) -> None:
         await self._entry_data["chores_store"].async_save(self._entry_data["chores"])
@@ -170,6 +170,9 @@ class _ChoresListBase(TodoListEntity):
         await self._save()
 
     async def async_update_todo_item(self, item: TodoItem) -> None:
+        from .chores_websocket_api import async_update_chore_schedule
+
+        await async_update_chore_schedule(self.hass, self._entry_data)
         chores = self._entry_data["chores"]
         chore = chores.get(item.uid) if item.uid else None
         if chore is None:
@@ -189,9 +192,11 @@ class _ChoresListBase(TodoListEntity):
             except chore_engine.ChoreError as err:
                 _LOGGER.debug("Family Hub: couldn't complete chore %s from to-do item: %s", item.uid, err)
             else:
-                if completed.get("status") == CHORE_STATUS_APPROVED:
-                    # Auto-approved on completion (chore_skips_verification) - stars were disbursed into self._entry_data["rewards"] in memory; persist that too
-                    await self._entry_data["rewards_store"].async_save(self._entry_data["rewards"])
+                # Completion can charge a late penalty before manual approval.
+                await self._entry_data["rewards_store"].async_save(self._entry_data["rewards"])
+                from .store import backup_rewards
+
+                await backup_rewards(self.hass, self._entry_data["rewards"])
         await self._save()
 
     async def async_delete_todo_items(self, uids: list[str]) -> None:

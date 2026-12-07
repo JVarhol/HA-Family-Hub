@@ -30,11 +30,12 @@ fab_position: dashboard    # or "card"
 | `people` | `[]` (everyone) | **People on this card**: Home Assistant user IDs, `me` (whoever is signed in) and `chore_bin` (the Chore Bin column). If none of the listed people exist any more, the card shows everyone instead of going blank (except with `me`, which never shows everyone). |
 | `layout` | `columns` | `columns` shows everyone side by side. `single` (**One column at a time**) suits phones: swipe left or right, or tap the arrows beside the name, to move between people. Dots show where you are. |
 | `show_stars` | `true` | **Show star balance next to names** in each column header. |
-| `show_waiting_to_recur` | `true` | **Show Waiting to Recur**: the pill and column for approved recurring chores waiting for their next date. |
+| `show_waiting_to_recur` | `true` | **Show Waiting to Recur**: the pill and column for future chores and approved/expired recurring chores waiting for their next date. |
 | `allow_star_requests` | `true` | **Show "Ask for stars"**: the tab in the **+** button's pop-up for asking for stars for something that isn't on the chart. People who can't create chores still get the **+** button for this. |
 | `kid_view` | `false` | **Kid-friendly view**: big picture tiles for each child, with their stars, streak, this week and the reward they're saving for. With `layout: single` it shows one child at a time. See [Kid-Friendly Views](/docs/features/kid-friendly-views). |
 | `kid_view_grownups` | `false` | In the kid-friendly view, grown-ups get a big column like the children instead of the small Grown-ups list. |
 | `fab_position` | `dashboard` | **+ button position**. See [All Cards](/docs/card-configuration#the--button-position). |
+| `hide_add_button` | none | Hide the **+** button (or just turn off the `input_boolean.chores_fab_enabled` helper): `true`, a helper that hides it while it's on, a time window like `"08:00-17:00"`, or a list. See [All Cards](/docs/card-configuration#hiding-the--button-on-chores-and-rewards). |
 | `theme_override` | device theme | Pin this card to one theme. |
 
 ## Example cards
@@ -72,6 +73,7 @@ The visual editor lists people by name, so you don't need to look up IDs.
 ![The 📅 Schedule view on the Chores card](/img/screenshots/chores-schedule-week.webp)
 
 - **📅 Schedule**: swaps the board for an overview of when every chore is due, **This week**, **Next week** or a **Month**, with repeating chores shown ahead. See [Chore schedule](/docs/features/chores-rewards-goals-routines#chore-schedule). Each screen remembers it.
+- **🧺 Daily chores** (grown-ups): how many chores (or minutes of chores) each person is dealt every day, from their own bin and the Chore Bin. Each person's column shows their bin under their chores. See [Daily chores](/docs/features/chores-rewards-goals-routines#daily-chores).
 - **Rewards column**: a button in the header shows or hides a Rewards column with everyone's balances and the catalog, right on the chore board. This one is shared by the whole household.
 - **Drag an open chore** onto someone else's column (or the Chore Bin) to reassign it, if you can assign chores. Routine items are reordered by dragging them in the **+** button's Routine tab.
 - **🔒 Login** (on a shared kiosk): pick your name and enter your Kiosk PIN to use the board as yourself: claim a chore from the Chore Bin, mark your own chores done, or approve others' if you have that permission. It logs out after 45 seconds of no taps. An admin turns this on per person under Settings → Users → **Kiosk PIN login**.

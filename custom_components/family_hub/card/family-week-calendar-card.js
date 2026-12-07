@@ -963,9 +963,12 @@ window.__fhText = {
    Widgets are placed by anchor (one of 9 spots on the screen) and size (S/M/L/XL), not by a box in percent, so the same
    layout works on a landscape TV, a portrait tablet or a square frame: sizes scale with the screen's shorter side and
    widgets in the same spot stack. Clock, weather, next-up, entity, camera and text are drawn here, straight on the
-   picture; any Lovelace card still works as a "card" widget. */
+   picture; any Lovelace card still works as a "card" widget.
+   Version 5 (2026.12.2.1): a widget can instead have its own box - { x, y, w, h } in percent of the screen - for
+   "Full screen" (0, 0, 100, 100) or any custom size and place. Cards and cameras fill their box; the others sit in
+   the middle of it and shrink to fit. Older copies of the engine ignore the box and use the widget's anchor. */
 (function () {
-const ENGINE_VERSION = 4;
+const ENGINE_VERSION = 5;
 if (window.FamilyHubScreensaver && window.FamilyHubScreensaver.version >= ENGINE_VERSION) return;
 
 const ANCHORS = ["tl", "tc", "tr", "ml", "mc", "mr", "bl", "bc", "br"];
@@ -977,7 +980,8 @@ const newId = () => `sw-${Date.now().toString(36)}${Math.random().toString(36).s
 const isDate = (d) => d && typeof d.getTime === "function" && !isNaN(d.getTime());
 
 // -- the stored shape -------------------------------------------------------------------------------------------
-// { id, kind, anchor, size, color ("auto" | "light" | "dark"), config: { type: "fh-<kind>", ...options }, transparent }
+// { id, kind, anchor, size, color ("auto" | "light" | "dark"), config: { type: "fh-<kind>", ...options }, transparent,
+//   box? { x, y, w, h } (percent of the screen; when there, it decides the place and size instead of anchor) }
 // config.type stays a non-empty string so older card versions that require one keep the widget instead of dropping it.
 function legacyKind(cfg) {
   const t = cfg && cfg.type;
@@ -1023,8 +1027,23 @@ function normalizeWidget(w) {
     color: color === "light" || color === "dark" ? color : "auto",
     config,
     transparent: !!w.transparent,
+    ...(normalizeBox(w.box) ? { box: normalizeBox(w.box) } : {}),
   };
 }
+// A custom box: whole-ish percentages, at least 5% each way, and always on the screen
+function normalizeBox(b) {
+  if (!b || typeof b !== "object") return null;
+  const num = (v) => (Number.isFinite(+v) ? +v : NaN);
+  let w = num(b.w), h = num(b.h), x = num(b.x), y = num(b.y);
+  if ([w, h, x, y].some((v) => isNaN(v))) return null;
+  const r = (v) => Math.round(v * 2) / 2;
+  w = r(Math.min(100, Math.max(5, w)));
+  h = r(Math.min(100, Math.max(5, h)));
+  x = r(Math.min(100 - w, Math.max(0, x)));
+  y = r(Math.min(100 - h, Math.max(0, y)));
+  return { x, y, w, h };
+}
+const isFullBox = (b) => !!b && b.x === 0 && b.y === 0 && b.w === 100 && b.h === 100;
 function normalizeWidgets(list) {
   return (Array.isArray(list) ? list : []).map(normalizeWidget).filter(Boolean);
 }
@@ -1220,6 +1239,16 @@ const CSS = `
 .fh-ss-card { width: calc(var(--u) * 40 * var(--k)); pointer-events: auto; }
 .fh-ss-card.transparent { --ha-card-background: transparent; --card-background-color: transparent; --ha-card-box-shadow: none; --ha-card-border-width: 0; }
 .fh-ss-zone .fh-ss-w { animation: fhSsIn 1.2s ease both; }
+.fh-ss-free { position: absolute; inset: 0; }
+.fh-ss-box { position: absolute; display: flex; align-items: center; justify-content: center; text-align: center; }
+.fh-ss-box > .fh-ss-w { animation: fhSsIn 1.2s ease both; transform-origin: 50% 50%; }
+.fh-ss-box > .fh-ss-k-card, .fh-ss-box > .fh-ss-k-camera { width: 100%; height: 100%; transform: none !important; }
+.fh-ss-box .fh-ss-card { width: 100%; height: 100%; overflow: hidden; }
+.fh-ss-box .fh-ss-card > * { height: 100%; }
+.fh-ss-box .fh-ss-camera { width: 100%; height: 100%; aspect-ratio: auto; }
+.fh-ss-box.full .fh-ss-camera { border-radius: 0; }
+.fh-ss-box.full .fh-ss-card { pointer-events: none; } /* a full screen card would otherwise catch every tap, and the screen could never wake */
+.fh-ss-layer.preview .fh-ss-box { outline: 1px dashed rgba(255,255,255,0.55); outline-offset: -1px; }
 @keyframes fhSsIn { from { opacity: 0; transform: translateY(calc(var(--u) * 1.2)); } to { opacity: 1; transform: none; } }
 .fh-ss-layer.preview .fh-ss-w { pointer-events: auto; cursor: grab; outline: 1px dashed transparent; outline-offset: calc(var(--u) * 0.8); border-radius: 4px; }
 .fh-ss-layer.preview .fh-ss-w:hover, .fh-ss-layer.preview .fh-ss-w.selected { outline-color: rgba(255,255,255,0.85); }
@@ -1240,7 +1269,7 @@ class Layer {
     this.parent = parent;
     this.el = document.createElement("div");
     this.el.className = "fh-ss-layer" + (this.opts.preview ? " preview" : "");
-    this.el.innerHTML = `<style>${CSS}</style><div class="fh-ss-veil"></div><div class="fh-ss-scrim"></div><div class="fh-ss-drift">${ANCHORS.map((a) => `<div class="fh-ss-zone z-${a}" data-zone="${a}"></div>`).join("")}</div>`;
+    this.el.innerHTML = `<style>${CSS}</style><div class="fh-ss-veil"></div><div class="fh-ss-scrim"></div><div class="fh-ss-drift"><div class="fh-ss-free"></div>${ANCHORS.map((a) => `<div class="fh-ss-zone z-${a}" data-zone="${a}"></div>`).join("")}</div>`;
     this._applyStill();
     parent.appendChild(this.el);
     this.zones = {};
@@ -1290,9 +1319,19 @@ class Layer {
       item.w = w;
       item.el.className = `fh-ss-w fh-ss-k-${w.kind}` + (item.extraClass || "");
       item.el.style.setProperty("--k", SIZES[w.size]);
-      const zone = this.zones[w.anchor];
-      if (item.el.parentNode !== zone) zone.appendChild(item.el);
-      zone.appendChild(item.el); // keeps list order inside the zone
+      if (w.box) {
+        // its own box: a wrapper placed in percent of the screen
+        if (!item.boxEl) { item.boxEl = document.createElement("div"); item.boxEl.dataset.box = w.id; }
+        item.boxEl.className = "fh-ss-box" + (isFullBox(w.box) ? " full" : "");
+        Object.assign(item.boxEl.style, { left: `${w.box.x}%`, top: `${w.box.y}%`, width: `${w.box.w}%`, height: `${w.box.h}%` });
+        if (item.el.parentNode !== item.boxEl) item.boxEl.appendChild(item.el);
+        this.el.querySelector(".fh-ss-free").appendChild(item.boxEl); // keeps list order (later ones on top)
+      } else {
+        if (item.boxEl) { item.boxEl.remove(); item.boxEl = null; }
+        const zone = this.zones[w.anchor];
+        if (item.el.parentNode !== zone) zone.appendChild(item.el);
+        zone.appendChild(item.el); // keeps list order inside the zone
+      }
       this._refresh(item, hass);
     });
     Object.keys(this.items).forEach((id) => { if (!seen[id]) { this._destroyItem(this.items[id]); delete this.items[id]; } });
@@ -1568,6 +1607,7 @@ class Layer {
     if (item.state.timer) clearInterval(item.state.timer);
     if (item.state.unsub && typeof item.state.unsub.then === "function") item.state.unsub.then((u) => { if (typeof u === "function") u(); }).catch(() => {});
     if (item.el.parentNode) item.el.parentNode.removeChild(item.el);
+    if (item.boxEl) { item.boxEl.remove(); item.boxEl = null; }
   }
   // Spots on the same row (or column) that would run into each other shrink together until they fit - so a big clock in
   // the bottom left and Next up in the bottom right still work on a narrow portrait screen.
@@ -1612,6 +1652,16 @@ class Layer {
       apply();
     }
     void lr;
+    // widgets in their own box shrink (never grow) to fit it; cards and cameras just fill it
+    Object.keys(this.items).forEach((id) => {
+      const item = this.items[id];
+      if (!item.boxEl || ["card", "camera"].includes(item.w.kind)) return;
+      // the "scale" property, not transform, so the fade-in animation (which uses transform) doesn't undo it
+      item.el.style.scale = "";
+      const bw = item.boxEl.clientWidth, bh = item.boxEl.clientHeight;
+      const k = Math.min(1, (bw * 0.94) / Math.max(1, item.el.offsetWidth), (bh * 0.94) / Math.max(1, item.el.offsetHeight));
+      if (k < 0.999) item.el.style.scale = Math.max(0.2, k).toFixed(3);
+    });
   }
   // -- every second while showing
   tick() {
@@ -1646,14 +1696,14 @@ class Layer {
     d.style.transform = `translate(${r().toFixed(1)}px, ${r().toFixed(1)}px)`;
   }
   // -- light or dark text, per spot, from the picture behind it; and the soft shade that keeps it readable
-  _zoneIsDark(anchor) {
+  _zoneIsDark(anchor, boxEl) {
     const media = this.ctx.getBackground ? this.ctx.getBackground() : null;
     if (!media) return null;
     try {
       const nw = media.videoWidth || media.naturalWidth || 0, nh = media.videoHeight || media.naturalHeight || 0;
       const W = this.el.clientWidth, H = this.el.clientHeight;
       if (!nw || !nh || !W || !H) return null;
-      const zr = this.zones[anchor].getBoundingClientRect(), lr = this.el.getBoundingClientRect();
+      const zr = (boxEl || this.zones[anchor]).getBoundingClientRect(), lr = this.el.getBoundingClientRect();
       if (!zr.width || !zr.height) return null;
       const scale = Math.max(W / nw, H / nh); // object-fit: cover
       const ox = (W - nw * scale) / 2, oy = (H - nh * scale) / 2;
@@ -1673,8 +1723,8 @@ class Layer {
     const used = {};
     Object.keys(this.items).forEach((id) => {
       const item = this.items[id];
-      const a = item.w.anchor;
-      if (!(a in used)) used[a] = this._zoneIsDark(a);
+      const a = item.boxEl ? `box:${id}` : item.w.anchor;
+      if (!(a in used)) used[a] = item.boxEl ? this._zoneIsDark(null, item.boxEl) : this._zoneIsDark(a);
       const dark = item.w.color === "dark" || (item.w.color === "auto" && used[a] === false);
       item.el.classList.toggle("c-dark", dark);
       item.dark = dark;
@@ -1682,7 +1732,7 @@ class Layer {
     const POS = { tl: "0% 0%", tc: "50% 0%", tr: "100% 0%", ml: "0% 50%", mc: "50% 50%", mr: "100% 50%", bl: "0% 100%", bc: "50% 100%", br: "100% 100%" };
     const layers = [];
     if (o.scrim) {
-      Object.keys(used).forEach((a) => {
+      Object.keys(used).filter((a) => !a.startsWith("box:")).forEach((a) => {
         const anyLight = Object.keys(this.items).some((id) => this.items[id].w.anchor === a && !this.items[id].dark);
         const anyDark = Object.keys(this.items).some((id) => this.items[id].w.anchor === a && this.items[id].dark);
         const shade = anyLight ? "rgba(0,0,0,0.34)" : anyDark ? "rgba(255,255,255,0.28)" : "";
@@ -1814,6 +1864,11 @@ function anchorName(t, a) {
     bl: t("ss.pos_bl", "Bottom left"), bc: t("ss.pos_bc", "Bottom"), br: t("ss.pos_br", "Bottom right"),
   }[a] || a;
 }
+// Where a widget is, in words: one of the 9 spots, "Full screen", or its custom box
+function placeName(t, w) {
+  if (w.box) return isFullBox(w.box) ? t("ss.place_full", "Full screen") : `${t("ss.place_custom", "Custom")} ${Math.round(w.box.w)}×${Math.round(w.box.h)}%`;
+  return anchorName(t, w.anchor);
+}
 class Editor {
   constructor(host, opts) {
     this.host = host;
@@ -1879,6 +1934,7 @@ class Editor {
   _startDrag(e, item, frame, drops) {
     e.preventDefault();
     const sx = e.clientX, sy = e.clientY;
+    if (item.w.box) return this._startBoxDrag(e, item, frame);
     let moved = false, target = null;
     const rect = frame.getBoundingClientRect();
     const zoneAt = (x, y) => {
@@ -1918,6 +1974,35 @@ class Editor {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   }
+  // A widget with its own box moves freely: drag it, and it stays where it's dropped (in percent of the screen)
+  _startBoxDrag(e, item, frame) {
+    const sx = e.clientX, sy = e.clientY;
+    const rect = frame.getBoundingClientRect();
+    const start = Object.assign({}, item.w.box);
+    let moved = false, box = start;
+    const onMove = (ev) => {
+      if (!moved && Math.hypot(ev.clientX - sx, ev.clientY - sy) < 6) return;
+      moved = true;
+      box = normalizeBox(Object.assign({}, start, { x: start.x + ((ev.clientX - sx) / rect.width) * 100, y: start.y + ((ev.clientY - sy) / rect.height) * 100 }));
+      if (item.boxEl) Object.assign(item.boxEl.style, { left: `${box.x}%`, top: `${box.y}%` });
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const w = this.widgets.find((x) => x.id === item.w.id);
+      const draft = this.draft && this.draft.id === item.w.id ? this.draft : null;
+      if (!w && !draft) return;
+      this.selected = item.w.id;
+      if (moved) {
+        if (w) w.box = box;
+        if (draft) draft.box = box;
+        if (w) this._changed();
+        if (this.mode === "form") { this._renderPreview(); this._renderBody(); } else this.render();
+      } else if (w) this._openForm(w.id);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
   _renderBody() {
     const body = this.root.querySelector(".fh-sse-body");
     if (this.mode === "gallery") return this._renderGallery(body);
@@ -1927,7 +2012,7 @@ class Editor {
     const sizes = { s: "S", m: "M", l: "L", xl: "XL" };
     body.innerHTML = `
 <div class="fh-sse-list">${this.widgets.map((w, i) => `<div class="fh-sse-row${w.id === this.selected ? " selected" : ""}" data-id="${esc(w.id)}">
-<span>${KIND_ICON[w.kind] || "•"}</span><span class="lbl">${esc(widgetLabel(w, hass, t))}</span><span class="meta">${esc(anchorName(t, w.anchor))} · ${sizes[w.size]}</span>
+<span>${KIND_ICON[w.kind] || "•"}</span><span class="lbl">${esc(widgetLabel(w, hass, t))}</span><span class="meta">${esc(placeName(t, w))} · ${sizes[w.size]}</span>
 <button type="button" data-act="up" title="${esc(t("ss.move_up", "Move up"))}"${i === 0 ? " disabled" : ""}>▲</button>
 <button type="button" data-act="edit" title="${esc(t("ss.edit", "Edit"))}">✎</button>
 <button type="button" data-act="del" title="${esc(t("ss.remove", "Remove"))}">✕</button></div>`).join("") || `<div class="fh-sse-hint">${esc(t("ss.no_widgets", "No widgets yet. A clock in the bottom left is a good start."))}</div>`}</div>
@@ -2029,12 +2114,18 @@ class Editor {
         + `<label class="fh-sse-check"><input type="checkbox" data-transparent${d.transparent ? " checked" : ""}> <span>${esc(t("ss.card_transparent", "No card background"))}</span></label>`;
     }
     const sizes = [["s", t("ss.size_s", "Small")], ["m", t("ss.size_m", "Medium")], ["l", t("ss.size_l", "Large")], ["xl", t("ss.size_xl", "Extra large")]];
+    const placeMode = !d.box ? "spot" : isFullBox(d.box) ? "full" : "custom";
+    const boxNow = d.box || { x: 25, y: 25, w: 50, h: 50 };
     const colors = [["auto", t("ss.color_auto", "Automatic")], ["light", t("ss.color_light", "Light")], ["dark", t("ss.color_dark", "Dark")]];
     body.innerHTML = `<div class="fh-sse-form">
 <h4>${KIND_ICON[d.kind]} ${esc(kindName(t, d.kind))}</h4>
 ${fields}
 <div class="fh-sse-inline">
-<div class="fh-sse-f" style="flex:0 0 auto"><label>${esc(t("ss.position", "Where"))}</label><div class="fh-sse-grid">${ANCHORS.map((a) => `<button type="button" data-anchor="${a}" class="${d.anchor === a ? "on" : ""}" title="${esc(anchorName(t, a))}"></button>`).join("")}</div></div>
+<div class="fh-sse-f" style="flex:0 0 auto"><label>${esc(t("ss.position", "Where"))}</label>
+<div class="fh-sse-seg" style="margin-bottom:6px">${[["spot", t("ss.place_spot", "A spot")], ["full", t("ss.place_full", "Full screen")], ["custom", t("ss.place_custom", "Custom")]].map(([v, n]) => `<button type="button" class="fh-sse-chip${placeMode === v ? " on" : ""}" data-place="${v}">${esc(n)}</button>`).join("")}</div>
+<div class="fh-sse-grid" data-spot-grid style="${placeMode === "spot" ? "" : "display:none"}">${ANCHORS.map((a) => `<button type="button" data-anchor="${a}" class="${d.anchor === a ? "on" : ""}" title="${esc(anchorName(t, a))}"></button>`).join("")}</div>
+<div data-box-fields style="${placeMode === "custom" ? "" : "display:none"}"><div class="fh-sse-inline">${[["x", t("ss.box_left", "From left %")], ["y", t("ss.box_top", "From top %")], ["w", t("ss.box_width", "Width %")], ["h", t("ss.box_height", "Height %")]].map(([k, n]) => `<div class="fh-sse-f" style="min-width:70px"><label>${esc(n)}</label><input type="number" min="0" max="100" step="1" data-box="${k}" value="${esc(boxNow[k])}"></div>`).join("")}</div>
+<div class="fh-sse-hint">${esc(t("ss.box_hint", "Drag it in the preview to move it. Cards and cameras fill the box; the others sit in the middle and shrink to fit."))}</div></div></div>
 <div class="fh-sse-f"><label>${esc(t("ss.size", "Size"))}</label><div class="fh-sse-seg">${sizes.map(([v, n]) => `<button type="button" class="fh-sse-chip${d.size === v ? " on" : ""}" data-size="${v}">${esc(n)}</button>`).join("")}</div>
 <label style="margin-top:8px">${esc(t("ss.text_color", "Text color"))}</label><div class="fh-sse-seg">${colors.map(([v, n]) => `<button type="button" class="fh-sse-chip${d.color === v ? " on" : ""}" data-color="${v}">${esc(n)}</button>`).join("")}</div>
 <div class="fh-sse-hint">${esc(t("ss.color_hint", "Automatic picks light or dark text from the picture behind it."))}</div></div>
@@ -2047,6 +2138,22 @@ ${fields}
       const list = this.widgets.filter((w) => w.id !== d.id).concat([this._readForm(body, true)].filter(Boolean));
       if (this.layer) { this.layer.update({ widgets: d.isNew ? list : this.widgets.map((w) => (w.id === d.id ? this._readForm(body, true) || w : w)) }); this.layer.show(); }
     };
+    body.querySelectorAll("[data-place]").forEach((b) => b.addEventListener("click", () => {
+      const v = b.dataset.place;
+      if (v === "spot") delete d.box;
+      else if (v === "full") d.box = { x: 0, y: 0, w: 100, h: 100 };
+      else d.box = d.box && !isFullBox(d.box) ? d.box : { x: 25, y: 25, w: 50, h: 50 };
+      body.querySelectorAll("[data-place]").forEach((x) => x.classList.toggle("on", x === b));
+      body.querySelector("[data-spot-grid]").style.display = v === "spot" ? "" : "none";
+      body.querySelector("[data-box-fields]").style.display = v === "custom" ? "" : "none";
+      if (d.box) body.querySelectorAll("[data-box]").forEach((inp) => { inp.value = d.box[inp.dataset.box]; });
+      preview();
+    }));
+    body.querySelectorAll("[data-box]").forEach((inp) => inp.addEventListener("change", () => {
+      d.box = normalizeBox(Object.assign({}, d.box || {}, { [inp.dataset.box]: inp.value })) || d.box;
+      if (d.box) body.querySelectorAll("[data-box]").forEach((x) => { x.value = d.box[x.dataset.box]; });
+      preview();
+    }));
     body.querySelectorAll("[data-anchor]").forEach((b) => b.addEventListener("click", () => { d.anchor = b.dataset.anchor; body.querySelectorAll("[data-anchor]").forEach((x) => x.classList.toggle("on", x === b)); preview(); }));
     body.querySelectorAll("[data-size]").forEach((b) => b.addEventListener("click", () => { d.size = b.dataset.size; body.querySelectorAll("[data-size]").forEach((x) => x.classList.toggle("on", x === b)); preview(); }));
     body.querySelectorAll("[data-color]").forEach((b) => b.addEventListener("click", () => { d.color = b.dataset.color; body.querySelectorAll("[data-color]").forEach((x) => x.classList.toggle("on", x === b)); preview(); }));
@@ -2086,7 +2193,7 @@ ${fields}
       if (!c.card || typeof c.card !== "object" || !c.card.type) return fail(t("ss.card_json_type", "The card needs a \"type\", like a dashboard card."));
     }
     if (["weather", "clockweather", "entity", "camera"].includes(d.kind) && !c.entity) return fail(t("ss.entity_required", "Pick an entity first."));
-    return normalizeWidget({ id: d.id, kind: d.kind, anchor: d.anchor, size: d.size, color: d.color, config: c, transparent });
+    return normalizeWidget({ id: d.id, kind: d.kind, anchor: d.anchor, size: d.size, color: d.color, config: c, transparent, box: d.box });
   }
   destroy() { if (this.layer) this.layer.destroy(); this.host.innerHTML = ""; }
 }
@@ -2094,7 +2201,7 @@ ${fields}
 window.FamilyHubScreensaver = {
   version: ENGINE_VERSION,
   ANCHORS, SIZES, KINDS,
-  normalizeWidget, normalizeWidgets, normalizeOptions, defaultConfig, widgetLabel,
+  normalizeWidget, normalizeWidgets, normalizeBox, normalizeOptions, defaultConfig, widgetLabel,
   createLayer: (parent, opts) => new Layer(parent, opts),
   createEditor: (host, opts) => new Editor(host, opts),
 };
@@ -5220,6 +5327,9 @@ backdrop-filter: blur(var(--fc-glass-blur, 0px));
    a week" shortcuts row, since there's no nav bar left to reach its own
    toggle from once this is on. */
 :host([hide-top-bar]) .week-nav, :host([hide-top-bar]) .week-shortcuts { display: none; }
+:host([meals-only]) .view-select-wrap, :host([meals-only]) .legend, :host([meals-only]) .fh-right-now-mount, :host([meals-only]) .countdown-line,
+:host([meals-only]) .add-fab-calendar, :host([meals-only]) .add-fab-reminder, :host([meals-only]) .daily-digest-menu-item,
+:host([meals-only]) .privacy-mode-menu-item { display: none !important; }
 /* 2026.11.1.15: E-ink screen (this device). Plain black on white with real outlines, no shadows, see-through panels or
    motion (each redraw makes e-ink flash), today inverted so it reads from across the room, meals in dashed outlines.
    Black & white and six-ink panels show each person as a strip down the left of their events (a pattern, or a real ink:
@@ -6528,6 +6638,29 @@ comes later in paint order. */
 .notify-profile-companion .cmp-status.is-error { color: #c0392b; }
 .notify-profile-meds .med-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 6px; }
 .notify-profile-screen > .remind-hint { margin-bottom: 10px; }
+.notify-profile-nudges > .remind-hint:first-child, .notify-profile-share > .remind-hint:first-child { margin-bottom: 10px; }
+.notify-profile-nudges .ndg-until-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.notify-profile-nudges .ndg-until { width: auto; }
+.notify-profile-nudges .ndg-house { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; text-transform: none; margin: 0; }
+.notify-profile-nudges .ndg-house input { width: auto; }
+.notify-profile-nudges .ndg-via-label { margin-top: 12px; }
+.ndg-status, .shr-status { font-size: 13px; font-weight: 700; color: #16a34a; min-height: 18px; margin-top: 6px; }
+.notify-profile-share .shr-warn { color: var(--fc-accent3, #b42318); }
+.notify-profile-share .shr-list { display: flex; flex-direction: column; gap: 10px; margin: 8px 0; }
+.notify-profile-share .shr-item { border: 1px solid var(--fc-border); border-radius: 12px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.notify-profile-share .shr-item.off { opacity: .6; }
+.notify-profile-share .shr-head, .notify-profile-share .shr-link, .notify-profile-share .shr-add { display: flex; gap: 8px; align-items: center; }
+.notify-profile-share .shr-head .shr-name, .notify-profile-share .shr-link .shr-url, .notify-profile-share .shr-add .shr-new-name { flex: 1; min-width: 0; }
+.notify-profile-share .shr-on, .notify-profile-share .shr-opts label { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; text-transform: none; margin: 0; white-space: nowrap; }
+.notify-profile-share .shr-on input, .notify-profile-share .shr-opts input[type=checkbox] { width: auto; }
+.notify-profile-share .shr-opts { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.notify-profile-share .shr-opts select { width: auto; }
+.notify-profile-share .shr-url { font-size: 12px; color: var(--fc-text-secondary); }
+.notify-profile-share .shr-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.notify-profile-share .shr-actions .size-btn, .notify-profile-share .shr-link .size-btn, .notify-profile-share .shr-add .size-btn { flex: 0 0 auto; font-size: 12px; padding: 0 12px; min-height: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center; text-decoration: none; box-sizing: border-box; }
+.notify-profile-share .shr-add .size-btn { height: 40px; min-height: 40px; font-size: 13px; }
+.notify-profile-share .shr-opts select { min-height: 34px; border-radius: 10px; border: 2px solid var(--fc-border); background: var(--fc-card); color: var(--fc-text); font: inherit; font-size: 13px; font-weight: 600; padding: 0 8px; }
+.notify-profile-share .shr-del.confirm { background: #b42318; color: #fff; border-color: #b42318; }
 .notify-profile-companion .cmp-presets { margin: 6px 0; }
 .notify-profile-companion .cmp-guides { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 4px 0 2px 22px; }
 .notify-profile-companion .cmp-guide { border: 1px solid var(--fc-border); border-radius: 10px; padding: 8px; margin: 6px 0; display: flex; flex-direction: column; gap: 6px; }
@@ -7420,6 +7553,8 @@ const url = __fhMapUrl(text, provider);
 if (!url) return esc(text);
 return '<a class="' + (cls || "fh-map-link") + '" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">&#128205;&nbsp;<span class="fh-map-text">' + esc(text) + "</span></a>";
 }
+// 2026.12.1.2: Share my day (share_day.py) is built but switched off - true here and ENABLED there turns it on
+const FH_SHARE_DAY = false;
 class FamilyWeekCalendarCard extends HTMLElement {
 // No general getConfigElement/getConfigForm here on purpose - a graphical editor covering the full config was tried (v33) but reverted
 static getConfigElement() {
@@ -7457,7 +7592,17 @@ fabPosition: config.fab_position === "card" ? "card" : "dashboard",
 hideFab: config.hide_fab === true,
 // Hides the top nav bar (.week-nav: Settings/Week-Month-Day switch/Edit Meals/nav arrows/week label/Suggestions/Recipe Box/More) AND the
 hideTopBar: config.hide_top_bar === true,
+// 2026.12.2.1: the Meals card (family-hub-meals-card.js) is this card locked to the Meals view - the same grid, menu editor,
+// Edit mode drag, Recipe Box, Suggestions, Templates, Grocy and + button, with the calendar-only parts hidden
+mealsOnly: config.meals_only === true,
 };
+if (this._config.mealsOnly) {
+this.setAttribute("meals-only", "");
+if (!this.__fhMealsLock) {
+this.__fhMealsLock = true;
+Object.defineProperty(this, "_viewMode", { configurable: true, get: () => "meals", set: () => {} });
+}
+} else this.removeAttribute("meals-only");
 // Re-apply the [fab-position]/[hide-fab]/[hide-top-bar] host attributes immediately on every setConfig - not just on first load
 if (this._config.hideFab) this.setAttribute("hide-fab", "");
 else this.removeAttribute("hide-fab");
@@ -10167,10 +10312,6 @@ preventDuplicateEvents: false,
 // shown as ONE event rendered as a multi-person collage (all their colors), instead of a single
 // pill in the first person's column. Requires/works together with preventDuplicateEvents.
 mergeSharedEvents: false,
-// When on, an event that's the exact same name at the same time on several people's calendars is
-// shown as ONE event rendered as a multi-person collage (all their colors), instead of a single
-// pill in the first person's column. Requires/works together with preventDuplicateEvents.
-mergeSharedEvents: false,
 eventCategories: [],
 bottomPadding: 0,
 theme: this._defaultTheme(),
@@ -10184,6 +10325,8 @@ moreMenu: { order: [], hidden: [], custom: [] },
 screenSaver: {
 sourceType: "video",
 videoUrl: "",
+// 2026.12.2.1: "iframe" source - any web page (an Immich or Google Photos shared album, a dashboard, a clock site)
+iframeUrl: "",
 cameraEntity: "",
 idleSeconds: 180,
 usersEnabled: {},
@@ -10900,8 +11043,10 @@ const theme = { colors, fonts };
 const useGlobalTheme = typeof parsed.useGlobalTheme === "boolean" ? parsed.useGlobalTheme : defaults.useGlobalTheme;
 const globalThemeId = typeof parsed.globalThemeId === "string" ? parsed.globalThemeId : defaults.globalThemeId;
 const parsedScreenSaver = parsed.screenSaver && typeof parsed.screenSaver === "object" ? parsed.screenSaver : {};
-const screenSaverSourceType = parsedScreenSaver.sourceType === "camera" ? "camera" : "video";
+const screenSaverSourceType = ["camera", "iframe"].includes(parsedScreenSaver.sourceType) ? parsedScreenSaver.sourceType : "video";
 const screenSaverVideoUrl = typeof parsedScreenSaver.videoUrl === "string" ? parsedScreenSaver.videoUrl.trim() : defaults.screenSaver.videoUrl;
+// only a web (http/https) link or a path on this Home Assistant - never javascript: or data: in a frame
+const screenSaverIframeUrl = typeof parsedScreenSaver.iframeUrl === "string" && /^(https?:\/\/|\/)/i.test(parsedScreenSaver.iframeUrl.trim()) ? parsedScreenSaver.iframeUrl.trim() : "";
 const screenSaverCameraEntity = typeof parsedScreenSaver.cameraEntity === "string" ? parsedScreenSaver.cameraEntity.trim() : defaults.screenSaver.cameraEntity;
 let screenSaverIdleSeconds = Number.isFinite(parsedScreenSaver.idleSeconds) ? Math.round(parsedScreenSaver.idleSeconds) : parseInt(parsedScreenSaver.idleSeconds, 10);
 if (!Number.isFinite(screenSaverIdleSeconds)) screenSaverIdleSeconds = defaults.screenSaver.idleSeconds;
@@ -10922,6 +11067,7 @@ typeof parsedScreenSaver.returnDashboardPath === "string"
 const screenSaver = {
 sourceType: screenSaverSourceType,
 videoUrl: screenSaverVideoUrl,
+iframeUrl: screenSaverIframeUrl,
 cameraEntity: screenSaverCameraEntity,
 idleSeconds: screenSaverIdleSeconds,
 usersEnabled: screenSaverUsersEnabled,
@@ -15842,14 +15988,6 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 </div>
 <div class="remind-hint" data-i18n="settings.merge_shared_events_hint">With Prevent duplicate events on, an event with exactly the same name at the same time on several people's calendars shows once, in everyone's colors, instead of only in the first person's column. Off by default.</div>
 </div>
-<div class="field admin-only-setting">
-<label data-i18n="settings.merge_shared_events_label">Merge shared events into one</label>
-<div class="size-btn-row">
-<button type="button" class="size-btn merge-shared-events-btn" data-value="off" data-i18n="common.off">Off</button>
-<button type="button" class="size-btn merge-shared-events-btn" data-value="on" data-i18n="common.on">On</button>
-</div>
-<div class="remind-hint" data-i18n="settings.merge_shared_events_hint">With “Prevent duplicate events” on, an event that's the exact same name at the same time on several people's calendars is shown once as a single event rendered as a multi-person collage (everyone's colors) instead of only in the first person's column. Off by default.</div>
-</div>
 <div class="field">
 <label data-i18n="settings.name_pills_label">Name pills — this device only</label>
 <div class="size-btn-row">
@@ -16163,7 +16301,13 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 <div class="size-btn-row">
 <button type="button" class="size-btn screensaver-source-type-btn" data-value="video" data-i18n="settings.video">Video</button>
 <button type="button" class="size-btn screensaver-source-type-btn" data-value="camera" data-i18n="settings.camera">Camera</button>
+<button type="button" class="size-btn screensaver-source-type-btn" data-value="iframe" data-i18n="settings.screensaver_web_page">Web page</button>
 </div>
+</div>
+<div class="field screensaver-iframe-field">
+<label data-i18n="settings.screensaver_web_page_label">Web page link</label>
+<input type="url" class="screensaver-iframe-url-input" placeholder="https://photos.example.com/share/..." />
+<div class="remind-hint" data-i18n="settings.screensaver_web_page_hint">Shows this page full screen, for example an Immich or Google Photos shared album's slideshow. A touch anywhere still wakes the screen, so the page itself can't be tapped. Some sites don't allow being shown inside another page; those stay blank.</div>
 </div>
 <div class="field screensaver-video-field">
 <label data-i18n="settings.video_url_label">Video URL</label>
@@ -16567,6 +16711,20 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 <span class="accordion-chevron">&#9660;</span>
 </button>
 <div class="accordion-body" id="notify-profile-screen-body"><div class="notify-profile-screen"></div></div>
+</div>
+<div class="field notify-profile-nudges-field" hidden>
+<button type="button" class="accordion-toggle" data-target="notify-profile-nudges-body">
+<span class="theme-section-label">&#128073; <span data-i18n="settings.section_nudges">Chore nudges</span></span>
+<span class="accordion-chevron">&#9660;</span>
+</button>
+<div class="accordion-body" id="notify-profile-nudges-body"><div class="notify-profile-nudges"></div></div>
+</div>
+<div class="field notify-profile-share-field" hidden>
+<button type="button" class="accordion-toggle" data-target="notify-profile-share-body">
+<span class="theme-section-label">&#128279; <span data-i18n="settings.section_share">Share my day</span></span>
+<span class="accordion-chevron">&#9660;</span>
+</button>
+<div class="accordion-body" id="notify-profile-share-body"><div class="notify-profile-share"></div></div>
 </div>
 <div class="field">
 <button type="button" class="accordion-toggle" data-target="notify-profile-instant-body">
@@ -19449,6 +19607,9 @@ this._loadWishlistLinksStatus(userId);
 this._renderNotifyProfileCompanion(userId);
 this._renderNotifyProfileMeds(userId);
 this._renderNotifyProfileScreen(userId);
+this._renderNotifyProfileNudges(userId);
+// Share my day is built but switched off for now (see share_day.py ENABLED) - its section stays hidden
+if (FH_SHARE_DAY) this._renderNotifyProfileShare(userId);
 const additionalRemindersStatusEl = root.querySelector(".notify-profile-additional-reminders-status");
 if (additionalRemindersStatusEl) {
 additionalRemindersStatusEl.textContent = "";
@@ -20407,6 +20568,141 @@ if (from) from.addEventListener("change", () => { if (/^\d\d:\d\d$/.test(from.va
 const saf = box.querySelector(".scr-safety");
 if (saf) saf.addEventListener("change", () => { c.safetyUnlock = Number(saf.value) || 120; });
 }
+// -- Chore nudges on a person's profile (2026.12.1.2) - see nudges.py / daily_chores.py ws chores/nudge_get|set. The same
+// setting as the 🧺 Daily chores window, plus their own "no nudges after" and where nudges go. Saved straight away.
+async _renderNotifyProfileNudges(userId) {
+const box = this._root && this._root.querySelector(".notify-profile-nudges");
+if (!box || !this._hass || !this._hass.connection) return;
+const esc = (t) => __fhEsc(String(t == null ? "" : t));
+const t = (k, fb, vars) => esc(this._t("settings.nudges_" + k, fb, vars));
+let st;
+try { st = await this._hass.connection.sendMessagePromise({ type: "family_hub/chores/nudge_get", user_id: userId }); } catch (e) { st = null; }
+if (this._notifyProfileEditingUserId !== userId) return;
+const field = this._root.querySelector(".notify-profile-nudges-field");
+if (!st) { if (field) field.hidden = true; return; }
+if (field) field.hidden = false;
+const name = ((this._notifyProfileUsersCache || []).find((u) => u.id === userId) || {}).name || "";
+if (st.daily === "off") {
+box.innerHTML = `<div class="remind-hint">${t("daily_off", "Nudges are reminders about daily chores, and daily chores are off for %name%. A grown-up can turn them on with 🧺 on the Chores card.", { name })}</div>`;
+return;
+}
+const dis = st.can_edit ? "" : " disabled";
+const house = st.house_until || "20:00";
+const lvl = (v, label) => `<button type="button" class="size-btn ndg-level${st.nudge === v ? " active" : ""}" data-value="${v}"${dis}>${esc(label)}</button>`;
+const via = (v, label) => `<button type="button" class="size-btn ndg-via${(st.nudge_via || "both") === v ? " active" : ""}" data-value="${v}"${dis}>${esc(label)}</button>`;
+box.innerHTML = `
+<div class="remind-hint">${t("intro", "A nudge names one chore, the quickest one left, and never looks the same twice in a row. Gentle is up to 2 a day, More up to 3. Ignore two in a row and they stop for the day.")}</div>
+<div class="field"><label>${t("level", "Nudges")}</label><div class="size-btn-row">${lvl("off", this._t("chores.nudge_off", "No nudges"))}${lvl("gentle", this._t("chores.nudge_gentle", "Gentle nudges"))}${lvl("more", this._t("chores.nudge_more", "More nudges"))}</div></div>
+<div class="field ndg-more-fields"${st.nudge === "off" ? " hidden" : ""}>
+<label>${t("until", "No nudges after")}</label>
+<div class="ndg-until-row"><input type="time" class="ndg-until" value="${esc(st.nudge_until || house)}"${dis} />
+<label class="ndg-house"><input type="checkbox" class="ndg-house-check" ${st.nudge_until ? "" : "checked"}${dis} /> <span>${t("house", "Same as everyone (%time%)", { time: (() => { const d = new Date(); d.setHours(Number(house.slice(0, 2)), Number(house.slice(3, 5)), 0, 0); return this._fmtTimeOfDay(d); })() })}</span></label></div>
+<label class="ndg-via-label">${t("via", "Send them to")}</label>
+<div class="size-btn-row">${via("both", this._t("settings.nudges_via_both", "Phone and Companion"))}${via("phone", this._t("settings.nudges_via_phone", "Phone"))}${via("companion", this._t("settings.nudges_via_companion", "Companion screen"))}</div>
+<div class="remind-hint">${t("via_hint", "Both takes turns, so it doesn't always look the same. The phone is the one set under their notifications.")}</div>
+</div>
+${st.can_edit ? "" : `<div class="remind-hint">${t("ask", "Ask a grown-up to change these.")}</div>`}
+<div class="ndg-status" aria-live="polite"></div>`;
+if (!st.can_edit) return;
+const status = box.querySelector(".ndg-status");
+const send = async (patch) => {
+status.textContent = "";
+try {
+const r = await this._hass.connection.sendMessagePromise(Object.assign({ type: "family_hub/chores/nudge_set", user_id: userId }, patch));
+Object.assign(st, r);
+status.textContent = this._t("settings.nudges_saved", "Saved ✓");
+} catch (e) { status.textContent = (e && e.message) || this._t("settings.nudges_failed", "Couldn't save that."); }
+};
+box.querySelectorAll(".ndg-level").forEach((b) => b.addEventListener("click", async () => {
+box.querySelectorAll(".ndg-level").forEach((x) => x.classList.toggle("active", x === b));
+box.querySelector(".ndg-more-fields").hidden = b.dataset.value === "off";
+await send({ nudge: b.dataset.value });
+}));
+box.querySelectorAll(".ndg-via").forEach((b) => b.addEventListener("click", async () => {
+box.querySelectorAll(".ndg-via").forEach((x) => x.classList.toggle("active", x === b));
+await send({ nudge_via: b.dataset.value });
+}));
+const until = box.querySelector(".ndg-until"), houseCheck = box.querySelector(".ndg-house-check");
+until.addEventListener("change", async () => { if (!/^\d\d:\d\d$/.test(until.value)) return; houseCheck.checked = false; await send({ nudge_until: until.value }); });
+houseCheck.addEventListener("change", async () => {
+if (houseCheck.checked) { until.value = house; await send({ nudge_until: null }); } else if (/^\d\d:\d\d$/.test(until.value)) await send({ nudge_until: until.value });
+});
+}
+// -- Share my day on a person's profile (2026.12.1.2) - see share_day.py. Private links (a page + a calendar feed) to
+// their day, for someone without Home Assistant. Saved straight away.
+async _renderNotifyProfileShare(userId, data) {
+const box = this._root && this._root.querySelector(".notify-profile-share");
+if (!box || !this._hass || !this._hass.connection) return;
+const field = this._root.querySelector(".notify-profile-share-field");
+const esc = (t) => __fhEsc(String(t == null ? "" : t));
+const t = (k, fb, vars) => esc(this._t("settings.share_" + k, fb, vars));
+let st = data;
+if (!st) {
+try { st = await this._hass.connection.sendMessagePromise({ type: "family_hub/share/list", user_id: userId }); } catch (e) { st = null; }
+}
+if (this._notifyProfileEditingUserId !== userId) return;
+if (!st) { if (field) field.hidden = true; return; }
+if (field) field.hidden = false;
+const base = String(st.base_url || "").replace(/\/$/, "") || (window.location ? window.location.origin : "");
+const rows = (st.shares || []).map((s) => {
+const url = base + s.path, ics = base + s.ics_path;
+return `<div class="shr-item${s.on ? "" : " off"}" data-id="${esc(s.id)}">
+<div class="shr-head"><input type="text" class="shr-name" maxlength="60" value="${esc(s.name)}" placeholder="${t("name_ph", "Who it's for, like Grandma")}" />
+<label class="shr-on"><input type="checkbox" class="shr-on-check" ${s.on ? "checked" : ""} /> <span>${t("on", "On")}</span></label></div>
+<div class="shr-opts">
+<select class="shr-titles"><option value="1"${s.titles ? " selected" : ""}>${t("titles_on", "Event names")}</option><option value="0"${s.titles ? "" : " selected"}>${t("titles_off", "Just \"Busy\"")}</option></select>
+<label><input type="checkbox" class="shr-chores" ${s.chores ? "checked" : ""} /> ${t("chores", "Chores")}</label>
+<label><input type="checkbox" class="shr-meals" ${s.meals ? "checked" : ""} /> ${t("meals", "Meals")}</label>
+</div>
+<div class="shr-link"><input type="text" readonly class="shr-url" value="${esc(url)}" /><button type="button" class="size-btn shr-copy" data-url="${esc(url)}">${t("copy", "Copy link")}</button></div>
+<div class="shr-actions">
+<button type="button" class="size-btn shr-copy" data-url="${esc(ics)}" title="${t("ics_title", "For Google, Apple or Outlook calendar: Add calendar, From URL")}">&#128197; ${t("copy_ics", "Copy calendar link")}</button>
+<a class="size-btn shr-open" href="${esc(url)}" target="_blank" rel="noopener">${t("open", "Open")}</a>
+<button type="button" class="size-btn shr-new" title="${t("new_title", "The old link stops working")}">${t("new", "New link")}</button>
+<button type="button" class="size-btn shr-del">${t("delete", "Delete")}</button>
+</div></div>`;
+}).join("");
+box.innerHTML = `
+<div class="remind-hint">${t("intro", "Share your day with someone who doesn't use Home Assistant, like a grandparent or a sitter. They get a private link to a page with today and tomorrow, and a calendar link they can add to Google, Apple or Outlook. Anyone with the link can see it, so only send it to people you trust. Turn it off or make a new link any time.")}</div>
+${st.outside ? "" : `<div class="remind-hint shr-warn">&#9888;&#65039; ${t("home_only", "These links only work at home for now. To use them anywhere, make Home Assistant reachable from the internet (Home Assistant Cloud, or your own address in Settings, System, Network).")}</div>`}
+${st.has_calendar ? "" : `<div class="remind-hint shr-warn">${t("no_cal", "Pick their main calendar above first, so there's something to share.")}</div>`}
+<div class="shr-list">${rows}</div>
+<div class="shr-add"><input type="text" class="shr-new-name" maxlength="60" placeholder="${t("name_ph", "Who it's for, like Grandma")}" /><button type="button" class="size-btn active shr-create">+ ${t("create", "Share my day")}</button></div>
+<div class="shr-status" aria-live="polite"></div>`;
+const status = box.querySelector(".shr-status");
+const send = async (msg) => {
+status.textContent = "";
+try {
+const r = await this._hass.connection.sendMessagePromise(msg);
+await this._renderNotifyProfileShare(userId, r);
+return r;
+} catch (e) { status.textContent = (e && e.message) || this._t("settings.share_failed", "Couldn't save that."); return null; }
+};
+box.querySelector(".shr-create").addEventListener("click", () => send({ type: "family_hub/share/create", user_id: userId, name: box.querySelector(".shr-new-name").value.trim(), titles: true, chores: false, meals: false }));
+box.querySelectorAll(".shr-item").forEach((row) => {
+const id = row.dataset.id;
+const upd = (patch) => send(Object.assign({ type: "family_hub/share/update", id }, patch));
+row.querySelector(".shr-name").addEventListener("change", (e) => upd({ name: e.target.value.trim() }));
+row.querySelector(".shr-on-check").addEventListener("change", (e) => upd({ on: e.target.checked }));
+row.querySelector(".shr-titles").addEventListener("change", (e) => upd({ titles: e.target.value === "1" }));
+row.querySelector(".shr-chores").addEventListener("change", (e) => upd({ chores: e.target.checked }));
+row.querySelector(".shr-meals").addEventListener("change", (e) => upd({ meals: e.target.checked }));
+row.querySelector(".shr-new").addEventListener("click", () => upd({ new_link: true }));
+row.querySelector(".shr-del").addEventListener("click", () => {
+const btn = row.querySelector(".shr-del");
+// two taps: the first asks, so a link someone relies on isn't deleted by accident
+if (!btn.classList.contains("confirm")) { btn.classList.add("confirm"); btn.textContent = this._t("settings.share_delete_sure", "Tap again to delete"); return; }
+upd({ delete: true });
+});
+row.querySelectorAll(".shr-copy").forEach((b) => b.addEventListener("click", async () => {
+const url = b.dataset.url;
+let ok = false;
+try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(url); ok = true; } } catch (e) { ok = false; }
+if (!ok) { const inp = row.querySelector(".shr-url"); inp.value = url; inp.select(); try { ok = document.execCommand && document.execCommand("copy"); } catch (e) { ok = false; } }
+status.textContent = ok ? this._t("settings.share_copied", "Copied ✓") : this._t("settings.share_copy_hint", "Select the link and copy it.");
+}));
+});
+}
 // -- Medicines on a person's profile (2026.11.3) - see medications.py; shown on their Companion (Care) screen
 _medsDraft(userId) {
 const prof = this._settingsUserProfilesDraft[userId] || (this._settingsUserProfilesDraft[userId] = this._defaultUserProfile());
@@ -21314,9 +21610,6 @@ btn.classList.toggle("active", btn.dataset.value === (settings.preventDuplicateE
 root.querySelectorAll(".merge-shared-events-btn").forEach((btn) => {
 btn.classList.toggle("active", btn.dataset.value === (settings.mergeSharedEvents === true ? "on" : "off"));
 });
-root.querySelectorAll(".merge-shared-events-btn").forEach((btn) => {
-btn.classList.toggle("active", btn.dataset.value === (settings.mergeSharedEvents === true ? "on" : "off"));
-});
 this._settingsCategoriesDraft = (settings.eventCategories || []).map((c) => Object.assign({}, c));
 this._renderSettingsCategories();
 this._initA11ySettings(root);
@@ -21490,6 +21783,8 @@ btn.classList.toggle("active", btn.dataset.value === screenSaver.sourceType);
 this._updateScreenSaverSourceVisibility(screenSaver.sourceType);
 const screenSaverVideoUrlEl = root.querySelector(".screensaver-video-url-input");
 if (screenSaverVideoUrlEl) screenSaverVideoUrlEl.value = screenSaver.videoUrl || "";
+const screenSaverIframeUrlEl = root.querySelector(".screensaver-iframe-url-input");
+if (screenSaverIframeUrlEl) screenSaverIframeUrlEl.value = screenSaver.iframeUrl || "";
 const screenSaverCameraEntityEl = root.querySelector(".screensaver-camera-entity-input");
 if (screenSaverCameraEntityEl) screenSaverCameraEntityEl.value = screenSaver.cameraEntity || "";
 const screenSaverIdleEl = root.querySelector(".screensaver-idle-seconds-input");
@@ -21544,10 +21839,13 @@ _updateScreenSaverSourceVisibility(sourceType) {
 const root = this._root;
 if (!root) return;
 root.querySelectorAll(".screensaver-video-field").forEach((el) => {
-el.style.display = sourceType === "camera" ? "none" : "";
+el.style.display = sourceType === "camera" || sourceType === "iframe" ? "none" : "";
 });
 root.querySelectorAll(".screensaver-camera-field").forEach((el) => {
 el.style.display = sourceType === "camera" ? "" : "none";
+});
+root.querySelectorAll(".screensaver-iframe-field").forEach((el) => {
+el.style.display = sourceType === "iframe" ? "" : "none";
 });
 }
 // Fetches the household's Home Assistant user accounts (family_hub/list_users) so the Screen Saver section can render one checkbox per login
@@ -21761,7 +22059,7 @@ if (!this._hass || !this._hass.user || !this._hass.user.id) return false;
 if (this._screenSaverDeviceEnabled === false) return false;
 const ss = this._getSettings().screenSaver;
 if (!ss) return false;
-const hasSource = ss.sourceType === "camera" ? !!ss.cameraEntity : !!ss.videoUrl;
+const hasSource = ss.sourceType === "camera" ? !!ss.cameraEntity : ss.sourceType === "iframe" ? !!ss.iframeUrl : !!ss.videoUrl;
 if (!hasSource) return false;
 if (!(ss.usersEnabled && ss.usersEnabled[this._hass.user.id])) return false;
 if (ss.disableWhileRecipeOpen && this._recipeViewOpen()) return false;
@@ -21827,6 +22125,16 @@ img.alt = "";
 Object.assign(img.style, { width: "100%", height: "100%", objectFit: "cover", background: "#000", display: "none" });
 el.appendChild(video);
 el.appendChild(img);
+// 2026.12.2.1: a web page source. It takes no touches (pointer-events: none) so a tap still reaches the overlay and wakes
+// the screen, and the sandbox keeps the page from navigating the dashboard itself.
+const frame = document.createElement("iframe");
+frame.className = "screensaver-iframe";
+frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+frame.setAttribute("allow", "autoplay; fullscreen");
+frame.setAttribute("referrerpolicy", "no-referrer");
+frame.setAttribute("title", "Screensaver");
+Object.assign(frame.style, { position: "absolute", top: "0", left: "0", width: "100%", height: "100%", border: "0", background: "#000", pointerEvents: "none", display: "none" });
+el.appendChild(frame);
 // Widget layer sits above the video/camera background but below nothing else
 const widgetsLayer = document.createElement("div");
 widgetsLayer.className = "screensaver-widgets";
@@ -21877,7 +22185,22 @@ const ss = this._getSettings().screenSaver;
 this._renderScreenSaverWidgets(overlay);
 const videoEl = overlay.querySelector(".screensaver-video");
 const imgEl = overlay.querySelector(".screensaver-camera-image");
-if (ss.sourceType === "camera") {
+const frameEl = overlay.querySelector(".screensaver-iframe");
+if (frameEl && ss.sourceType !== "iframe") {
+frameEl.style.display = "none";
+if (frameEl.getAttribute("src")) frameEl.removeAttribute("src");
+}
+if (ss.sourceType === "iframe") {
+if (videoEl) {
+videoEl.pause();
+videoEl.style.display = "none";
+}
+if (imgEl) imgEl.style.display = "none";
+if (frameEl) {
+frameEl.style.display = "";
+if (frameEl.getAttribute("src") !== ss.iframeUrl) frameEl.setAttribute("src", ss.iframeUrl);
+}
+} else if (ss.sourceType === "camera") {
 if (videoEl) {
 videoEl.pause();
 videoEl.style.display = "none";
@@ -21907,6 +22230,9 @@ if (!overlay || overlay.style.display === "none") return;
 overlay.style.display = "none";
 const videoEl = overlay.querySelector(".screensaver-video");
 if (videoEl) videoEl.pause();
+// unload the web page while awake, so it isn't running (and using the tablet's battery) behind the dashboard
+const frameEl = overlay.querySelector(".screensaver-iframe");
+if (frameEl && frameEl.getAttribute("src")) frameEl.removeAttribute("src");
 if (this._screenSaverCameraInterval) {
 clearInterval(this._screenSaverCameraInterval);
 this._screenSaverCameraInterval = null;
@@ -22434,9 +22760,12 @@ const useGlobalTheme = activeGlobalThemeBtn ? activeGlobalThemeBtn.dataset.value
 const globalThemeSelect = root.querySelector(".global-theme-select");
 const globalThemeId = useGlobalTheme && globalThemeSelect ? globalThemeSelect.value || "" : "";
 const activeScreenSaverSourceBtn = root.querySelector(".screensaver-source-type-btn.active");
-const screenSaverSourceType = activeScreenSaverSourceBtn && activeScreenSaverSourceBtn.dataset.value === "camera" ? "camera" : "video";
+const screenSaverSourceType = activeScreenSaverSourceBtn && ["camera", "iframe"].includes(activeScreenSaverSourceBtn.dataset.value) ? activeScreenSaverSourceBtn.dataset.value : "video";
 const screenSaverVideoUrlInput = root.querySelector(".screensaver-video-url-input");
 const screenSaverVideoUrl = screenSaverVideoUrlInput ? screenSaverVideoUrlInput.value.trim() : "";
+const screenSaverIframeUrlInput = root.querySelector(".screensaver-iframe-url-input");
+const screenSaverIframeUrlRaw = screenSaverIframeUrlInput ? screenSaverIframeUrlInput.value.trim() : "";
+const screenSaverIframeUrl = /^(https?:\/\/|\/)/i.test(screenSaverIframeUrlRaw) ? screenSaverIframeUrlRaw : "";
 const screenSaverCameraEntityInput = root.querySelector(".screensaver-camera-entity-input");
 const screenSaverCameraEntity = screenSaverCameraEntityInput ? screenSaverCameraEntityInput.value.trim() : "";
 const screenSaverIdleInput = root.querySelector(".screensaver-idle-seconds-input");
@@ -22464,6 +22793,7 @@ const screenSaverReturnDashboardPath = screenSaverReturnDashboardInput
 const screenSaver = {
 sourceType: screenSaverSourceType,
 videoUrl: screenSaverVideoUrl,
+iframeUrl: screenSaverIframeUrl,
 cameraEntity: screenSaverCameraEntity,
 idleSeconds: screenSaverIdleSeconds,
 usersEnabled: screenSaverUsersEnabled,
@@ -29444,7 +29774,7 @@ this._renderDayGrid();
 this._renderAgendaGrid();
 } else {
 // Meals turned off as their own view while showing it: back to Week
-if (this._viewMode === "meals" && !this._getSettings().mealsOwnView) {
+if (this._viewMode === "meals" && !this._getSettings().mealsOwnView && !this._config.mealsOnly) {
 this._viewMode = this._getWeekViewVariant();
 this._updateNavLabel();
 if (this._viewMode !== "week") return this._renderGrid();

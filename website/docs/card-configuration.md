@@ -17,6 +17,7 @@ Family Hub ships **13 dashboard cards**. Add any of them from **Edit dashboard �
 | [Goals](/docs/cards/goals) | `custom:family-hub-goals-card` | One-off goals with progress and a reward |
 | [To-Do Lists](/docs/cards/todo-lists) | `custom:family-hub-todo-card` | Your Home Assistant to-do lists as columns, wish lists, Grocy shopping lists |
 | [Recipe Box](/docs/cards/recipe-box) | `custom:family-hub-recipe-box-card` | The Recipe Box ("Loved Dishes") pinned open as its own card |
+| [Meals](/docs/cards/meals) | `custom:family-hub-meals-card` | The meal plan on its own: the calendar's Meals view, with its editor, drag and drop and **+** button |
 | [My Pantry](/docs/cards/my-pantry) | `custom:family-hub-pantry-card` | Grocy stock, plus anything else you want to keep an eye on |
 | [Active Timers](/docs/cards/active-timers) | `custom:family-hub-active-timers-card` | Every timer running in the house, and quick timers |
 | [Screen Saver](/docs/cards/screen-saver) | `custom:family-hub-screensaver-card` | Brings the screen saver to a dashboard with no other Family Hub card |
@@ -41,6 +42,26 @@ Settings for the whole household live behind the **⚙️** on the **Family Hub 
 `card` anchors the button to the bottom-right of **this card's own box** instead. Use it on a sections or grid dashboard where the card shares a row with other cards, so the button sits under the card it belongs to. A card-corner button leaves the shared stack, but the Chores and Rewards cards still hide the standalone Goals card's button when they already offer a Goal tab.
 
 The calendar card can also hide its button entirely with `hide_fab` (see [Family Hub Week Calendar](/docs/cards/family-week-calendar)).
+
+### Hiding the + button on Chores and Rewards
+
+The easiest way: make a **Toggle** helper (Settings → Devices & services → Helpers) named **Chores Fab Enabled**, so it's `input_boolean.chores_fab_enabled`. When it's off, the Chores card hides its **+** button; when it's on (or there's no such helper), the button shows. The Rewards card uses **Rewards Fab Enabled** (`input_boolean.rewards_fab_enabled`) the same way. Turn them on and off with an automation or a schedule. Nothing to add to the card's YAML.
+
+Or use `hide_add_button` in the card's YAML. It can be:
+
+- `true`: always hidden.
+- A helper such as `input_boolean.kids_mode`: hidden while it's on. Turn it on and off with an automation, a schedule helper or a button.
+- A time window such as `"08:00-17:00"`: hidden between those times. A window can run past midnight (`"20:00-07:00"`).
+- A list of these: hidden when any one of them matches.
+
+```yaml
+type: custom:family-hub-chores-card
+hide_add_button:
+  - "07:00-19:00"
+  - input_boolean.kids_mode
+```
+
+A grown-up who logs in on the board with their PIN still gets the button. Grown-ups can also add chores and rewards from any other screen.
 
 ### Where card data lives
 

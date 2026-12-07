@@ -1,10 +1,12 @@
 ---
 title: Companion
-description: A child's own screen for their bedroom or their phone - an ok-to-wake clock, routines one step at a time, their day, jobs, rewards, wish list, timers, room buttons and readings, messages and a comfort button.
+description: Their own screen, for anyone in the family at any stage of life - a young child's ok-to-wake clock with routines in pictures, a teenager's or grown-up's checklist and day at a glance, or a grandparent's simple screen with appointments, medicine reminders and an I need help button.
 ---
 
-**Family Hub Companion** is one card made for one child. Put it on the little screen by their bed (an old smart
-clock, a cheap tablet on a stand, a smart display) or on their phone, and it changes on its own through the day:
+**Family Hub Companion** is one card made for one person, at any stage of life: a 4-year-old who can't read yet, a
+10-year-old, a teenager, a grown-up, or a grandparent who needs reminders. Put it on the little screen by their bed (an
+old smart clock, a cheap tablet on a stand, a smart display), on their desk or on their phone, and it changes on its own
+through the day. For a child, that's
 a dim clock at night, a green "time to get up" in the morning, their routines one big step at a time, and a big clock
 with their day, jobs and stars the rest of the time. A bar along the bottom opens the screens you choose for them.
 
@@ -14,13 +16,114 @@ Everything on it comes from Family Hub: their calendar, routines, chores, stars,
 on Companion and it's ticked off everywhere.
 
 Companion came in 2026.11.1. Their screens in the bar, room info, timers of their own, the screensaver, phones,
-themes, e-ink, and hearing the sounds and searching for things in Settings came in 2026.11.2.
+themes, e-ink, and hearing the sounds and searching for things in Settings came in 2026.11.2. Settings for any age
+(read aloud, two taps, routine pictures, time windows and guided jobs like brushing teeth) came in 2026.12.1.
 
 **On this page:** [Set it up](#set-it-up) · [A day with Companion](#a-day-with-companion) · [Their screens](#their-screens) ·
-[Screensaver](#screensaver) · [Messages](#messages) · [I need a hug](#i-need-a-hug) · [Sounds](#sounds) ·
+[For any age](#for-any-age) · [Guided jobs](#guided-jobs) · [Care: Companion for a grown-up](#care-companion-for-a-grown-up) · [Screensaver](#screensaver) · [Messages](#messages) · [I need a hug](#i-need-a-hug) · [Sounds](#sounds) ·
 [Room light and waking up](#their-room-light-and-waking-up) · [Every setting](#every-setting) · [Card options](#card-options) ·
 [Phones](#phones-and-tablets) · [Colours, e-ink and accessibility](#colours-e-ink-and-accessibility) ·
 [Example setups](#example-setups) · [Automations](#automations) · [Troubleshooting](#troubleshooting)
+
+## For any age
+
+A 4-year-old who can't read yet, a 10-year-old, a teenager and a 30-year-old need different screens. Under **How their
+screen works** in their Companion settings, pick **Can't read yet**, **Reads on their own**, **Teen** or **Adult**.
+**Can't read yet** turns on the picture and read-aloud switches below; **Teen** and **Adult** turn on the
+[checklist, plain look and today at a glance](#for-a-teen-or-an-adult), and **Adult** also turns off stars, rewards and
+the wish list. You can still change each one. For a grandparent who needs medicine reminders and a help button, pick
+**Care** as their account type instead ([Care](#care-companion-for-a-grown-up)).
+
+<img src="/HA-Family-Hub/img/screenshots/companion-settings-any-age.webp" alt="How their screen works: Reads on their own or Can't read yet, then each switch and the guided jobs" width="420" />
+
+- **Read it to me.** Tapping a picture, a job or a routine step reads it out, and so do celebrations and "Not yet!".
+- **Two taps to finish a job.** The first tap says what the job is and puts a green ring on it with **Tap again!**; the
+  second tap ticks it. No more jobs ticked by accident. (After 6 seconds the first tap is forgotten.)
+- **The I need a hug button all day**, big, on the day screen and the routine, not just at night. A grown-up can
+  answer from the notification: **I'm coming** (the screen says "Mom is coming!" out loud) or **Reply** with a few words,
+  shown big and read out.
+- **Routines as big pictures.** Their routine as big picture tiles to swipe through, with **Morning**, **After school**
+  and **Bedtime** tabs, a progress bar and "Time for... / Next...", so they can look ahead and go back. A **Routines**
+  button joins the bar along the bottom. On a phone the pictures go two by two.
+- **A big celebration** when a whole routine is done: confetti and "You did it!".
+- **Time windows.** Routines can only be ticked during their part of the day: the morning from wake-up to noon, after
+  school until the bedtime routine, and the bedtime routine until bedtime. The other tabs say **Not yet! At 3:30 PM**
+  (with a 🔒) or **Finished for today**. On a slow morning or a sick day, give the routine **30 more minutes** from the
+  screen's grown-ups' menu or the button at the bottom of their Companion settings.
+- **Tell the grown-ups** who hear the hug button when a routine's time ends with jobs left ("Leo's morning routine time
+  is over, with 2 left: Brush teeth, Shoes and coat").
+
+<img src="/HA-Family-Hub/img/screenshots/companion-tiles.webp" alt="The morning routine as big pictures: Potty and Breakfast ticked, Brush teeth next, Time for Brush teeth, Next Get dressed, and I need a hug" width="49%" /> <img src="/HA-Family-Hub/img/screenshots/companion-two-tap.webp" alt="Brush teeth with a green ring and Tap again!" width="49%" />
+
+<img src="/HA-Family-Hub/img/screenshots/companion-tab-locked.webp" alt="After school: Finished for today" width="49%" /> <img src="/HA-Family-Hub/img/screenshots/companion-coming.webp" alt="Mom is coming! with a Got it button" width="49%" />
+
+My day shows their routines too, at the time each one starts, with how many are done.
+
+### For a teen or an adult
+
+The **Teen** preset (2026.12.1+) and the **Adult** preset (2026.12.1+) give a screen that doesn't look like it's for
+a little kid:
+
+- **Routines as a checklist.** Every step of the routine at once, with a progress bar. Tick them in any order with one
+  tap; tap again to untick. Medicines in their routine show with their own emoji.
+- **A plain, grown-up look.** Grey instead of yellow, smaller pictures, no stars or confetti, and at night just the clock
+  and their wake-up time (no "Stay in bed" and no hug button).
+- **Today at a glance.** Beside the checklist and on the day screen: what's next with a countdown ("School · 7:50 AM ·
+  in 10 min"), the rest of today, and the weather.
+
+<img src="/HA-Family-Hub/img/screenshots/companion-teen.webp" alt="A teen's morning routine as a checklist, with School in 10 min and Later today beside it" width="60%" /> <img src="/HA-Family-Hub/img/screenshots/companion-teen-phone.webp" alt="The same on a phone" width="22%" />
+
+## Guided jobs
+
+Some jobs are easier one picture at a time. With **Guided jobs** on, a job whose name matches a guide opens it when
+it's ticked: each step is shown big and read out, with a countdown ring, and **Next** to move on early. At the end the
+job is ticked. **Stop** closes it without ticking.
+
+![Brush teeth, guided: Put a little toothpaste on your brush, with a countdown](/img/screenshots/companion-guide.webp)
+
+Built in (tick the ones you want):
+
+| Guide | Steps |
+|---|---|
+| 🪥 **Brush teeth** (2 minutes) | Toothpaste, top teeth, bottom teeth, "Halfway! Now the insides", tongue, spit and rinse |
+| 🧼 **Wash hands** | Wet, soap, scrub for 20 seconds (between your fingers too), rinse, dry |
+| 🚽 **Potty** | Sit and try, wipe, flush, wash your hands |
+| 👕 **Get dressed** | Underwear, pants, shirt, socks |
+| 👟 **Shoes and coat** | Shoes, coat, zip it up, grab your backpack |
+| 🧸 **Tidy up** | Find 5 toys, the books, clothes in the basket, one last look |
+| 🌿 **Calm down** | Breathe in and out twice, squeeze your hands, let go, "Well done" |
+
+**Add your own** for any job: its name (a job uses it when its name contains it, like **Feed the dog**), a picture,
+then each step with a picture, the words to say and how many seconds. Up to 8 of your own, 10 steps each. Some ideas:
+feed the pet, set the table, make the bed, bath time, reading time with a "halfway" cheer, or taking a medicine.
+
+## Care: Companion for a grown-up
+
+Companion also works for a grown-up who needs reminders, like a grandparent who lives with you or nearby. Tick
+**Care** in their profile (**Settings → Users → their profile → Account options**, admins only) and their Companion
+becomes a simple one (2026.12.1):
+
+- **Big words and the full date** under a big clock, so it's easy to read across the room.
+- **Their next appointment** with how long until it ("2:30 PM · in 1 hr 15 min").
+- **Medicines**: at each dose's time the screen chimes, says "Time for your medicine" and shows a big **Taken**
+  button (or **Remind me in 10 minutes**). The **Medicines** screen lists today's doses with Taken, Skip and Undo,
+  and medicines taken "as needed" have **Took one**. My day shows the dose times between their events.
+- **Refills**: when a counted medicine runs low, the day screen and the Medicines screen say **Refill soon · 9 left · about 4 days** (or **Out**), with a **🔄 Got a refill** button that adds a bottle's worth. Their family gets a notification too.
+- **I need help**: a red button on the day screen. Two taps send a notification to the people you pick under
+  **"I need help" button tells**, and the screen says their family has been told.
+- No stars, jobs or rewards unless you turn those screens on. Messages, the screensaver, the night clock, room
+  buttons and a physical button all work the same as for a child (the button marks a waiting dose as taken).
+
+Set their medicines in **Settings → Users → their profile → Medicines**: a name, the dose, an emoji if you like,
+the times (up to 6 a day), which days (every day by default), a note like "with food", or **As needed**. Under
+**If a dose is missed**, pick who to tell and after how long (15 minutes to 2 hours). They get a notification on their
+phone if the dose still isn't marked taken by then, once per dose. **Also remind them on their own phone** sends
+them a notification at each time too. The bottom of the section shows today's doses and the last week.
+
+Anyone in Family Hub can mark someone's medicine as taken (a child can only mark their own). Medicines work for
+anyone, not just Care accounts: each dose is a step in their routines (unless the Medicines screen is on, where it stays), or turn on the **Medicines** screen in their Companion settings.
+For automations there are `family_hub_medication_due`, `family_hub_medication_taken` and
+`family_hub_medication_missed` events (see [Automations and entities](/docs/features/automations-and-entities#events)).
 
 ## Set it up
 
@@ -482,6 +585,7 @@ Family Hub Settings for this device or the household:
 
 ### A bedside smart clock for a 5-year-old
 
+- **How their screen works:** **Can't read yet** (read aloud, two taps, picture routines, guided teeth and hands).
 - **Screens:** Jobs and Rewards only. Turn **Ask for stars** off.
 - **Routines:** a short morning routine (Potty, Get dressed, Breakfast, Shoes) and night routine (Bath, Pajamas, Teeth, Story).
 - **Night:** dim clock, **Amber nightlight all night**, **Rain** sleep sound.
@@ -514,10 +618,13 @@ Companion fires `family_hub_companion_event` with the child's `user_id` and a `t
 |---|---|---|
 | `mode` | The part of the day changed | `mode`, `previous` (`sleep`, `wake`, `morning`, `day`, `afternoon`, `bedtime`) |
 | `step_done`, `routine_done` | A routine step, or the whole routine, was done on Companion | |
-| `comfort` | **I need a hug** was pressed | |
+| `comfort` | **I need a hug** (or, on a Care account, **I need help**) was pressed | |
 | `message_sent`, `message_ack` | A message was sent, and when they tapped **Got it** | `message_id` |
 | `alarm_stopped` | They tapped **I'm up!** | |
 | `sound_on`, `sound_off` | The sleep sound started or stopped | |
+| `guide_done` | A guided job was finished | `title` |
+| `routine_missed` | A routine's time ended with jobs left (with **Tell the grown-ups** on) | `category`, `left` |
+| `more_time` | A grown-up gave a routine more time | `category`, `until` |
 
 **Tell everyone at dinner time:**
 
@@ -531,6 +638,25 @@ actions:
       person: Emma
       message: Dinner in 5 minutes! Time to wash your hands.
       from: Dad
+```
+
+For medicines there are three more events, each with `user_id`, `medicine`, `dose` and `time` (`HH:MM`), plus `family_hub_medication_refill` (`user_id`, `medicine`, `left`, `days_left`, `out`) when one runs low or out:
+`family_hub_medication_due` (its time has come), `family_hub_medication_taken` (also `by`, who marked it) and
+`family_hub_medication_missed` (still not taken after the **If a dose is missed** time).
+
+**Say it out loud when Grandma's medicine is late:**
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: family_hub_medication_missed
+actions:
+  - action: tts.speak
+    target:
+      entity_id: tts.home_assistant_cloud
+    data:
+      media_player_entity_id: media_player.kitchen
+      message: "{{ trigger.event.data.medicine }} hasn't been taken yet."
 ```
 
 **Open the blinds when they're up:**
@@ -582,7 +708,7 @@ To react to one child only, add their user ID to `event_data` (`user_id: 0a1b2c3
 
 ## Troubleshooting
 
-**"Pick a child in this card's settings."** The card doesn't know whose screen it is. Pick the child in the card's
+**"Pick whose screen this is in this card's settings."** The card doesn't know whose screen it is. Pick the person in the card's
 settings, or sign the screen in as them and use **Whoever is signed in**.
 
 **No sound.** Tap **🔈 Tap for sound** once (browsers need a tap first). On Fully Kiosk, turn on its setting that lets

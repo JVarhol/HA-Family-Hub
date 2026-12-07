@@ -5,9 +5,12 @@
    Widgets are placed by anchor (one of 9 spots on the screen) and size (S/M/L/XL), not by a box in percent, so the same
    layout works on a landscape TV, a portrait tablet or a square frame: sizes scale with the screen's shorter side and
    widgets in the same spot stack. Clock, weather, next-up, entity, camera and text are drawn here, straight on the
-   picture; any Lovelace card still works as a "card" widget. */
+   picture; any Lovelace card still works as a "card" widget.
+   Version 5 (2026.12.2.1): a widget can instead have its own box - { x, y, w, h } in percent of the screen - for
+   "Full screen" (0, 0, 100, 100) or any custom size and place. Cards and cameras fill their box; the others sit in
+   the middle of it and shrink to fit. Older copies of the engine ignore the box and use the widget's anchor. */
 (function () {
-const ENGINE_VERSION = 4;
+const ENGINE_VERSION = 5;
 if (window.FamilyHubScreensaver && window.FamilyHubScreensaver.version >= ENGINE_VERSION) return;
 
 const ANCHORS = ["tl", "tc", "tr", "ml", "mc", "mr", "bl", "bc", "br"];
@@ -19,7 +22,8 @@ const newId = () => `sw-${Date.now().toString(36)}${Math.random().toString(36).s
 const isDate = (d) => d && typeof d.getTime === "function" && !isNaN(d.getTime());
 
 // -- the stored shape -------------------------------------------------------------------------------------------
-// { id, kind, anchor, size, color ("auto" | "light" | "dark"), config: { type: "fh-<kind>", ...options }, transparent }
+// { id, kind, anchor, size, color ("auto" | "light" | "dark"), config: { type: "fh-<kind>", ...options }, transparent,
+//   box? { x, y, w, h } (percent of the screen; when there, it decides the place and size instead of anchor) }
 // config.type stays a non-empty string so older card versions that require one keep the widget instead of dropping it.
 function legacyKind(cfg) {
   const t = cfg && cfg.type;
@@ -65,8 +69,23 @@ function normalizeWidget(w) {
     color: color === "light" || color === "dark" ? color : "auto",
     config,
     transparent: !!w.transparent,
+    ...(normalizeBox(w.box) ? { box: normalizeBox(w.box) } : {}),
   };
 }
+// A custom box: whole-ish percentages, at least 5% each way, and always on the screen
+function normalizeBox(b) {
+  if (!b || typeof b !== "object") return null;
+  const num = (v) => (Number.isFinite(+v) ? +v : NaN);
+  let w = num(b.w), h = num(b.h), x = num(b.x), y = num(b.y);
+  if ([w, h, x, y].some((v) => isNaN(v))) return null;
+  const r = (v) => Math.round(v * 2) / 2;
+  w = r(Math.min(100, Math.max(5, w)));
+  h = r(Math.min(100, Math.max(5, h)));
+  x = r(Math.min(100 - w, Math.max(0, x)));
+  y = r(Math.min(100 - h, Math.max(0, y)));
+  return { x, y, w, h };
+}
+const isFullBox = (b) => !!b && b.x === 0 && b.y === 0 && b.w === 100 && b.h === 100;
 function normalizeWidgets(list) {
   return (Array.isArray(list) ? list : []).map(normalizeWidget).filter(Boolean);
 }
@@ -262,6 +281,16 @@ const CSS = `
 .fh-ss-card { width: calc(var(--u) * 40 * var(--k)); pointer-events: auto; }
 .fh-ss-card.transparent { --ha-card-background: transparent; --card-background-color: transparent; --ha-card-box-shadow: none; --ha-card-border-width: 0; }
 .fh-ss-zone .fh-ss-w { animation: fhSsIn 1.2s ease both; }
+.fh-ss-free { position: absolute; inset: 0; }
+.fh-ss-box { position: absolute; display: flex; align-items: center; justify-content: center; text-align: center; }
+.fh-ss-box > .fh-ss-w { animation: fhSsIn 1.2s ease both; transform-origin: 50% 50%; }
+.fh-ss-box > .fh-ss-k-card, .fh-ss-box > .fh-ss-k-camera { width: 100%; height: 100%; transform: none !important; }
+.fh-ss-box .fh-ss-card { width: 100%; height: 100%; overflow: hidden; }
+.fh-ss-box .fh-ss-card > * { height: 100%; }
+.fh-ss-box .fh-ss-camera { width: 100%; height: 100%; aspect-ratio: auto; }
+.fh-ss-box.full .fh-ss-camera { border-radius: 0; }
+.fh-ss-box.full .fh-ss-card { pointer-events: none; } /* a full screen card would otherwise catch every tap, and the screen could never wake */
+.fh-ss-layer.preview .fh-ss-box { outline: 1px dashed rgba(255,255,255,0.55); outline-offset: -1px; }
 @keyframes fhSsIn { from { opacity: 0; transform: translateY(calc(var(--u) * 1.2)); } to { opacity: 1; transform: none; } }
 .fh-ss-layer.preview .fh-ss-w { pointer-events: auto; cursor: grab; outline: 1px dashed transparent; outline-offset: calc(var(--u) * 0.8); border-radius: 4px; }
 .fh-ss-layer.preview .fh-ss-w:hover, .fh-ss-layer.preview .fh-ss-w.selected { outline-color: rgba(255,255,255,0.85); }
@@ -282,7 +311,7 @@ class Layer {
     this.parent = parent;
     this.el = document.createElement("div");
     this.el.className = "fh-ss-layer" + (this.opts.preview ? " preview" : "");
-    this.el.innerHTML = `<style>${CSS}</style><div class="fh-ss-veil"></div><div class="fh-ss-scrim"></div><div class="fh-ss-drift">${ANCHORS.map((a) => `<div class="fh-ss-zone z-${a}" data-zone="${a}"></div>`).join("")}</div>`;
+    this.el.innerHTML = `<style>${CSS}</style><div class="fh-ss-veil"></div><div class="fh-ss-scrim"></div><div class="fh-ss-drift"><div class="fh-ss-free"></div>${ANCHORS.map((a) => `<div class="fh-ss-zone z-${a}" data-zone="${a}"></div>`).join("")}</div>`;
     this._applyStill();
     parent.appendChild(this.el);
     this.zones = {};
@@ -332,9 +361,19 @@ class Layer {
       item.w = w;
       item.el.className = `fh-ss-w fh-ss-k-${w.kind}` + (item.extraClass || "");
       item.el.style.setProperty("--k", SIZES[w.size]);
-      const zone = this.zones[w.anchor];
-      if (item.el.parentNode !== zone) zone.appendChild(item.el);
-      zone.appendChild(item.el); // keeps list order inside the zone
+      if (w.box) {
+        // its own box: a wrapper placed in percent of the screen
+        if (!item.boxEl) { item.boxEl = document.createElement("div"); item.boxEl.dataset.box = w.id; }
+        item.boxEl.className = "fh-ss-box" + (isFullBox(w.box) ? " full" : "");
+        Object.assign(item.boxEl.style, { left: `${w.box.x}%`, top: `${w.box.y}%`, width: `${w.box.w}%`, height: `${w.box.h}%` });
+        if (item.el.parentNode !== item.boxEl) item.boxEl.appendChild(item.el);
+        this.el.querySelector(".fh-ss-free").appendChild(item.boxEl); // keeps list order (later ones on top)
+      } else {
+        if (item.boxEl) { item.boxEl.remove(); item.boxEl = null; }
+        const zone = this.zones[w.anchor];
+        if (item.el.parentNode !== zone) zone.appendChild(item.el);
+        zone.appendChild(item.el); // keeps list order inside the zone
+      }
       this._refresh(item, hass);
     });
     Object.keys(this.items).forEach((id) => { if (!seen[id]) { this._destroyItem(this.items[id]); delete this.items[id]; } });
@@ -610,6 +649,7 @@ class Layer {
     if (item.state.timer) clearInterval(item.state.timer);
     if (item.state.unsub && typeof item.state.unsub.then === "function") item.state.unsub.then((u) => { if (typeof u === "function") u(); }).catch(() => {});
     if (item.el.parentNode) item.el.parentNode.removeChild(item.el);
+    if (item.boxEl) { item.boxEl.remove(); item.boxEl = null; }
   }
   // Spots on the same row (or column) that would run into each other shrink together until they fit - so a big clock in
   // the bottom left and Next up in the bottom right still work on a narrow portrait screen.
@@ -654,6 +694,16 @@ class Layer {
       apply();
     }
     void lr;
+    // widgets in their own box shrink (never grow) to fit it; cards and cameras just fill it
+    Object.keys(this.items).forEach((id) => {
+      const item = this.items[id];
+      if (!item.boxEl || ["card", "camera"].includes(item.w.kind)) return;
+      // the "scale" property, not transform, so the fade-in animation (which uses transform) doesn't undo it
+      item.el.style.scale = "";
+      const bw = item.boxEl.clientWidth, bh = item.boxEl.clientHeight;
+      const k = Math.min(1, (bw * 0.94) / Math.max(1, item.el.offsetWidth), (bh * 0.94) / Math.max(1, item.el.offsetHeight));
+      if (k < 0.999) item.el.style.scale = Math.max(0.2, k).toFixed(3);
+    });
   }
   // -- every second while showing
   tick() {
@@ -688,14 +738,14 @@ class Layer {
     d.style.transform = `translate(${r().toFixed(1)}px, ${r().toFixed(1)}px)`;
   }
   // -- light or dark text, per spot, from the picture behind it; and the soft shade that keeps it readable
-  _zoneIsDark(anchor) {
+  _zoneIsDark(anchor, boxEl) {
     const media = this.ctx.getBackground ? this.ctx.getBackground() : null;
     if (!media) return null;
     try {
       const nw = media.videoWidth || media.naturalWidth || 0, nh = media.videoHeight || media.naturalHeight || 0;
       const W = this.el.clientWidth, H = this.el.clientHeight;
       if (!nw || !nh || !W || !H) return null;
-      const zr = this.zones[anchor].getBoundingClientRect(), lr = this.el.getBoundingClientRect();
+      const zr = (boxEl || this.zones[anchor]).getBoundingClientRect(), lr = this.el.getBoundingClientRect();
       if (!zr.width || !zr.height) return null;
       const scale = Math.max(W / nw, H / nh); // object-fit: cover
       const ox = (W - nw * scale) / 2, oy = (H - nh * scale) / 2;
@@ -715,8 +765,8 @@ class Layer {
     const used = {};
     Object.keys(this.items).forEach((id) => {
       const item = this.items[id];
-      const a = item.w.anchor;
-      if (!(a in used)) used[a] = this._zoneIsDark(a);
+      const a = item.boxEl ? `box:${id}` : item.w.anchor;
+      if (!(a in used)) used[a] = item.boxEl ? this._zoneIsDark(null, item.boxEl) : this._zoneIsDark(a);
       const dark = item.w.color === "dark" || (item.w.color === "auto" && used[a] === false);
       item.el.classList.toggle("c-dark", dark);
       item.dark = dark;
@@ -724,7 +774,7 @@ class Layer {
     const POS = { tl: "0% 0%", tc: "50% 0%", tr: "100% 0%", ml: "0% 50%", mc: "50% 50%", mr: "100% 50%", bl: "0% 100%", bc: "50% 100%", br: "100% 100%" };
     const layers = [];
     if (o.scrim) {
-      Object.keys(used).forEach((a) => {
+      Object.keys(used).filter((a) => !a.startsWith("box:")).forEach((a) => {
         const anyLight = Object.keys(this.items).some((id) => this.items[id].w.anchor === a && !this.items[id].dark);
         const anyDark = Object.keys(this.items).some((id) => this.items[id].w.anchor === a && this.items[id].dark);
         const shade = anyLight ? "rgba(0,0,0,0.34)" : anyDark ? "rgba(255,255,255,0.28)" : "";
@@ -856,6 +906,11 @@ function anchorName(t, a) {
     bl: t("ss.pos_bl", "Bottom left"), bc: t("ss.pos_bc", "Bottom"), br: t("ss.pos_br", "Bottom right"),
   }[a] || a;
 }
+// Where a widget is, in words: one of the 9 spots, "Full screen", or its custom box
+function placeName(t, w) {
+  if (w.box) return isFullBox(w.box) ? t("ss.place_full", "Full screen") : `${t("ss.place_custom", "Custom")} ${Math.round(w.box.w)}×${Math.round(w.box.h)}%`;
+  return anchorName(t, w.anchor);
+}
 class Editor {
   constructor(host, opts) {
     this.host = host;
@@ -921,6 +976,7 @@ class Editor {
   _startDrag(e, item, frame, drops) {
     e.preventDefault();
     const sx = e.clientX, sy = e.clientY;
+    if (item.w.box) return this._startBoxDrag(e, item, frame);
     let moved = false, target = null;
     const rect = frame.getBoundingClientRect();
     const zoneAt = (x, y) => {
@@ -960,6 +1016,35 @@ class Editor {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   }
+  // A widget with its own box moves freely: drag it, and it stays where it's dropped (in percent of the screen)
+  _startBoxDrag(e, item, frame) {
+    const sx = e.clientX, sy = e.clientY;
+    const rect = frame.getBoundingClientRect();
+    const start = Object.assign({}, item.w.box);
+    let moved = false, box = start;
+    const onMove = (ev) => {
+      if (!moved && Math.hypot(ev.clientX - sx, ev.clientY - sy) < 6) return;
+      moved = true;
+      box = normalizeBox(Object.assign({}, start, { x: start.x + ((ev.clientX - sx) / rect.width) * 100, y: start.y + ((ev.clientY - sy) / rect.height) * 100 }));
+      if (item.boxEl) Object.assign(item.boxEl.style, { left: `${box.x}%`, top: `${box.y}%` });
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const w = this.widgets.find((x) => x.id === item.w.id);
+      const draft = this.draft && this.draft.id === item.w.id ? this.draft : null;
+      if (!w && !draft) return;
+      this.selected = item.w.id;
+      if (moved) {
+        if (w) w.box = box;
+        if (draft) draft.box = box;
+        if (w) this._changed();
+        if (this.mode === "form") { this._renderPreview(); this._renderBody(); } else this.render();
+      } else if (w) this._openForm(w.id);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
   _renderBody() {
     const body = this.root.querySelector(".fh-sse-body");
     if (this.mode === "gallery") return this._renderGallery(body);
@@ -969,7 +1054,7 @@ class Editor {
     const sizes = { s: "S", m: "M", l: "L", xl: "XL" };
     body.innerHTML = `
 <div class="fh-sse-list">${this.widgets.map((w, i) => `<div class="fh-sse-row${w.id === this.selected ? " selected" : ""}" data-id="${esc(w.id)}">
-<span>${KIND_ICON[w.kind] || "•"}</span><span class="lbl">${esc(widgetLabel(w, hass, t))}</span><span class="meta">${esc(anchorName(t, w.anchor))} · ${sizes[w.size]}</span>
+<span>${KIND_ICON[w.kind] || "•"}</span><span class="lbl">${esc(widgetLabel(w, hass, t))}</span><span class="meta">${esc(placeName(t, w))} · ${sizes[w.size]}</span>
 <button type="button" data-act="up" title="${esc(t("ss.move_up", "Move up"))}"${i === 0 ? " disabled" : ""}>▲</button>
 <button type="button" data-act="edit" title="${esc(t("ss.edit", "Edit"))}">✎</button>
 <button type="button" data-act="del" title="${esc(t("ss.remove", "Remove"))}">✕</button></div>`).join("") || `<div class="fh-sse-hint">${esc(t("ss.no_widgets", "No widgets yet. A clock in the bottom left is a good start."))}</div>`}</div>
@@ -1071,12 +1156,18 @@ class Editor {
         + `<label class="fh-sse-check"><input type="checkbox" data-transparent${d.transparent ? " checked" : ""}> <span>${esc(t("ss.card_transparent", "No card background"))}</span></label>`;
     }
     const sizes = [["s", t("ss.size_s", "Small")], ["m", t("ss.size_m", "Medium")], ["l", t("ss.size_l", "Large")], ["xl", t("ss.size_xl", "Extra large")]];
+    const placeMode = !d.box ? "spot" : isFullBox(d.box) ? "full" : "custom";
+    const boxNow = d.box || { x: 25, y: 25, w: 50, h: 50 };
     const colors = [["auto", t("ss.color_auto", "Automatic")], ["light", t("ss.color_light", "Light")], ["dark", t("ss.color_dark", "Dark")]];
     body.innerHTML = `<div class="fh-sse-form">
 <h4>${KIND_ICON[d.kind]} ${esc(kindName(t, d.kind))}</h4>
 ${fields}
 <div class="fh-sse-inline">
-<div class="fh-sse-f" style="flex:0 0 auto"><label>${esc(t("ss.position", "Where"))}</label><div class="fh-sse-grid">${ANCHORS.map((a) => `<button type="button" data-anchor="${a}" class="${d.anchor === a ? "on" : ""}" title="${esc(anchorName(t, a))}"></button>`).join("")}</div></div>
+<div class="fh-sse-f" style="flex:0 0 auto"><label>${esc(t("ss.position", "Where"))}</label>
+<div class="fh-sse-seg" style="margin-bottom:6px">${[["spot", t("ss.place_spot", "A spot")], ["full", t("ss.place_full", "Full screen")], ["custom", t("ss.place_custom", "Custom")]].map(([v, n]) => `<button type="button" class="fh-sse-chip${placeMode === v ? " on" : ""}" data-place="${v}">${esc(n)}</button>`).join("")}</div>
+<div class="fh-sse-grid" data-spot-grid style="${placeMode === "spot" ? "" : "display:none"}">${ANCHORS.map((a) => `<button type="button" data-anchor="${a}" class="${d.anchor === a ? "on" : ""}" title="${esc(anchorName(t, a))}"></button>`).join("")}</div>
+<div data-box-fields style="${placeMode === "custom" ? "" : "display:none"}"><div class="fh-sse-inline">${[["x", t("ss.box_left", "From left %")], ["y", t("ss.box_top", "From top %")], ["w", t("ss.box_width", "Width %")], ["h", t("ss.box_height", "Height %")]].map(([k, n]) => `<div class="fh-sse-f" style="min-width:70px"><label>${esc(n)}</label><input type="number" min="0" max="100" step="1" data-box="${k}" value="${esc(boxNow[k])}"></div>`).join("")}</div>
+<div class="fh-sse-hint">${esc(t("ss.box_hint", "Drag it in the preview to move it. Cards and cameras fill the box; the others sit in the middle and shrink to fit."))}</div></div></div>
 <div class="fh-sse-f"><label>${esc(t("ss.size", "Size"))}</label><div class="fh-sse-seg">${sizes.map(([v, n]) => `<button type="button" class="fh-sse-chip${d.size === v ? " on" : ""}" data-size="${v}">${esc(n)}</button>`).join("")}</div>
 <label style="margin-top:8px">${esc(t("ss.text_color", "Text color"))}</label><div class="fh-sse-seg">${colors.map(([v, n]) => `<button type="button" class="fh-sse-chip${d.color === v ? " on" : ""}" data-color="${v}">${esc(n)}</button>`).join("")}</div>
 <div class="fh-sse-hint">${esc(t("ss.color_hint", "Automatic picks light or dark text from the picture behind it."))}</div></div>
@@ -1089,6 +1180,22 @@ ${fields}
       const list = this.widgets.filter((w) => w.id !== d.id).concat([this._readForm(body, true)].filter(Boolean));
       if (this.layer) { this.layer.update({ widgets: d.isNew ? list : this.widgets.map((w) => (w.id === d.id ? this._readForm(body, true) || w : w)) }); this.layer.show(); }
     };
+    body.querySelectorAll("[data-place]").forEach((b) => b.addEventListener("click", () => {
+      const v = b.dataset.place;
+      if (v === "spot") delete d.box;
+      else if (v === "full") d.box = { x: 0, y: 0, w: 100, h: 100 };
+      else d.box = d.box && !isFullBox(d.box) ? d.box : { x: 25, y: 25, w: 50, h: 50 };
+      body.querySelectorAll("[data-place]").forEach((x) => x.classList.toggle("on", x === b));
+      body.querySelector("[data-spot-grid]").style.display = v === "spot" ? "" : "none";
+      body.querySelector("[data-box-fields]").style.display = v === "custom" ? "" : "none";
+      if (d.box) body.querySelectorAll("[data-box]").forEach((inp) => { inp.value = d.box[inp.dataset.box]; });
+      preview();
+    }));
+    body.querySelectorAll("[data-box]").forEach((inp) => inp.addEventListener("change", () => {
+      d.box = normalizeBox(Object.assign({}, d.box || {}, { [inp.dataset.box]: inp.value })) || d.box;
+      if (d.box) body.querySelectorAll("[data-box]").forEach((x) => { x.value = d.box[x.dataset.box]; });
+      preview();
+    }));
     body.querySelectorAll("[data-anchor]").forEach((b) => b.addEventListener("click", () => { d.anchor = b.dataset.anchor; body.querySelectorAll("[data-anchor]").forEach((x) => x.classList.toggle("on", x === b)); preview(); }));
     body.querySelectorAll("[data-size]").forEach((b) => b.addEventListener("click", () => { d.size = b.dataset.size; body.querySelectorAll("[data-size]").forEach((x) => x.classList.toggle("on", x === b)); preview(); }));
     body.querySelectorAll("[data-color]").forEach((b) => b.addEventListener("click", () => { d.color = b.dataset.color; body.querySelectorAll("[data-color]").forEach((x) => x.classList.toggle("on", x === b)); preview(); }));
@@ -1128,7 +1235,7 @@ ${fields}
       if (!c.card || typeof c.card !== "object" || !c.card.type) return fail(t("ss.card_json_type", "The card needs a \"type\", like a dashboard card."));
     }
     if (["weather", "clockweather", "entity", "camera"].includes(d.kind) && !c.entity) return fail(t("ss.entity_required", "Pick an entity first."));
-    return normalizeWidget({ id: d.id, kind: d.kind, anchor: d.anchor, size: d.size, color: d.color, config: c, transparent });
+    return normalizeWidget({ id: d.id, kind: d.kind, anchor: d.anchor, size: d.size, color: d.color, config: c, transparent, box: d.box });
   }
   destroy() { if (this.layer) this.layer.destroy(); this.host.innerHTML = ""; }
 }
@@ -1136,7 +1243,7 @@ ${fields}
 window.FamilyHubScreensaver = {
   version: ENGINE_VERSION,
   ANCHORS, SIZES, KINDS,
-  normalizeWidget, normalizeWidgets, normalizeOptions, defaultConfig, widgetLabel,
+  normalizeWidget, normalizeWidgets, normalizeBox, normalizeOptions, defaultConfig, widgetLabel,
   createLayer: (parent, opts) => new Layer(parent, opts),
   createEditor: (host, opts) => new Editor(host, opts),
 };
@@ -1720,6 +1827,7 @@ class FamilyScreensaverCard extends HTMLElement {
       screenSaver: {
         sourceType: "video",
         videoUrl: "",
+        iframeUrl: "",
         cameraEntity: "",
         idleSeconds: 180,
         usersEnabled: {},
@@ -1736,7 +1844,9 @@ class FamilyScreensaverCard extends HTMLElement {
     if (!parsed || typeof parsed !== "object") return defaults;
     const screenSaverWidgets = this._normalizeScreenSaverWidgets(parsed.screenSaverWidgets);
     const parsedScreenSaver = parsed.screenSaver && typeof parsed.screenSaver === "object" ? parsed.screenSaver : {};
-    const sourceType = parsedScreenSaver.sourceType === "camera" ? "camera" : "video";
+    const sourceType = ["camera", "iframe"].includes(parsedScreenSaver.sourceType) ? parsedScreenSaver.sourceType : "video";
+    // 2026.12.2.1: a web page shown in a frame - only an http(s) link or a path on this Home Assistant
+    const iframeUrl = typeof parsedScreenSaver.iframeUrl === "string" && /^(https?:\/\/|\/)/i.test(parsedScreenSaver.iframeUrl.trim()) ? parsedScreenSaver.iframeUrl.trim() : "";
     const videoUrl = typeof parsedScreenSaver.videoUrl === "string" ? parsedScreenSaver.videoUrl.trim() : defaults.screenSaver.videoUrl;
     const cameraEntity = typeof parsedScreenSaver.cameraEntity === "string" ? parsedScreenSaver.cameraEntity.trim() : defaults.screenSaver.cameraEntity;
     let idleSeconds = Number.isFinite(parsedScreenSaver.idleSeconds) ? Math.round(parsedScreenSaver.idleSeconds) : parseInt(parsedScreenSaver.idleSeconds, 10);
@@ -1749,7 +1859,7 @@ class FamilyScreensaverCard extends HTMLElement {
       });
     }
     const options = window.FamilyHubScreensaver.normalizeOptions(parsedScreenSaver);
-    return { screenSaver: Object.assign({ sourceType, videoUrl, cameraEntity, idleSeconds, usersEnabled }, options), screenSaverWidgets };
+    return { screenSaver: Object.assign({ sourceType, videoUrl, iframeUrl, cameraEntity, idleSeconds, usersEnabled }, options), screenSaverWidgets };
   }
   // Same this-device-only localStorage key as the main calendar card's own _getScreenSaverHiddenWidgetIds - shared by name
   _getScreenSaverHiddenWidgetIds() {
@@ -2003,7 +2113,7 @@ class FamilyScreensaverCard extends HTMLElement {
     if (!this._hass || !this._hass.user || !this._hass.user.id) return false;
     const ss = this._getSettings().screenSaver;
     if (!ss) return false;
-    const hasSource = ss.sourceType === "camera" ? !!ss.cameraEntity : !!ss.videoUrl;
+    const hasSource = ss.sourceType === "camera" ? !!ss.cameraEntity : ss.sourceType === "iframe" ? !!ss.iframeUrl : !!ss.videoUrl;
     if (!hasSource) return false;
     return !!(ss.usersEnabled && ss.usersEnabled[this._hass.user.id]);
   }
@@ -2055,6 +2165,15 @@ class FamilyScreensaverCard extends HTMLElement {
     Object.assign(img.style, { width: "100%", height: "100%", objectFit: "cover", background: "#000", display: "none" });
     el.appendChild(video);
     el.appendChild(img);
+    // 2026.12.2.1: a web page source - no touches (a tap still wakes the screen), sandboxed so it can't navigate the dashboard
+    const frame = document.createElement("iframe");
+    frame.className = "screensaver-iframe";
+    frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+    frame.setAttribute("allow", "autoplay; fullscreen");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.setAttribute("title", "Screensaver");
+    Object.assign(frame.style, { position: "absolute", top: "0", left: "0", width: "100%", height: "100%", border: "0", background: "#000", pointerEvents: "none", display: "none" });
+    el.appendChild(frame);
     const widgetsLayer = document.createElement("div");
     widgetsLayer.className = "screensaver-widgets";
     Object.assign(widgetsLayer.style, { position: "absolute", top: "0", left: "0", right: "0", bottom: "0", pointerEvents: "none" });
@@ -2096,7 +2215,22 @@ class FamilyScreensaverCard extends HTMLElement {
     this._renderScreenSaverWidgets(overlay);
     const videoEl = overlay.querySelector(".screensaver-video");
     const imgEl = overlay.querySelector(".screensaver-camera-image");
-    if (ss.sourceType === "camera") {
+    const frameEl = overlay.querySelector(".screensaver-iframe");
+    if (frameEl && ss.sourceType !== "iframe") {
+      frameEl.style.display = "none";
+      if (frameEl.getAttribute("src")) frameEl.removeAttribute("src");
+    }
+    if (ss.sourceType === "iframe") {
+      if (videoEl) {
+        videoEl.pause();
+        videoEl.style.display = "none";
+      }
+      if (imgEl) imgEl.style.display = "none";
+      if (frameEl) {
+        frameEl.style.display = "";
+        if (frameEl.getAttribute("src") !== ss.iframeUrl) frameEl.setAttribute("src", ss.iframeUrl);
+      }
+    } else if (ss.sourceType === "camera") {
       if (videoEl) {
         videoEl.pause();
         videoEl.style.display = "none";
@@ -2126,6 +2260,9 @@ class FamilyScreensaverCard extends HTMLElement {
     overlay.style.display = "none";
     const videoEl = overlay.querySelector(".screensaver-video");
     if (videoEl) videoEl.pause();
+    // unload the web page while awake, so it isn't running behind the dashboard
+    const frameEl = overlay.querySelector(".screensaver-iframe");
+    if (frameEl && frameEl.getAttribute("src")) frameEl.removeAttribute("src");
     if (this._screenSaverCameraInterval) {
       clearInterval(this._screenSaverCameraInterval);
       this._screenSaverCameraInterval = null;

@@ -56,6 +56,18 @@ sidebar_position: 7
   event/reminder passes, never touched or deleted itself. Either way,
   the checklist is editable afterward from the event-info popup, right
   alongside the event/reminder's own details.
+- **Saved lists on events** (2026.12.1+): in an event's pop-up, **Add a
+  checklist → Use a saved list** picks one of your [saved lists](/docs/features/todo-lists-and-wishlists#saved-lists).
+  Leave **Every time, for events called** ticked and it shows under every
+  event with that name: set it once on "Baseball" and the baseball bag
+  list is under every game, repeating or not. Each event gets fresh ticks
+  (last week's game doesn't leave this week's ticked), shared live with
+  every screen. Untick it to attach the list to just this one event.
+  **Stop** under the list turns the "every time" off. You can also type
+  the name in the saved list's own editor (**Show under calendar events
+  called**).
+
+  ![A Baseball practice event with the Baseball bag list under it, 2 of 5 ticked, shown on every event called Baseball](/img/screenshots/event-saved-list.webp)
 - **Server-side delivery**: reminders and event notifications fire from the
   backend integration itself (polling every few minutes, configurable), so
   they arrive even if no dashboard is open, and are deduplicated so the

@@ -44,6 +44,10 @@ Who gets *reminders* from a calendar is set per person under the **Users** tab (
 
 Off by default. When it's on and the same event shows up on more than one of your calendars - the same invite on both parents' calendars, or events with exactly the same name at the same time - it only appears once, in the first column that has it. Repeating events are never treated as duplicates of themselves. Turning it on shows a short reminder: if two people really have separate events with the same name at the same time, name them apart ("Sam Soccer" and "Taylor Soccer" instead of "Soccer") so both show.
 
+### Merge shared events into one
+
+Off by default, and only works with **Prevent duplicate events** on (2026.12.1+, thanks to davidhcarman, PR #41). An event with exactly the same name at the same time on several people's calendars, like "Family dinner" on both parents' calendars, shows once in everyone's colors, instead of only in the first person's column. Events with a different name or a different time stay separate, and an event on just one calendar never changes. It works together with `#name` tags and **Also for**.
+
 ### Categories
 
 At the bottom of the Calendars section. Admins only. Add categories with a name and a color; events and reminders given one show a bar in its color. Removing a category takes the bar off everything that had it. See [Calendar](/docs/features/calendar-and-layout#adding-and-editing-events).
@@ -86,6 +90,8 @@ On by default (2026.11.1.2+). Uses each person's Home Assistant profile picture 
 ### Event locations open in
 
 An event's location is a link: tap it in the event pop-up (or the Today card's event details) to open it in a maps app for directions. Pick **Apple Maps on Apple devices, Google Maps on others** (the default), **Google Maps**, **Apple Maps**, **Waze**, or **Don't link them**. A location that's a web address, like a video call link, opens as itself. It's for the whole household.
+
+Links in an event's description can be tapped too, like a video call, a sign-up form or an email address. They open in a new tab. Descriptions from Google or Outlook keep their bold, lists and links.
 
 ### Show the Now marker
 
@@ -286,6 +292,7 @@ Tap a person to open their profile, or **Remove** to take them out of Family Hub
   - **Chores**: on by default. Turn it off to keep them a full member (on the list, in Permissions and Routines) without a Chores column, a Rewards balance, or being offered as an assignee.
   - **Child**: they can't see the Users tab at all, including their own profile, and can never turn this off themselves.
   - **Kiosk**: for a shared wall-tablet login, not a person. A kiosk account is never on Chores, Rewards or Goals, never gets reminders, and doesn't get its own Reminders or Wish List (v1.168.88+); those options are hidden. It restricts Settings like Child does, and switches on **Always-on alarm kiosk** and its own Kiosk PIN login as a starting point. New screens signed in as a kiosk account join Privacy Mode by default. A kiosk login can never see wish-list claims, even if it's a Home Assistant admin; someone who PIN-logs-in on it sees claims by their own permission.
+  - **Care** (2026.12.1+): a grown-up who needs reminders, like a grandparent. Their [Companion](/docs/cards/companion#care-companion-for-a-grown-up) is the simple Care one: big words, the full date, their next appointment, their medicines and an **I need help** button. A person can be only one of Child, Kiosk or Care.
 - **Always-on alarm kiosk** (admin only): chore, reward and timer alarms set to "Them + kiosks" or "Everyone" ring on every open Family Hub screen signed in as this account, not just the owner's.
 
 **Presence & sensors**
@@ -313,6 +320,27 @@ Tap a person to open their profile, or **Remove** to take them out of Family Hub
 - **Reminders**: whether they get a notification when a reminder comes due, on the shared Family Reminders list and their own lists. Off by default.
 
 **Companion screen** (2026.11.1+; the screens, timers, room buttons and info, screensaver, **Listen** and search came in 2026.11.2): for a child's own bedside screen with the [Companion](/docs/cards/companion) card. Which screens they have (My day, Jobs, Rewards, Wish list, Timers, Room buttons), the timers they can start (up to 12, and whether they can pick a length of their own), their room buttons and room info (like their room's temperature, picked by typing part of the name), the screensaver, their wake-up and bedtime (school days and weekends), when school's out, when the bedtime routine starts, the wake-up alarm and sleep sound (pick one to hear it, or tap **▶ Listen** next to it), what the screen does at night, their room light and more lights for waking up (amber nightlight, a sunrise before the alarm, green or bright at wake-up, and a scene or script to run), who **I need a hug** tells, and a box to send a message to their screen. Step by step with pictures: [Companion](/docs/cards/companion#set-it-up).
+
+**👉 Chore nudges** (2026.12.1.2+): the same nudges as the Chores card's [🧺 window](/docs/features/chores-rewards-goals-routines#nudges), from the person's own profile, so they can set them themselves (a child account can't; a grown-up can for anyone). Saved straight away.
+
+- **Nudges**: No nudges, Gentle nudges (up to 2 a day) or More nudges (up to 3).
+- **No nudges after**: their own time, or **Same as everyone** (the 🧺 window's time).
+- **Send them to**: **Phone and Companion** (takes turns, so it doesn't always look the same), **Phone** or **Companion screen**.
+- Nudges are about daily chores, so if daily chores are off for them it says so instead.
+
+![The Chore nudges section: Gentle nudges, no nudges after 6:30 PM, sent to their phone](/img/screenshots/profile-nudges.webp)
+
+**Medicines** (2026.12.1+): anyone's medicines. Each dose shows up in their Morning, Afternoon or Bedtime [routine](/docs/features/chores-rewards-goals-routines#routines), so they can tick it off on the Chores card or their Companion. Their [Companion](/docs/cards/companion#care-companion-for-a-grown-up) can also have a **Medicines** screen (a Care account has it on already).
+
+- **+ Add a medicine**: an emoji (💊 if you leave it empty), the name, the dose (1 pill, 500 mg), the times (**+ Time**, up to 6 a day), which days (tap a day to turn it off; all seven = every day), and a note like "with food". Tick **As needed** for one with no set times: they tap **Took one** whenever they take it, and it's never missed.
+- **If a dose is missed**: **Tell someone after** 15, 30, 60 or 120 minutes (or **Don't tell anyone**), and who. Each person picked gets one notification on their phone per missed dose, like "Grandma hasn't taken Metformin yet (due at 8:00 AM)".
+- **Also remind them on their own phone at each time**: a notification to them at every dose time, as well as the chime on their screen.
+- **Show each dose in their routines, to tick off there** (on by default): turn it off to keep medicines out of their routines.
+- **Count how many are left and say when it's time for a refill**: tick it on a medicine and set **Each dose uses** (1 pill, 2 puffs), **A refill brings** (the bottle or box size) and when it's **running low**: days left for a scheduled medicine (7 by default, worked out from its times and days), or how many are left for an as-needed one. Then type what's in the bottle under **Left now** and tap **Save count** (this saves straight away). Every dose marked taken takes one off; Undo or Skip puts it back. When it runs low, and again if it runs out, the people under **If a dose is missed** get one notification (and them too, with **Also remind them**), like "Rose's Metformin is running low: 9 left (about 4 days). Time for a refill." **🔄 Refilled** adds a bottle's worth and starts the warnings over.
+- **This week**: what's left of each counted medicine (🟢 / 🟠 time for a refill / 🔴 out), today's doses (✅ taken, with the time, ⏭️ skipped, ❌ missed, ⏰ waiting) and how many were taken each of the last six days.
+
+Medicines save with **Done** like the rest of the profile. The person and the grown-ups can mark a dose as taken, in the routines or on the Companion screen. Other children can't see someone's medicines at all.
+
 
 **Instant notifications**: sent right away, not saved for the Daily Digest. Pick any:
 

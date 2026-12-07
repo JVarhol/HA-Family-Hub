@@ -9,7 +9,7 @@
 
 <p align="center">
   A whole family-tablet dashboard for Home Assistant: calendar, meal planning,<br />
-  chores, rewards, timers and more, in one install.<br />
+  chores, rewards, shopping lists, a screen for every age, and more, in one install.<br />
   Runs entirely on your own Home Assistant, no cloud or subscription.
 </p>
 
@@ -69,9 +69,22 @@ Who's home, what everyone is doing right now and what's next, either as its own 
   </tr>
 </table>
 
-### For the kids
+**Daily chores**: load up the chores once and each person is dealt a few every day, a number of chores or a number of minutes, with gentle nudges that look different every time.
 
-Kid-friendly views of the Chores, Rewards and To-Do cards, with big pictures and big buttons, and **Companion**: a card for the screen by a child's bed, with an ok-to-wake clock, their routine one step at a time, their day, jobs, rewards, wish list, timers and room buttons.
+<p align="center">
+  <img src="images/readme/chores-daily.webp" alt="The Chores card with daily chores: each person's chores for today, what's left in their bin with See and One more, and a Try this one nudge" width="100%" />
+</p>
+
+**Shopping lists**: every list is Shopping, Wish list, Event or Other, even lists from Bring! or OurGroceries. Shopping lists get − and + for how many, and saved lists you buy again and again.
+
+<p align="center">
+  <img src="images/readme/lists-types.webp" alt="One To-Do Lists card with a shopping list, an ordinary list, an event list, a wish list and a Grocy list" width="100%" /><br />
+  <img src="images/readme/lists-saved.webp" alt="Saved lists: Weekly basics, Taco night and Costco run, shopping from one with ticks, editing one, and Clear list asking first" width="100%" />
+</p>
+
+### For the kids, and everyone else
+
+Kid-friendly views of the Chores, Rewards and To-Do cards, with big pictures and big buttons, and **Companion**: a screen of their own by the bed or on their phone, with an ok-to-wake clock, their routines, their day, jobs, rewards, wish list, timers and room buttons. It works at any age: **Can't read yet** reads everything aloud, **Teen** and **Adult** get a checklist and a plain look, and **Care** gives a grandparent big words, their medicines and an I need help button.
 
 <table>
   <tr>
@@ -79,6 +92,11 @@ Kid-friendly views of the Chores, Rewards and To-Do cards, with big pictures and
     <td width="48%"><img src="images/readme/companion-morning.webp" alt="Companion showing the morning routine one step at a time: Get dressed, then Make bed" /><br /><sub><b>Companion</b>: the morning routine, one step at a time</sub></td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="images/readme/companion-ages.webp" alt="Companion four ways: a 4-year-old's routine as big pictures, a teen's checklist with what's next, a grandparent's Care screen with their next medicine and appointment, and a medicine reminder with a big Taken button" width="100%" /><br />
+  <sub><b>Companion at any age</b>: Can't read yet, Teen, and Care with medicine reminders</sub>
+</p>
 
 ### Holidays, breaks and birthdays
 
@@ -115,21 +133,33 @@ Ten built-in themes, plus every theme you have installed in Home Assistant. Each
 - Edit mode: drag events, reminders, chores and meals to another day, drag an event to a new time or length, duplicate and delete in place, and copy last week's meals. Move an event to another calendar.
 - Holiday, Birthday and Special days calendars as banners (with ages and years), your own holidays, breaks and vacations, and No school / No work days for everyone or just some people.
 - Holiday Backgrounds: your own photos (up to 5, a different one each day) and a theme for a holiday's day, week or whole month.
-- Tap an event's location for directions in Apple Maps, Google Maps or Waze.
+- Tap an event's location for directions in Apple Maps, Google Maps or Waze, and tap links in an event's description.
+- Delete just one of a repeating series, import .ics files, and merge an event that's on several people's calendars into one.
+- Saved lists under events: the baseball bag list under every game, with fresh ticks each time.
 
 **Meals and recipes**
 - One to three meal blocks a day, recurring meals, whole-week templates, and suggestions from dishes you've made before.
+- A Meals card for a kitchen screen: the calendar's Meals view on its own, with the same editor, drag and drop and + button.
 - Wish lists that pull in GoWish and Amazon lists, each folded into its own section, with claiming so gifts stay a surprise.
+
+**Lists and shopping**
+- Any Home Assistant to-do list (Local To-do, Bring!, OurGroceries and more), marked as Shopping, Wish list, Event or Other, with a search box to find them.
+- Shopping lists get − and + for how many, saved lists you buy again and again (shop from one together, with ticks shared live), Clear ticked and Clear list.
+- Descriptions under items, Grocy notes, and Woolworths prices in Australia.
 - A searchable Recipe Box with ratings, and optional [Grocy](https://grocy.info) integration: a recipe viewer with servings scaling, recipe import from a link or pasted text, shopping lists and pantry tracking.
 
 **Chores, rewards, goals and routines**
 - Assigned, rotating or first-come chores that earn stars, a rewards catalog to spend them on, goals, and morning/afternoon/night routines.
-- Rewards that only some people can get, rewards saved for later, and kids asking for new rewards or for stars.
+- Daily chores: each person is dealt a few chores a day (a number, or a number of minutes) from their own bin and the shared Chore Bin, with gentle nudges that change every time so they don't get tuned out.
+- Rewards that only some people can get, rewards saved for later, kids asking for new rewards or for stars, and grown-ups claiming a reward for a child.
+- Medicines for anyone: each dose in their routine to tick off, reminders, a notification when one is missed, and refill counts.
+- Screen time with Google Family Link or Microsoft Family Safety: lock a phone until the jobs are done, and give screen time as a reward.
 - Per-person permissions, Child and Kiosk accounts, people without a Home Assistant login (moved to one later with everything they have), and a "Just me" view for each person.
 - Kid-friendly views of the Chores, Rewards and To-Do cards: big pictures and big buttons a child can use on their own.
 
-**Companion: a child's own screen**
-- One card for the screen by a child's bed: an ok-to-wake clock, routines one step at a time, their day, jobs, rewards, wish list, timers they can start, buttons for their room, messages from you and a comfort button. You choose which screens each child gets.
+**Companion: a screen for every age**
+- One card for the screen by someone's bed or on their phone: an ok-to-wake clock, routines, their day, jobs, rewards, wish list, timers they can start, buttons for their room, messages from you and a comfort button. You choose which screens each person gets.
+- Can't read yet (read aloud, two taps to finish, routines as big pictures, guided jobs like brushing teeth), Reads on their own, Teen and Adult (a checklist, a plain look, today at a glance), and Care for a grandparent (big words, appointments, medicines and an I need help button).
 - Follows your Family Hub theme (or its own per screen), and works with E-ink screens and Accessibility settings.
 
 **Right Now, Today and the More menu**
@@ -141,7 +171,7 @@ Ten built-in themes, plus every theme you have installed in Home Assistant. Each
 - Timers and alarms that ring on screens, phones and speakers until someone stops them, a Timer log, and actions and events for your automations.
 
 **For a wall tablet**
-- Screen Saver with video, camera feed, photos, clock and weather.
+- Screen Saver with video, a camera feed or any web page (like an ImmichFrame or a shared photo album), and widgets (clock, weather, Next up and more) in one of 9 spots, full screen or any size you like.
 - See-through cards, so an animated dashboard background (like lovelace-animated-background) shows behind them.
 - E-ink screens and Accessibility (shapes and patterns for colour blindness, high contrast, text size, easy-to-read fonts, reduce motion, bigger buttons).
 - Privacy Mode keeps events behind a PIN lock screen; Discreet Mode hides names and event text but keeps the colours and times.
@@ -151,7 +181,7 @@ Ten built-in themes, plus every theme you have installed in Home Assistant. Each
 - Notifications sent by Home Assistant itself, so they arrive whether or not a dashboard is open: event reminders, reminders, chore due dates and a Daily Digest.
 - Settings backups every 12 hours, which you can download and restore.
 - Entities for automations: who's home, no school / no work today and tomorrow, privacy mode, timers, and chores as to-do lists.
-- Available in English, German, Spanish, French, Italian, Dutch, Polish and Portuguese (Brazil). Each person sees their own Home Assistant language and 12/24-hour clock.
+- Available in English, German, Spanish, French, Italian, Dutch, Polish and Portuguese (Brazil). Each person sees their own Home Assistant language, date format and 12/24-hour clock.
 
 ## Installation
 

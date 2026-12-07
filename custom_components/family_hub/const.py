@@ -467,7 +467,13 @@ SETTINGS_KEY_GOALS_IN_REWARDS = "goalsShowInRewards"
 CHORE_STATUS_OPEN = "open"
 CHORE_STATUS_PENDING_VERIFICATION = "pending_verification"
 CHORE_STATUS_APPROVED = "approved"
-CHORE_STATUSES = (CHORE_STATUS_OPEN, CHORE_STATUS_PENDING_VERIFICATION, CHORE_STATUS_APPROVED)
+# Future work must not be actionable or satisfy approved dependencies.
+CHORE_STATUS_SCHEDULED = "scheduled"
+# Reusable, unfinished work waits without pretending it was approved.
+# Expired one-offs are removed, rather than retained in this state.
+CHORE_STATUS_EXPIRED = "expired"
+CHORE_STATUSES = (CHORE_STATUS_OPEN, CHORE_STATUS_PENDING_VERIFICATION, CHORE_STATUS_APPROVED,
+                  CHORE_STATUS_SCHEDULED, CHORE_STATUS_EXPIRED)
 
 # Sentinel assigned_to value for "sitting in the shared Chore Bin, claimed by nobody yet" - distinct from assigned_to being null/None
 CHORE_BIN_SENTINEL = "chore_bin"
@@ -655,6 +661,9 @@ ACTIVE_TIMERS_CARD_JS_URL = "/family_hub_active_timers_card/family-hub-active-ti
 
 # the standalone Recipe Box card (see family-hub-recipe-box-card.js's own module docstring for "the menu box" naming decision): the
 RECIPE_BOX_CARD_JS_URL = "/family_hub_recipe_box_card/family-hub-recipe-box-card.js"
+
+# 2026.12.2.1: the Meals card - the meal plan on its own, like a Skylight Meals page (family-hub-meals-card.js)
+MEALS_CARD_JS_URL = "/family_hub_meals_card/family-hub-meals-card.js"
 
 # The native todo.family_hub_chores entity (todo.py) - a single shared to-do list mirroring every open/pending chore
 TODO_CHORES_UNIQUE_ID_PREFIX = "family_hub_chores_todo"

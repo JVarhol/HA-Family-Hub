@@ -51,6 +51,7 @@ Listen for these with an **Event** trigger.
 | `family_hub_routine_event` | A routine item is checked or unchecked, approved, or someone finishes a whole routine | `event` (`item_toggled`, `item_approved`, `routine_completed`), `user_id`, `category` (`morning`, `afternoon`, `night`), and for items `item_id`, `title`, `done`, `actor` |
 | `family_hub_privacy_mode_changed` | Privacy Mode turns on or off | `enabled` |
 | `family_hub_companion_event` | Something happens on a child's Companion screen: its mode changes (sleep, wake, bedtime...), a routine is finished, they tap **I need a hug**, a message is seen | `user_id`, `type`, and more by type. See [Companion](/docs/cards/companion) |
+| `family_hub_medication_due`, `family_hub_medication_taken`, `family_hub_medication_missed`, `family_hub_medication_refill` (2026.12.1) | A dose's time comes, someone marks it taken, it still isn't taken after the **If a dose is missed** time, or a counted medicine runs low or out (`left`, `days_left`, `out`). See [Care](/docs/cards/companion#care-companion-for-a-grown-up) | `user_id`, `medicine`, `dose`, `time` (`HH:MM`), and `by` on taken |
 | `family_hub_timer_started`, `family_hub_timer_finished`, `family_hub_timer_cancelled`, `family_hub_timer_alarm_stopped` | Timer changes | See [Timers](/docs/features/timers#actions-and-events-for-automations) |
 
 Example: add screen time when someone redeems "30 min TV" (GitHub #26). The reward's own timer length comes along as `timer_minutes`, or match on its title.

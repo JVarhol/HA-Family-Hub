@@ -2981,7 +2981,7 @@ class FamilyHubTodoCard extends HTMLElement {
         ${this._wooliesThumbHtml(key, item)}
         <div class="todo-item-text">
           <div class="todo-item-summary">${this._esc((qtyOn ? qty.name : item.summary) || this._t("todo.item.untitled", "(untitled)"))}</div>
-          ${qtyOn && (qty.grocy || /^[x×]?\s*\d{1,3}\s*[x×]?$/i.test(String(item.description || "").trim())) ? "" : this._itemDescriptionHtml(item)}
+          ${qtyOn && !qty.grocy && /^[x×]?\s*\d{1,3}\s*[x×]?$/i.test(String(item.description || "").trim()) ? "" : this._itemDescriptionHtml(item, key)}
           ${item.due ? `<div class="todo-item-due">${this._esc(item.due)}</div>` : ""}
         </div>
         ${putawayBtn}
@@ -3533,9 +3533,12 @@ class FamilyHubTodoCard extends HTMLElement {
     });
   }
   // GitHub #49: the description as a smaller, muted line under the name (two lines at most; tap the item for all of it)
-  _itemDescriptionHtml(item) {
+  _itemDescriptionHtml(item, key) {
     if (this._config && this._config.hide_descriptions) return "";
-    const note = String(_parseWishlistDescription(item.description || "").note || "").trim();
+    // a Grocy row has its own note instead of a description (from PR #53, thanks Eifel-Joe)
+    const d = key ? this._descriptorByKey(key) : null;
+    const raw = d && d.kind === "grocy" ? item.note : _parseWishlistDescription(item.description || "").note;
+    const note = String(raw || "").trim();
     if (!note) return "";
     const html = window.__fhText ? window.__fhText.descriptionHtml(note) : this._esc(note);
     return `<div class="todo-item-desc">${html}</div>`;

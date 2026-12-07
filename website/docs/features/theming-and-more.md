@@ -38,7 +38,7 @@ A live preview shows the result as you go, and **Save All** saves every theme at
 
 ## Languages
 
-Family Hub's cards, Settings, Theme Builder page and setup screens are translated into **English, German, Spanish, French, Italian, Dutch, Polish and Portuguese (Brazil)**. Each person sees the language and 12/24-hour clock they've chosen in their own Home Assistant profile, and switching it there switches Family Hub too.
+Family Hub's cards, Settings, Theme Builder page and setup screens are translated into **English, German, Spanish, French, Italian, Dutch, Polish and Portuguese (Brazil)**. Each person sees the language, 12/24-hour clock, date format and first day of the week they've chosen in their own Home Assistant profile, and switching it there switches Family Hub too. **Date format** (2026.12.1) works like it does in Home Assistant: Day-Month-Year, Month-Day-Year or Year-Month-Day reorders dates written in numbers (16/11/2026), while dates with the month's name (Monday, November 16) follow the language. **System** uses this device's own settings.
 
 ## Everything else
 - **Collapsible accordion sections** in Settings (Calendars, Menu Blocks,

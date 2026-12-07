@@ -334,6 +334,11 @@ isn't offered).
   and **Reminder** (a standalone to-do-backed reminder with its own
   date/time and an optional "roll over to next day if not completed"
   toggle), without leaving the card.
+- **Import an .ics file** (2026.12.1): the small **+ .ics** button next to the tabs opens a calendar file, like
+  an invite from an email, a school calendar or a sports schedule. A file with one event fills in the form so you can
+  check it and tap Save. A file with several (or a repeating one) lists them all, with a tick next to each; untick the
+  ones you don't want and tap **Add N events** to add them to the calendar picked at the top. Times are converted to
+  your time zone, and repeating events keep repeating.
 - **Categories** (v1.168.88+): admins set up categories (a name and a
   color, e.g. Sports, School, Work) under **Settings → General → Calendars**. Anyone can then pick one when adding an event or a
   reminder, or change it from the event's popup. An event or reminder with a
@@ -367,6 +372,8 @@ isn't offered).
 - **Edit, countdown and delete on one line**: at the bottom of an event's
   details are **Edit event**, **Use as countdown** and **Delete event**
   (each only when it applies).
+- **Deleting a repeating event** (2026.12.1) asks the same as editing one: **This event**, **This and following
+  events** or **All events in the series** (or Cancel).
 - **Duplicate an event**: open **Edit event** and tap **Duplicate**. A
   small **Duplicate to…** window asks for the copy's date and start/end
   time (just the date for an all-day event). It starts on the event's own

@@ -3,13 +3,13 @@ title: Screen Saver
 sidebar_position: 6
 ---
 
-Built for a wall-mounted display: after the dashboard sits idle, a full-screen video or live camera feed takes over, with your own widgets on top. Any tap wakes it.
+Built for a wall-mounted display: after the dashboard sits idle, a full-screen video, live camera feed or web page takes over, with your own widgets on top. Any tap wakes it.
 
 ## Setting it up
 
 Everything is in Settings → General → **Screen Saver**:
 
-- **Source**: **Video** (a direct link to a video file, or a file under Home Assistant's `/local/` folder; it loops muted) or **Camera** (any camera entity, live).
+- **Source**: **Video** (a direct link to a video file, or a file under Home Assistant's `/local/` folder; it loops muted), **Camera** (any camera entity, live) or **Web page** (2026.12.2+: any link, shown full screen, see below).
 - **Idle time before it shows**, in seconds. Any tap, key press or scroll restarts the countdown.
 - **Disable while a recipe is open**: pauses the countdown while someone has a recipe open, so it doesn't kick in mid-recipe. Browsing the recipe list still counts as idle.
 - **Return to this dashboard on wake**: jump to a chosen dashboard when it's tapped away, instead of staying where it fell asleep.
@@ -20,6 +20,16 @@ The source, idle time and widgets are shared by the whole household.
 ## Suggested: a photo slideshow
 
 The **Camera** source works with any camera entity, so the easiest way to turn the screen into a photo frame is an integration that makes a slideshow camera. We like [Album Slideshow](https://github.com/eyalgal/album_slideshow) (install it from HACS). It reads Google Photos shared albums, Immich, PhotoPrism, iCloud shared albums, Synology Photos, Nextcloud, a local or NAS folder, or a Home Assistant media source, and creates a camera that cycles through the pictures. Pick that camera as the screen saver's **Camera**, and the widgets below sit on top of your photos.
+
+## A web page as the screen saver
+
+**Web page** (2026.12.2+) shows any link full screen: an [ImmichFrame](https://github.com/immichFrame/ImmichFrame), an Immich or Google Photos shared album's slideshow, a page under `/local/`, or any site. It's the screen saver's version of an iframe card with `aspect_ratio: 100%` and no background.
+
+- The page doesn't take taps, so a tap anywhere still wakes the screen.
+- It only loads while the screen saver is showing, and starts fresh each time.
+- Only `http(s)://` links and paths on your Home Assistant (starting with `/`) are accepted, and the page can't move the dashboard to another page.
+- If Home Assistant uses `https://`, the page must too: browsers don't show a plain `http://` page inside a secure one.
+- Some sites refuse to be shown inside another page; those stay blank.
 
 ## Widgets
 
@@ -43,6 +53,10 @@ Open Settings → General → Screen Saver → **Widgets on the screensaver**. *
 ### Where widgets go
 
 Each widget goes in one of 9 spots (the corners, the middle of each side, and the centre) and has a size: Small, Medium, Large or Extra large. Sizes follow the screen's shorter side, so the same layout works on a landscape TV, a portrait tablet, a square frame or a phone. Widgets in the same spot stack, and spots that would run into each other on a narrow screen shrink a little until they fit.
+
+**Full screen or any size** (2026.12.2+): under **Where**, pick **A spot** (one of the 9), **Full screen**, or **Custom** and set the box as a percentage of the screen: from the left, from the top, width and height. In the preview, drag a boxed widget to move it. Custom cards and cameras fill their box; the clock, weather, Next up, entity and text widgets sit in the middle of it at their size and shrink to fit if they'd spill out. A full-screen custom card doesn't take taps, so the screen still wakes.
+
+![Custom size and place](/img/screenshots/screensaver-widget-custom.webp)
 
 ![The same layout on a portrait screen](/img/screenshots/screensaver-portrait.webp)
 

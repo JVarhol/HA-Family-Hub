@@ -17,6 +17,7 @@ in full on the [Settings](/docs/settings-modal#users-tab) page.
 | **A grown-up** | A Home Assistant login added with **Add a person**. Admins (Home Assistant admins) can do everything; everyone else gets the [permissions](/docs/settings-modal#member-profiles) you tick for them. | Their own Home Assistant login, or their PIN on a shared screen |
 | **A child** | The same, with **Child** ticked in their profile: they can't open the Users tab or change their own profile, and Companion and the kid views treat them as a child. | Their own login (a phone or tablet of their own), or their PIN |
 | **Someone without a Home Assistant login** (2026.11.2+) | A person added by name only, usually a young child who only uses the family tablet. Their notifications go to the phones of the admin who added them. | Only their PIN, on a shared screen |
+| **A Care account** (2026.12.1+) | A grown-up who needs reminders, like a grandparent: **Care** ticked in their profile. Their [Companion](/docs/cards/companion#care-companion-for-a-grown-up) is a simple one with big words, their medicines and an **I need help** button. | Their own login, or their PIN |
 | **A kiosk** | Not a person: the Home Assistant login a shared wall tablet stays signed in as. Never on Chores, Rewards or Goals, never gets reminders. | (stays signed in) |
 
 We recommend a real Home Assistant login for everyone you can: it's free, it can still be a Child account, and it

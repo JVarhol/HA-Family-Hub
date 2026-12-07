@@ -58,6 +58,7 @@ from . import medications
 from . import screen_time
 from . import daily_chores
 from . import saved_lists
+from . import share_day
 from . import routine_engine
 from . import store as chores_store
 from . import chores_websocket_api as chores_ws_api
@@ -144,6 +145,7 @@ from .const import (
     TODO_CARD_JS_URL,
     ACTIVE_TIMERS_CARD_JS_URL,
     RECIPE_BOX_CARD_JS_URL,
+    MEALS_CARD_JS_URL,
     RIGHT_NOW_CARD_JS_URL,
     COMPANION_CARD_JS_URL,
     SERVICE_CREATE_CHORE,
@@ -10532,6 +10534,7 @@ async def _async_handle_chore_sensor_trigger(
     not to matter, and it means a chore's trigger fields take effect the
     moment they're saved with no separate "apply" step.
     """
+    await chores_ws_api.async_update_chore_schedule(hass, entry_data)
     chores = entry_data["chores"]
     changed = False
     rewards_changed = False
@@ -10557,16 +10560,15 @@ async def _async_handle_chore_sensor_trigger(
                     permissions=entry_data.get("permissions"),
                 )
                 changed = True
-                if completed.get("status") == CHORE_STATUS_APPROVED:
-                    rewards_changed = True
+                rewards_changed = True
             except chore_engine.ChoreError as err:
                 _LOGGER.debug("Family Hub: auto_complete_trigger fired for chore %s but couldn't complete it: %s", chore_id, err)
     if changed:
         await entry_data["chores_store"].async_save(chores)
         await chores_store.backup_chores(hass, chores)
         if rewards_changed:
-            # Auto-approved on completion (chore_skips_verification) - stars were disbursed into entry_data["rewards"] in memory; persist that too
             await entry_data["rewards_store"].async_save(entry_data["rewards"])
+            await chores_store.backup_rewards(hass, entry_data["rewards"])
         from .todo import async_sync_person_chore_lists
 
         await async_sync_person_chore_lists(hass, entry_data)
@@ -10723,6 +10725,7 @@ async def _async_register_chore_services(hass: HomeAssistant) -> None:
         if entry_data is None:
             _LOGGER.warning("Family Hub: %s called but Family Hub isn't set up", SERVICE_COMPLETE_CHORE)
             return
+        await chores_ws_api.async_update_chore_schedule(hass, entry_data)
         chore = entry_data["chores"].get(call.data.get("chore_id"))
         try:
             completed = chore_engine.complete_chore(
@@ -10735,15 +10738,16 @@ async def _async_register_chore_services(hass: HomeAssistant) -> None:
             return
         await entry_data["chores_store"].async_save(entry_data["chores"])
         await chores_store.backup_chores(hass, entry_data["chores"])
-        if completed.get("status") == CHORE_STATUS_APPROVED:
-            # Auto-approved on completion (chore_skips_verification) - stars were disbursed into entry_data["rewards"] in memory; persist that too
-            await entry_data["rewards_store"].async_save(entry_data["rewards"])
+        # Also persist any penalty applied by a late completion pending approval.
+        await entry_data["rewards_store"].async_save(entry_data["rewards"])
+        await chores_store.backup_rewards(hass, entry_data["rewards"])
 
     async def _handle_approve_chore(call: ServiceCall) -> None:
         entry_data = _get_family_hub_entry_data(hass)
         if entry_data is None:
             _LOGGER.warning("Family Hub: %s called but Family Hub isn't set up", SERVICE_APPROVE_CHORE)
             return
+        await chores_ws_api.async_update_chore_schedule(hass, entry_data)
         try:
             chore = chore_engine.approve_chore(entry_data["chores"], entry_data["rewards"], hass, call.data["chore_id"], None)
         except chore_engine.ChoreError as err:
@@ -10761,6 +10765,7 @@ async def _async_register_chore_services(hass: HomeAssistant) -> None:
         if entry_data is None:
             _LOGGER.warning("Family Hub: %s called but Family Hub isn't set up", SERVICE_REJECT_CHORE)
             return
+        await chores_ws_api.async_update_chore_schedule(hass, entry_data)
         try:
             chore = chore_engine.reject_chore(
                 entry_data["chores"], hass, call.data["chore_id"], None, call.data.get("reason")
@@ -11217,6 +11222,8 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     daily_chores.register(hass)
     # 2026.11.3.17: saved shopping lists (see saved_lists.py)
     saved_lists.register(hass)
+    # 2026.12.1.2: Share my day - private links to a person's day for someone without Home Assistant (see share_day.py)
+    share_day.register(hass)
     # menu suggestions / can_edit_menu - see the design note above _encode_dish_description for which of these is genuinely backend-enforced and
     websocket_api.async_register_command(hass, _ws_get_menu_suggestions)
     websocket_api.async_register_command(hass, _ws_add_menu_suggestion)
@@ -11280,6 +11287,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     active_timers_card_path = f"{integration_dir}/card/family-hub-active-timers-card.js"
     # the standalone Recipe Box card (see family-hub-recipe-box-card.js's own module docstring / const.py's RECIPE_BOX_CARD_JS_URL comment).
     recipe_box_card_path = f"{integration_dir}/card/family-hub-recipe-box-card.js"
+    meals_card_path = f"{integration_dir}/card/family-hub-meals-card.js"
     # the standalone Right Now card (see family-right-now-card.js's own module docstring / const.py's RIGHT_NOW_CARD_JS_URL comment).
     right_now_card_path = f"{integration_dir}/card/family-right-now-card.js"
     companion_card_path = f"{integration_dir}/card/family-hub-companion-card.js"
@@ -11310,6 +11318,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         StaticPathConfig(TODO_CARD_JS_URL, todo_card_path, False),
         StaticPathConfig(ACTIVE_TIMERS_CARD_JS_URL, active_timers_card_path, False),
         StaticPathConfig(RECIPE_BOX_CARD_JS_URL, recipe_box_card_path, False),
+        StaticPathConfig(MEALS_CARD_JS_URL, meals_card_path, False),
         StaticPathConfig(RIGHT_NOW_CARD_JS_URL, right_now_card_path, False),
         StaticPathConfig(COMPANION_CARD_JS_URL, companion_card_path, False),
     ]
@@ -11332,6 +11341,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     todo_card_hash = await hass.async_add_executor_job(_file_content_hash, todo_card_path)
     active_timers_card_hash = await hass.async_add_executor_job(_file_content_hash, active_timers_card_path)
     recipe_box_card_hash = await hass.async_add_executor_job(_file_content_hash, recipe_box_card_path)
+    meals_card_hash = await hass.async_add_executor_job(_file_content_hash, meals_card_path)
     right_now_card_hash = await hass.async_add_executor_job(_file_content_hash, right_now_card_path)
     companion_card_hash = await hass.async_add_executor_job(_file_content_hash, companion_card_path)
     panel_url_versioned = f"{PANEL_JS_URL}?v={panel_hash}"
@@ -11347,6 +11357,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     todo_card_url_versioned = f"{TODO_CARD_JS_URL}?v={todo_card_hash}"
     active_timers_card_url_versioned = f"{ACTIVE_TIMERS_CARD_JS_URL}?v={active_timers_card_hash}"
     recipe_box_card_url_versioned = f"{RECIPE_BOX_CARD_JS_URL}?v={recipe_box_card_hash}"
+    meals_card_url_versioned = f"{MEALS_CARD_JS_URL}?v={meals_card_hash}"
     right_now_card_url_versioned = f"{RIGHT_NOW_CARD_JS_URL}?v={right_now_card_hash}"
     companion_card_url_versioned = f"{COMPANION_CARD_JS_URL}?v={companion_card_hash}"
     icon_url_versioned = ""
@@ -11383,6 +11394,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _register_dashboard_resource(hass, todo_card_url_versioned)
     _register_dashboard_resource(hass, active_timers_card_url_versioned)
     _register_dashboard_resource(hass, recipe_box_card_url_versioned)
+    _register_dashboard_resource(hass, meals_card_url_versioned)
     _register_dashboard_resource(hass, right_now_card_url_versioned)
     _register_dashboard_resource(hass, companion_card_url_versioned)
     _schedule_my_chores_migration(hass)
@@ -11551,7 +11563,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if poll_presence_data is not None:
             await _refresh_presence(hass, poll_presence_data, sweep=False)
             await _refresh_days_off(hass, poll_presence_data)
-        recurred = chore_engine.sweep_due_recurrences(chores, hass)
+        recurred = chore_engine.sweep_due_recurrences(chores, hass, rewards=rewards)
         # who's home: a chore whose person is away today goes to the next person who's home, the Chore Bin, or is skipped
         away_changed = chore_engine.sweep_away(chores, hass)
         penalized = chore_engine.sweep_overdue_chores(chores, rewards, hass)
@@ -11565,7 +11577,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 from .todo import async_sync_person_chore_lists
 
                 await async_sync_person_chore_lists(hass, poll_entry_data)
-        if penalized:
+        if penalized or recurred:
             await rewards_store_obj.async_save(rewards)
             await chores_store.backup_rewards(hass, rewards)
         if routine_engine.maybe_reset_daily(routines):

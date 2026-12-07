@@ -54,6 +54,9 @@ _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
 # -- settings ------------------------------------------------------------------------------------------------------
+NUDGE_VIA = ("both", "phone", "companion")
+
+
 def normalize_person(raw: Any) -> dict[str, Any]:
     r = raw if isinstance(raw, dict) else {}
     mode = r.get("mode") if r.get("mode") in MODES else "off"
@@ -69,7 +72,14 @@ def normalize_person(raw: Any) -> dict[str, Any]:
         amount = 0
     # 2026.11.3.12: gentle nudges about their dealt chores (see nudges.py)
     nudge = r.get("nudge") if r.get("nudge") in NUDGE_LEVELS else "off"
-    return {"mode": mode, "amount": amount, "nudge": nudge}
+    out = {"mode": mode, "amount": amount, "nudge": nudge}
+    # 2026.12.1.2: set from their own profile too - their own "no nudges after" (None = the house's) and where nudges go
+    until = r.get("nudge_until")
+    if isinstance(until, str) and _TIME_RE.match(until):
+        out["nudge_until"] = until
+    if r.get("nudge_via") in NUDGE_VIA and r.get("nudge_via") != "both":
+        out["nudge_via"] = r.get("nudge_via")
+    return out
 
 
 def normalize(raw: Any) -> dict[str, Any]:
@@ -337,7 +347,9 @@ async def ws_daily_set(hass: HomeAssistant, connection: websocket_api.ActiveConn
         raw["nudge_until"] = msg["nudge_until"]
     if "people" in msg:
         merged = dict(raw.get("people") or {})
-        merged.update(msg["people"])
+        # per person, merged: the 🧺 window sends mode/amount/nudge, and must not wipe what their profile set (2026.12.1.2)
+        for u, pr in (msg["people"] or {}).items():
+            merged[u] = {**(merged.get(u) or {}), **(pr if isinstance(pr, dict) else {})}
         raw["people"] = merged
     dc.config = normalize(raw)
     await dc.save()
@@ -368,6 +380,90 @@ async def ws_deal_now(hass: HomeAssistant, connection: websocket_api.ActiveConne
     connection.send_result(msg["id"], {"dealt": [{"user_id": u, "chore_id": c["id"], "title": c["title"]} for u, c in dealt]})
 
 
+# -- a person's own nudges, from their profile (2026.12.1.2) -----------------------------------------------------------
+async def _may_edit_nudges(hass: HomeAssistant, connection: Any, dc: "DailyChores", msg: dict, target: str) -> bool:
+    """Yourself (unless you have a child account), or a grown-up who can assign chores."""
+    from .chores_websocket_api import _effective_actor, _has_permission_ctx  # noqa: PLC0415
+
+    uid, admin = await _effective_actor(hass, connection, dc.entry_data, msg)
+    if _has_permission_ctx(dc.entry_data, uid, admin, PERMISSION_ASSIGN):
+        return True
+    if uid != target:
+        return False
+    settings = {}
+    store = dc.entry_data.get("settings_store")
+    if store is not None:
+        try:
+            settings = await store.async_load() or {}
+        except Exception:  # noqa: BLE001
+            settings = {}
+    prof = ((settings.get("userProfiles") or {}).get(target)) or {}
+    return not prof.get("isChildAccount")
+
+
+def _nudge_view(dc: "DailyChores", target: str) -> dict[str, Any]:
+    p = (dc.config.get("people") or {}).get(target) or {}
+    return {"user_id": target, "daily": p.get("mode", "off"), "amount": p.get("amount", 0), "nudge": p.get("nudge", "off"),
+            "nudge_until": p.get("nudge_until"), "house_until": dc.config.get("nudge_until"), "nudge_via": p.get("nudge_via", "both")}
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "family_hub/chores/nudge_get",
+    vol.Required("user_id"): str,
+    vol.Optional("elevation_token"): str,
+})
+@websocket_api.async_response
+async def ws_nudge_get(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    dc = _get(hass)
+    if dc is None:
+        connection.send_error(msg["id"], "not_found", "Family Hub is not set up")
+        return
+    out = _nudge_view(dc, msg["user_id"])
+    out["can_edit"] = await _may_edit_nudges(hass, connection, dc, msg, msg["user_id"])
+    connection.send_result(msg["id"], out)
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "family_hub/chores/nudge_set",
+    vol.Required("user_id"): str,
+    vol.Optional("nudge"): vol.In(("off", "gentle", "more")),
+    vol.Optional("nudge_until"): vol.Any(str, None),
+    vol.Optional("nudge_via"): vol.In(NUDGE_VIA),
+    vol.Optional("elevation_token"): str,
+})
+@websocket_api.async_response
+async def ws_nudge_set(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    dc = _get(hass)
+    if dc is None:
+        connection.send_error(msg["id"], "not_found", "Family Hub is not set up")
+        return
+    target = msg["user_id"]
+    if not await _may_edit_nudges(hass, connection, dc, msg, target):
+        connection.send_error(msg["id"], "forbidden", "Only they or a grown-up can change their nudges.")
+        return
+    people = dict(dc.config.get("people") or {})
+    cur = dict(people.get(target) or {})
+    if cur.get("mode", "off") == "off":
+        connection.send_error(msg["id"], "daily_off", "Nudges are about daily chores, and daily chores are off for them.")
+        return
+    if "nudge" in msg:
+        cur["nudge"] = msg["nudge"]
+    if "nudge_until" in msg:
+        cur["nudge_until"] = msg["nudge_until"] if isinstance(msg["nudge_until"], str) and _TIME_RE.match(msg["nudge_until"]) else None
+        if cur["nudge_until"] is None:
+            cur.pop("nudge_until")
+    if "nudge_via" in msg:
+        cur["nudge_via"] = msg["nudge_via"]
+    people[target] = cur
+    raw = dict(dc.config)
+    raw["people"] = people
+    dc.config = normalize(raw)
+    await dc.save()
+    out = _nudge_view(dc, target)
+    out["can_edit"] = True
+    connection.send_result(msg["id"], out)
+
+
 def register(hass: HomeAssistant) -> None:
-    for cmd in (ws_daily_get, ws_daily_set, ws_deal_now):
+    for cmd in (ws_daily_get, ws_daily_set, ws_deal_now, ws_nudge_get, ws_nudge_set):
         websocket_api.async_register_command(hass, cmd)

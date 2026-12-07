@@ -27,7 +27,7 @@ function HomepageHeader() {
         <p className={styles.heroBlurb}>
           A 13-card dashboard ecosystem for Home Assistant &mdash; calendar,
           meal planning, chores, rewards, goals, routines, a live
-          who&rsquo;s-home view and a kids&rsquo; own Companion screen, in 10 themes and 8 languages &mdash; built to
+          who&rsquo;s-home view, shopping lists and a Companion screen for every age, in 10 themes and 8 languages &mdash; built to
           compete with commercial family-hub tablets while running entirely
           on infrastructure you already own.
         </p>

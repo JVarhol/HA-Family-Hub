@@ -50,48 +50,32 @@ a granular per-person permissions system.
   "Awaiting approval"; anyone with verify permission taps **Approve** (pays
   out its star value, extends a 🔥 streak if it was on time) or **Reject**
   ("↩ Sent back", with an optional note, reopens it for a redo).
-- **Recurrence, two independent ways**: a plain schedule (every N days, or
-  specific days of the week) that reopens the chore once it's both
-  approved and due again. It opens as its due day begins, so it can be
-  done any time that day, and keeps its due time; and/or a sensor-driven auto-create trigger (an HA
-  entity state change, e.g. "Dryer finished") that cycles it back to open
-  on its own. A separate auto-complete trigger can also mark a chore done
-  automatically from a sensor.
-<a id="when-someones-away"></a>
-
-- **When someone's away** (2026.11.1.7+): Family Hub knows who's away from
-  the day badges on the calendar (a custody schedule, say: see
-  [Badges: who's where](/docs/features/calendar-and-layout#badges-whos-where)).
-  Each chore's **If they're away** setting, on the main form, decides what
-  happens on a day its person is away:
-  - **Give it to the next person who's home** (the default for a rotation).
-    The turn doesn't move on, so it's theirs again when they're back.
-  - **Put it in the Chore Bin**, for whoever's home to claim.
-  - **Skip it that day** (the default for a chore that's one person's, like
-    "Make your bed"). A one-off chore stays theirs for when they're back.
-
-  Nobody loses stars for a chore while they're away, or while covering for
-  someone who is. Their column says **Away today** and shows no routine, a
-  covered chore says **Covering for Emma**, and the Schedule view shows
-  skipped days and who's covering. Chore Bin and first-come chores aren't
-  anyone's, so being away doesn't change them.
-
-![Leo's column on a day he's away](/img/screenshots/chores-away.webp)
-
+- **Calendar recurrence and entity triggers**: repeat dates stay anchored to the
+  initial schedule, independently of completion and approval. Availability defaults
+  to 00:00 in the Home Assistant timezone, or a chosen time. A sensor-driven
+  auto-create trigger can reopen an approved or expired chore without moving its
+  calendar; an auto-complete trigger can mark available work done.
+- **Due, Start later and expiry**: the form asks one question, **Due**. For a
+  one-off it's a date and time; for a repeating chore it's a time of day ("7 PM").
+  Leave it blank if the chore is never late. **Start later** (closed until you
+  tap it) picks when the chore opens; nobody can do it before then. **More
+  options** holds **Automatic expiration**: the chore closes by itself a set
+  time after it opens, without costing anyone stars.
 - **Dependencies, rotation groups, and notes**: a chore can require other
   chores be approved first, cycle through an ordered rotation group of
   people, and carry a free-text Notes field.
 - **The chore form, field by field**: **Pick from library…**, **Title**,
   **Assignment mode** (buttons), **Assigned to** (Direct mode), **Star
-  value**, **Due date**, reminder times and **Overdue penalty**, then three
-  collapsible sections:
-  - **Repeat**: a quick pick of **Does not repeat**, **Daily**, **Weekly on
+  value**, then **Due**, **Recurs**, **Start later**, **More options**
+  (expiration), reminder times and **Overdue penalty**.
+  **Advanced Settings** and **Automate** retain their existing accordions:
+  - **Recurrence**: a quick pick of **Does not repeat**, **Daily**, **Weekly on
     (that day)**, **Monthly on the (third Wednesday)**, **Every weekday
     (Monday to Friday)**, or **Custom…**: every N **days, weeks or
     months**; specific days of the week; or **a specific week each month**
     (the 1st, 2nd, 3rd, 4th or last chosen weekday, or the first weekend of
-    the month). **Due … after it recurs** sets the new due time each time it
-    comes round: immediately, or 1 hour up to 1 week after it recurs.
+    the month). Under **Start later**, **Availability time** sets when each
+    repeat opens (Home Assistant timezone; blank means midnight).
   - **Advanced Settings**: **❗ Mark as important** (always sorts to the
     top, with a ❗ badge); **📅 Show on the calendar on its due date** (see
     below); **Approval** (Requires approval / Doesn't require
@@ -183,6 +167,48 @@ a granular per-person permissions system.
   that person a chore, tick it off to mark it done (it shows as done with
   "Waiting for approval" until approved), rename it or delete it.
 
+### Daily chores
+
+Load up the chores once, and each person is dealt a few every day (2026.12.1+). Pick how much each person gets: a number of chores (**2 chores a day**) or an amount of time (**30 minutes a day**).
+
+![The Chores card with each person's bin under their chores: 3 in their bin, about 35 min, 2 chores a day, 2 dealt today](/img/screenshots/chores-daily-board.webp)
+
+1. **Say how long chores take.** A chore's form has **Takes about (minutes)**. It shows on the chore as **⏱ 15 min**. A chore without one counts as 10 minutes.
+2. **Load their bins.** Tick **🧺 Keep in their bin** on a chore assigned to one person: it waits in their bin, off their list, until it's dealt to them. Chores in the **Chore Bin** can be dealt to anyone.
+3. **Set the amounts.** Tap **🧺** at the top of the Chores card (grown-ups only): set the **Deal time** for Monday to Friday and for Saturday and Sunday (7:00 AM for both unless you change them) and, for each person, **Off**, **Chores a day** or **Minutes a day**.
+
+![Daily chores: the deal time, and Emma on 2 chores a day, Leo on 20 minutes a day](/img/screenshots/chores-daily-settings.webp)
+
+Every day at the deal time, everyone is topped up to their amount:
+
+- **Most urgent first**: chores marked important, then chores with a due date (soonest first, so overdue ones come first), then their own bin before the Chore Bin, then the oldest.
+- **Leftovers stay theirs.** A chore they didn't finish yesterday stays on their list and counts toward today's amount, so they get fewer new ones.
+- **Minutes**: chores are added while they fit in the time. Someone with nothing dealt always gets at least one, even if it's longer.
+- **Fair turns**: people take turns, one chore at a time, so the Chore Bin is shared out evenly.
+- **Away** (from the calendar's day badges): nothing is dealt that day.
+- A chore that repeats goes back into the bin each time it comes round, to be dealt again.
+
+Under each person's chores, **🧺** shows what's in their bin and about how long it is, their amount, and how many were dealt today. **See** lists their bin (tap one to change it). **＋ One more** deals them the next most urgent chore now; a child can tap it on their own column when they want another. **Deal now** in the 🧺 window deals everyone straight away.
+
+![Emma's bin: Vacuum the stairs, Fold towels and Wipe the bathroom sink, with how long each takes](/img/screenshots/chores-daily-bin.webp)
+
+#### Nudges
+
+Made for brains that tune out a reminder they've seen too many times (2026.12.1+). In the **🧺** window, each person with a daily amount can have **No nudges**, **Gentle nudges** (up to 2 a day) or **More nudges** (up to 3), between that day's deal time and **No nudges after** (8:00 PM unless you change it). Each person can also set their own nudges, their own **No nudges after** time and where nudges go (phone, Companion or both) under **Chore nudges** in their [profile](/docs/settings-modal#member-profiles) (2026.12.1.2+).
+
+![Emma's Feed the cat marked Try this one on the Chores card](/img/screenshots/chores-nudge-board.webp)
+
+- **One chore, the quickest one left.** Not "you have 3 chores": a nudge names a single chore and about how long it takes. The board marks it **👉 Try this one**.
+- **Never the same twice in a row.** The wording, the heading and the emoji change every time ("Quick win: Feed the cat (5 min)", "Got 5 min? Feed the cat 🌱", "Tiny one: Fold towels. Just start it, 10 min tops."). If they have a Companion screen, the nudges take turns between their phone and that screen.
+- **Starting is one tap.** The notification has **Start 5-min timer** (starts a 5-minute timer and marks the chore in progress), **Swap for another** (a different chore straight away; the swapped one isn't suggested again that day) and **Not today** (no more nudges today).
+- **It backs off.** A nudge nobody answers makes the next one wait twice as long, and after two in a row they stop for the day. Doing a chore or tapping a button resets that. The phone only ever shows the latest nudge.
+- **Momentum, no guilt.** Finishing a dealt chore can bring one "Nice, that's 2 today! One more? Fold towels (10 min)" (at most 2 a day, never right after another nudge), or "Want one more from your bin?" with **Give me one**.
+- **For automations:** every nudge fires `family_hub_chore_nudge` (`user_id`, `chore_id`, `title`, `message`, `kind`), so a speaker can say it or a lamp can change colour.
+
+Nudges go to the phones in the person's **Notify targets** (Settings → Users). The nudges themselves are in English for now.
+
+Chores waiting in a bin don't show anywhere else (the Companion, Today, the calendar, the chore schedule, the to-do lists), aren't reminded about, and never cost stars for being overdue, until they're dealt.
+
 ### Chore schedule
 
 The **📅** button at the top of the Chores card (v1.168.89+) swaps the board for an overview of when every chore is due, so you can look ahead and spread the work out. Tap it again to go back to the board. Each screen remembers which one it shows.
@@ -197,11 +223,20 @@ The **📅** button at the top of the Chores card (v1.168.89+) swaps the board f
 
 <img src="/HA-Family-Hub/img/screenshots/chores-schedule-phone.webp" alt="The month schedule on a phone: a count on each day" width="320" />
 
-- **Repeating chores show ahead.** A chore that repeats every few days, on set weekdays, or on the "first Saturday" of the month shows on each day it will come round, assuming each one is done on its day. These are **faded**, since the dates move if one is done late. Auto-rotation chores show whose turn each one will be (marked **↻**). Chores that come round from a sensor (Automate) can't be predicted, so only the current one shows.
+- **Repeating chores show ahead.** A chore that repeats every few days, on set weekdays, or on the "first Saturday" of the month shows on each day it will come round, on its anchored calendar. These are **faded** because they are future occurrences; late completion does not move their dates. Auto-rotation chores show whose turn each one will be (marked **↻**). Chores that come round from a sensor (Automate) can't be predicted, so only the current one shows.
 - **Badges**: **Overdue** (red), **Waiting for approval**, and **✓ Done** for chores already done in that week.
 - **Summary** at the top: how many are left to do, overdue, waiting for approval and done, and the stars still to earn.
 - **No due date**: open chores without a due date are listed at the bottom, so nothing is missed.
 - The **name pills** and the card's **People on this card** setting narrow the schedule the same way they narrow the board, so a kid's dashboard shows only their chores.
+- **Edit while waiting**: recurring chores marked approved or expired remain
+  editable with the existing edit permission. Ordinary edits apply to the next
+  occurrence without reopening the closed one or moving its next date. Changing
+  recurrence days, frequency, time or next date recalculates future availability.
+  The editor shows the next date and hour, not the original start. Changing only
+  the hour keeps that next day; an explicit future date can add a second occurrence
+  today. Past explicit schedules are rejected. Activation at the planned time uses
+  normal absence and HA event handling. Direct reassignment also
+  needs assignment permission. Submitted completions retain their approval workflow.
 - **Tap a chore** to open its details (and **Edit**, if you're allowed). A projected repeat opens the chore as it is now.
 - Star requests aren't shown. It updates whenever a chore changes.
 
@@ -340,6 +375,10 @@ The **📅** button at the top of the Chores card (v1.168.89+) swaps the board f
 - **One household-wide switch**: Settings → General → "Routines", off by
   default; once on, everyone gets the three checklist accordions on their
   own Chores column.
+
+### Medicines in routines
+
+When someone has medicines in **Settings → their profile → Medicines**, each dose today shows up in their routines with its emoji: before noon in Morning, before 5 PM in Afternoon, then Bedtime. Tick it to mark it taken (untick to take that back). It counts in the missed-dose alerts, refill counts and history just like marking it on the Companion. Only the person and the grown-ups see these steps. Change the medicine itself in Settings, not in the routine; turn off **Show each dose in their routines** there to leave them out.
 
 ## Permissions
 

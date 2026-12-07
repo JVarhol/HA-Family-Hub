@@ -22,6 +22,7 @@ features described in its own section below.
 - **Whole-week meal templates**: save an entire week's plan as a named
   template ("Taco Tuesday week", "Camping week", etc.) and apply it to any
   week with one click.
+- **A Meals card** (2026.12.2+): [`custom:family-hub-meals-card`](/docs/cards/meals) is the calendar locked to the Meals view, for a screen that only shows meals.
 - **Meals in their own view** (optional, 2026.11.1+): Settings → Menu Blocks → **Meals in their own view** adds
   **Meals** next to Week, Day and Month in the view menu and moves all the meals there. The Meals view is the week
   with only the meals in each day, big and easy to read, with **Edit** to rearrange them; Week, Month and Agenda

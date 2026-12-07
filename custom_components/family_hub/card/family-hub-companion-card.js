@@ -1675,7 +1675,9 @@ if (!window.__fhHolidayTheme) {
       const uid = this._uid();
       const now = Date.now();
       return (this._chores || []).filter((c) => c && c.assigned_to === uid && c.status === "open")
-        .filter((c) => !c.due_date || new Date(c.due_date).getTime() < now + 86400000)
+        .filter((c) => (!c.available_at || Date.parse(c.available_at) <= now)
+          && (!c.expires_at || Date.parse(c.expires_at) > now)
+          && (!c.recur_next_due || Date.parse(c.recur_next_due) > now))
         .sort((a, b) => (!!b.important - !!a.important) || ((a.due_date ? Date.parse(a.due_date) : 9e15) - (b.due_date ? Date.parse(b.due_date) : 9e15)));
     }
     _myTimers() {
@@ -3036,6 +3038,7 @@ if (!window.__fhHolidayTheme) {
       if (cfg.screensaverSource === "video") return { kind: "video", url: cfg.screensaverVideoUrl || "" };
       if (cfg.screensaverSource === "camera") return { kind: "camera", entity: cfg.screensaverCamera || "" };
       const h = (this._settings && this._settings.screenSaver) || {};
+      if (h.sourceType === "iframe") return { kind: "iframe", url: /^(https?:\/\/|\/)/i.test(h.iframeUrl || "") ? h.iframeUrl : "" };
       return h.sourceType === "camera" ? { kind: "camera", entity: h.cameraEntity || "" } : { kind: "video", url: h.videoUrl || "" };
     }
     _ssDue() {
@@ -3057,6 +3060,8 @@ if (!window.__fhHolidayTheme) {
       if (!on) {
         const v = layer.querySelector("video");
         if (v) { try { v.pause(); } catch (e) { /* ok */ } }
+        // a web page is unloaded while awake, and loaded fresh next time
+        if (layer.querySelector("iframe")) { layer.innerHTML = ""; this._ssKey = null; }
         return;
       }
       const src = this._ssSource();
@@ -3064,9 +3069,12 @@ if (!window.__fhHolidayTheme) {
       if (this._ssKey !== key) {
         this._ssKey = key;
         this._ssKind = src.kind;
+        // 2026.12.2.1: a web page (the household's "Web page" screensaver) - touches pass through to wake the screen
         layer.innerHTML = (src.kind === "video"
           ? "<video class=\"ss-media\" muted loop autoplay playsinline src=\"" + esc(src.url) + "\"></video>"
-          : "<img class=\"ss-media\" alt=\"\">") + "<div class=\"ss-clock\">" + this._clockHtml("clock-small") + "</div>";
+          : src.kind === "iframe"
+            ? "<iframe class=\"ss-media\" style=\"border:0;pointer-events:none\" sandbox=\"allow-scripts allow-same-origin\" allow=\"autoplay; fullscreen\" referrerpolicy=\"no-referrer\" title=\"Screensaver\" src=\"" + esc(src.url) + "\"></iframe>"
+            : "<img class=\"ss-media\" alt=\"\">") + "<div class=\"ss-clock\">" + this._clockHtml("clock-small") + "</div>";
       }
       if (src.kind === "camera" && !was) this._ssCamera();
       const v = layer.querySelector("video");

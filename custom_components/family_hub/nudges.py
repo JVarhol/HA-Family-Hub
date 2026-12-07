@@ -126,7 +126,13 @@ async def _deliver(dc: Any, uid: str, st: dict[str, Any], chore: Optional[dict[s
             has_screen = isinstance(profile.get("companion"), dict)
         except Exception:  # noqa: BLE001
             has_screen = False
-    # take turns between their phone and their Companion screen, so it doesn't always look the same
+    # take turns between their phone and their Companion screen, so it doesn't always look the same -
+    # unless they picked one in their profile (2026.12.1.2)
+    via = ((dc.config.get("people") or {}).get(uid) or {}).get("nudge_via", "both")
+    if via == "phone":
+        has_screen = False
+    elif via == "companion":
+        targets = []
     channel = "phone" if targets else ("screen" if has_screen else None)
     if targets and has_screen and kind == "nudge":
         channel = "screen" if st.get("channel") == "phone" else "phone"
@@ -183,6 +189,12 @@ async def send_nudge(dc: Any, uid: str, now: datetime, rng: Optional[random.Rand
     return True
 
 
+def until_for(dc: Any, uid: str) -> int:
+    """Minutes after midnight when nudges stop for them: their own time (2026.12.1.2), else the house's."""
+    p = (dc.config.get("people") or {}).get(uid) or {}
+    return _minutes(p.get("nudge_until") or dc.config.get("nudge_until") or "20:00")
+
+
 async def tick(dc: Any, now: datetime, rng: Optional[random.Random] = None) -> None:
     """Every minute, for everyone with nudges on."""
     rng = rng or random.Random()
@@ -191,13 +203,14 @@ async def tick(dc: Any, now: datetime, rng: Optional[random.Random] = None) -> N
     from .daily_chores import deal_time_for  # noqa: PLC0415
 
     # nudges start from that day's deal time (Saturdays and Sundays can have their own)
-    start, until = _minutes(deal_time_for(dc.config, now.date())), _minutes(dc.config.get("nudge_until") or "20:00")
+    start = _minutes(deal_time_for(dc.config, now.date()))
     changed = False
     for uid, p in (dc.config.get("people") or {}).items():
         level = LEVELS.get(p.get("nudge"))
         if not level:
             continue
         st = _state(dc, uid, today)
+        until = until_for(dc, uid)
         if st["stopped"] or st["sent"] >= level["cap"] or nowm < start or nowm >= until:
             continue
         if not open_dealt(dc.entry_data["chores"], uid):
@@ -296,7 +309,7 @@ async def on_chore_event(dc: Any, data: dict[str, Any], now: Optional[datetime] 
     nowm = now.hour * 60 + now.minute
     last = datetime.fromisoformat(st["last_at"]) if st.get("last_at") else None
     quiet = last is not None and now - last < timedelta(minutes=MOMENTUM_QUIET)
-    if st["stopped"] or st["momentum"] >= MOMENTUM_CAP or quiet or nowm >= _minutes(dc.config.get("nudge_until") or "20:00"):
+    if st["stopped"] or st["momentum"] >= MOMENTUM_CAP or quiet or nowm >= until_for(dc, uid):
         await dc.save()
         return
     chores = dc.entry_data["chores"]

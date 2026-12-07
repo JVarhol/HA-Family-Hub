@@ -1206,7 +1206,7 @@ if (!window.__familyHubScreenSaver) {
     let widgetEls = {};
 
     function defaultSettings() {
-      return { screenSaver: { sourceType: "video", videoUrl: "", cameraEntity: "", idleSeconds: 180, usersEnabled: {}, returnDashboardPath: "" }, screenSaverWidgets: [] };
+      return { screenSaver: { sourceType: "video", videoUrl: "", iframeUrl: "", cameraEntity: "", idleSeconds: 180, usersEnabled: {}, returnDashboardPath: "" }, screenSaverWidgets: [] };
     }
     // Same this-device-only localStorage key as the main calendar card's own _getScreenSaverHiddenWidgetIds - kept in sync by hand
     function getScreenSaverHiddenWidgetIds() {
@@ -1253,7 +1253,9 @@ if (!window.__familyHubScreenSaver) {
       const defaults = defaultSettings();
       if (!parsed || typeof parsed !== "object") return defaults;
       const ss = parsed.screenSaver && typeof parsed.screenSaver === "object" ? parsed.screenSaver : {};
-      const sourceType = ss.sourceType === "camera" ? "camera" : "video";
+      const sourceType = ["camera", "iframe"].includes(ss.sourceType) ? ss.sourceType : "video";
+      // 2026.12.2.1: a web page shown in a frame - only an http(s) link or a path on this Home Assistant
+      const iframeUrl = typeof ss.iframeUrl === "string" && /^(https?:\/\/|\/)/i.test(ss.iframeUrl.trim()) ? ss.iframeUrl.trim() : "";
       const videoUrl = typeof ss.videoUrl === "string" ? ss.videoUrl.trim() : defaults.screenSaver.videoUrl;
       const cameraEntity = typeof ss.cameraEntity === "string" ? ss.cameraEntity.trim() : defaults.screenSaver.cameraEntity;
       let idleSeconds = Number.isFinite(ss.idleSeconds) ? Math.round(ss.idleSeconds) : parseInt(ss.idleSeconds, 10);
@@ -1267,7 +1269,7 @@ if (!window.__familyHubScreenSaver) {
       }
       const returnDashboardPath = normalizeDashboardPath(ss.returnDashboardPath);
       const screenSaverWidgets = normalizeScreenSaverWidgets(parsed.screenSaverWidgets);
-      return { screenSaver: { sourceType, videoUrl, cameraEntity, idleSeconds, usersEnabled, returnDashboardPath }, screenSaverWidgets };
+      return { screenSaver: { sourceType, videoUrl, iframeUrl, cameraEntity, idleSeconds, usersEnabled, returnDashboardPath }, screenSaverWidgets };
     }
     function getSettings() {
       return settingsCache || defaultSettings();
@@ -1293,7 +1295,7 @@ if (!window.__familyHubScreenSaver) {
       if (!hass || !hass.user || !hass.user.id) return false;
       const ss = getSettings().screenSaver;
       if (!ss) return false;
-      const hasSource = ss.sourceType === "camera" ? !!ss.cameraEntity : !!ss.videoUrl;
+      const hasSource = ss.sourceType === "camera" ? !!ss.cameraEntity : ss.sourceType === "iframe" ? !!ss.iframeUrl : !!ss.videoUrl;
       if (!hasSource) return false;
       return !!(ss.usersEnabled && ss.usersEnabled[hass.user.id]);
     }
@@ -1339,6 +1341,15 @@ if (!window.__familyHubScreenSaver) {
       Object.assign(img.style, { width: "100%", height: "100%", objectFit: "cover", background: "#000", display: "none" });
       el.appendChild(video);
       el.appendChild(img);
+      // 2026.12.2.1: a web page source - no touches (a tap still wakes the screen), sandboxed so it can't navigate the dashboard
+      const frame = document.createElement("iframe");
+      frame.className = "screensaver-iframe";
+      frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+      frame.setAttribute("allow", "autoplay; fullscreen");
+      frame.setAttribute("referrerpolicy", "no-referrer");
+      frame.setAttribute("title", "Screensaver");
+      Object.assign(frame.style, { position: "absolute", top: "0", left: "0", width: "100%", height: "100%", border: "0", background: "#000", pointerEvents: "none", display: "none" });
+      el.appendChild(frame);
       const widgetsLayer = document.createElement("div");
       widgetsLayer.className = "screensaver-widgets";
       Object.assign(widgetsLayer.style, { position: "absolute", top: "0", left: "0", right: "0", bottom: "0", pointerEvents: "none" });
@@ -1399,7 +1410,22 @@ if (!window.__familyHubScreenSaver) {
       renderWidgets(overlay);
       const videoEl = overlay.querySelector(".screensaver-video");
       const imgEl = overlay.querySelector(".screensaver-camera-image");
-      if (ss.sourceType === "camera") {
+      const frameEl = overlay.querySelector(".screensaver-iframe");
+      if (frameEl && ss.sourceType !== "iframe") {
+        frameEl.style.display = "none";
+        if (frameEl.getAttribute("src")) frameEl.removeAttribute("src");
+      }
+      if (ss.sourceType === "iframe") {
+        if (videoEl) {
+          videoEl.pause();
+          videoEl.style.display = "none";
+        }
+        if (imgEl) imgEl.style.display = "none";
+        if (frameEl) {
+          frameEl.style.display = "";
+          if (frameEl.getAttribute("src") !== ss.iframeUrl) frameEl.setAttribute("src", ss.iframeUrl);
+        }
+      } else if (ss.sourceType === "camera") {
         if (videoEl) {
           videoEl.pause();
           videoEl.style.display = "none";
@@ -1426,6 +1452,9 @@ if (!window.__familyHubScreenSaver) {
       overlay.style.display = "none";
       const videoEl = overlay.querySelector(".screensaver-video");
       if (videoEl) videoEl.pause();
+      // unload the web page while awake, so it isn't running behind the dashboard
+      const frameEl = overlay.querySelector(".screensaver-iframe");
+      if (frameEl && frameEl.getAttribute("src")) frameEl.removeAttribute("src");
       if (cameraInterval) {
         clearInterval(cameraInterval);
         cameraInterval = null;
@@ -3370,6 +3399,7 @@ class FamilyHubRewardsCard extends HTMLElement {
       <div class="modal-overlay create-reward-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay star-history-modal"><div class="modal-box star-history-box"></div></div>
       <div class="modal-overlay gift-stars-modal"><div class="modal-box"></div></div>
+      <div class="modal-overlay claim-for-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay manage-stars-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay reject-modal"><div class="modal-box"></div></div>
       <div class="modal-overlay kiosk-login-overlay">
@@ -3432,6 +3462,10 @@ class FamilyHubRewardsCard extends HTMLElement {
     // a timed reward's Claim starts the countdown (and spends
     // the stars) in one backend call instead of just logging a redemption.
     if (claimBtn) {
+      // GitHub #50: someone else can claim it too (a grown-up claiming for a child) - ask who it's for
+      const item = this._catalog.find((it) => it.id === claimBtn.dataset.id);
+      const targets = item ? this._claimTargets(item) : [];
+      if (targets.some((u) => u.id !== this._myUserId())) return this._openClaimForModal(item, targets);
       return Number(claimBtn.dataset.timer) > 0
         ? this._startRewardTimer(claimBtn.dataset.id)
         : this._claim(claimBtn.dataset.id);
@@ -3527,6 +3561,56 @@ class FamilyHubRewardsCard extends HTMLElement {
     }
   }
 
+  // GitHub #50: who a reward can be claimed for right now. Only for someone allowed to manage rewards (an admin, or
+  // reward-override permission): the people it's for who have the stars (and, for a timed reward, no reward timer running).
+  // The signed-in person is in it only when they can claim it themselves.
+  _claimTargets(item) {
+    if (!item || !this._hasPermission("can_override_rewards")) return [];
+    const cost = Number(item.cost_stars) || 0;
+    const timed = Number(item.timer_minutes) > 0;
+    const people = this._limitToConfiguredPeople(this._memberUsers(), (u) => u.id);
+    const me = this._myUserId();
+    if (me && !people.some((u) => u.id === me) && this._users.some((u) => u.id === me)) people.push(this._users.find((u) => u.id === me));
+    return people.filter((u) => u && this._rewardFor(item, u.id)
+      && (this._balances[u.id] || 0) >= cost
+      && !(timed && this._rewardTimerFor(u.id)));
+  }
+  _openClaimForModal(item, targets) {
+    const overlay = this._root.querySelector(".claim-for-modal");
+    if (!overlay) return;
+    const box = overlay.querySelector(".modal-box");
+    const rows = targets.map((u) => `<button type="button" class="claim-for-person" data-user="${this._escAttr(u.id)}" style="--pill-c:${this._userColor(u.id)}">
+        <span class="claim-for-dot"></span><span class="claim-for-name">${this._esc(u.name)}${u.id === this._myUserId() ? ` <small>(${this._esc(this._t("rewards.claim_for.you", "you"))})</small>` : ""}</span><span class="claim-for-stars">&#11088; ${this._balances[u.id] || 0}</span></button>`).join("");
+    box.innerHTML = `<h2>${item.icon || "&#127873;"} ${this._esc(this._t("rewards.claim_for.title", "Who's getting %title%?", { title: item.title }))}</h2>
+      <p class="claim-for-hint">${this._esc(this._t("rewards.claim_for.hint", "%n% stars come off their balance.", { n: Number(item.cost_stars) || 0 }))}</p>
+      <div class="claim-for-list">${rows}</div>
+      <div class="modal-actions"><button type="button" class="cancel-btn claim-for-cancel">${this._esc(this._t("common.cancel", "Cancel"))}</button></div>`;
+    box.querySelector(".claim-for-cancel").addEventListener("click", () => overlay.classList.remove("open"));
+    box.querySelectorAll(".claim-for-person").forEach((b) => b.addEventListener("click", async () => {
+      overlay.classList.remove("open");
+      await this._claimFor(item, b.dataset.user);
+    }));
+    overlay.classList.add("open");
+  }
+  async _claimFor(item, uid) {
+    const me = this._myUserId();
+    const statusEl = this._root.querySelector(`.catalog-item[data-id="${item.id}"] .claim-status`);
+    const timed = Number(item.timer_minutes) > 0;
+    try {
+      const msg = timed
+        ? { type: "family_hub/timers/start_reward", item_id: item.id, client_id: this._familyHubClientId() }
+        : { type: "family_hub/rewards/redeem", item_id: item.id };
+      if (uid !== me) msg.user_id = uid;
+      await this._hass.connection.sendMessagePromise(this._kioskMsg(msg));
+      if (timed) await this._fetchTimers();
+      await this._fetchRewardsState();
+      this._render();
+      const el = this._root.querySelector(`.catalog-item[data-id="${item.id}"] .claim-status`);
+      if (el && uid !== me) el.textContent = this._t("rewards.claim_for.done", "🎉 Claimed for %name%", { name: this._userName(uid) });
+    } catch (e) {
+      if (statusEl) statusEl.textContent = (e && e.message) || this._t("rewards.catalog.not_enough_stars", "Not enough stars yet.");
+    }
+  }
   async _claim(itemId) {
     const statusEl = this._root.querySelector(`.catalog-item[data-id="${itemId}"] .claim-status`);
     try {
@@ -4273,6 +4357,10 @@ class FamilyHubRewardsCard extends HTMLElement {
          </div>`
       : "";
     const claimLabel = mode === "banked" ? this._t("common.add", "Add") : timerMinutes > 0 ? this._t("rewards.catalog.use_btn", "Use") : this._t("rewards.catalog.claim_btn", "Claim");
+    // GitHub #50: a grown-up who manages rewards (usually with no stars of their own) can claim it for someone who has the stars
+    const selfOk = affordable && !blockedByOtherTimer && !isMyRunningItem;
+    const forOthers = this._claimTargets(item).some((u) => u.id !== this._myUserId());
+    const claimEnabled = selfOk || forOthers;
     return `
       <div class="catalog-item" data-id="${item.id}"${this._catalogAccentStyle(item)}>
         <div class="catalog-icon">${item.icon || "&#127873;"}</div>
@@ -4285,7 +4373,7 @@ class FamilyHubRewardsCard extends HTMLElement {
         ${Number(item.screen_minutes) > 0 ? `<div class="catalog-screen">&#128241; ${this._esc(this._t("screen.plus_min", "+%n% min", { n: Number(item.screen_minutes) }))}</div>` : ""}
         ${bankDisplay}
         ${runningRow}
-        <button class="claim-btn" data-id="${item.id}" data-timer="${timerMinutes}" ${affordable && !blockedByOtherTimer && !isMyRunningItem ? "" : "disabled"} ${blockedByOtherTimer ? `title="${this._t("rewards.catalog.blocked_by_other_timer_title", "You've already got &quot;%title%&quot; running", { title: this._esc(myRewardTimer.title || this._t("rewards.catalog.generic_reward", "a reward")) })}"` : ""}>${isMyRunningItem ? this._t("rewards.catalog.running_btn", "Running") : claimLabel}</button>
+        <button class="claim-btn" data-id="${item.id}" data-timer="${timerMinutes}" ${claimEnabled ? "" : "disabled"} ${blockedByOtherTimer && !forOthers ? `title="${this._t("rewards.catalog.blocked_by_other_timer_title", "You've already got &quot;%title%&quot; running", { title: this._esc(myRewardTimer.title || this._t("rewards.catalog.generic_reward", "a reward")) })}"` : ""}>${isMyRunningItem ? this._t("rewards.catalog.running_btn", "Running") : claimLabel}</button>
         ${useBankBtn}
         <div class="claim-status"></div>
         ${this._manageOpen ? `<button class="manage-edit-btn" data-id="${item.id}" title="${this._t("common.edit", "Edit")}">&#9998;</button><button class="manage-delete-btn" data-id="${item.id}" title="${this._t("rewards.catalog.remove_title", "Remove")}">&times;</button>` : ""}
@@ -4901,6 +4989,13 @@ class FamilyHubRewardsCard extends HTMLElement {
       .catalog-timer-running { display: flex; align-items: center; justify-content: center; gap: 4px; font-size: 12px; font-weight: 800; color: var(--fc-accent2); font-variant-numeric: tabular-nums; margin-top: 4px; }
       .catalog-timer-cancel-btn { border: none; background: transparent; color: var(--fc-text-secondary); cursor: pointer; font-size: 12px; padding: 0 2px; }
       .claim-status { font-size: 10px; color: var(--fc-accent3); min-height: 12px; }
+      .claim-for-hint { font-size: 13px; opacity: .75; margin: 0 0 10px; }
+      .claim-for-list { display: flex; flex-direction: column; gap: 8px; }
+      .claim-for-person { display: flex; align-items: center; gap: 10px; border: 2px solid var(--pill-c, var(--fc-border)); border-radius: 12px; background: var(--fc-card, #fff); color: var(--fc-text); padding: 10px 12px; font: inherit; font-size: 15px; font-weight: 700; cursor: pointer; text-align: left; }
+      .claim-for-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--pill-c, var(--fc-accent)); flex: none; }
+      .claim-for-name { flex: 1; }
+      .claim-for-name small { font-weight: 500; opacity: .6; }
+      .claim-for-stars { font-size: 13px; }
       .manage-delete-btn { position: absolute; top: 4px; right: 4px; border: none; background: none; color: var(--fc-accent3); font-size: 16px; cursor: pointer; }
       /* Edit sits just to the left of Delete, same absolute-corner treatment. */
       .manage-edit-btn { position: absolute; top: 4px; right: 26px; border: none; background: none; color: var(--fc-text-secondary); font-size: 14px; cursor: pointer; }
