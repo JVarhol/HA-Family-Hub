@@ -807,6 +807,8 @@ class FamilyHubActiveTimersCard extends HTMLElement {
       "--fc-surface-alt": this._hexToRgba(theme.colors.surfaceAlt, cardOpacity / 100),
       "--fc-surface2": this._hexToRgba(theme.colors.surface2, cardOpacity / 100),
       "--fc-glass-blur": `${glassBlur}px`,
+      // #57: no backdrop-filter at all without real glass - even blur(0px) costs a render pass on wall tablets
+      "--fc-glass-filter": glassBlur > 0 ? `blur(${glassBlur}px)` : "none",
     };
         // the theme's own background image (the Liquid Glass aurora, or any image a theme sets in Theme Builder) now paints behind this card too
     Object.assign(vars, this._fhThemeBgVars(theme.background));

@@ -289,7 +289,6 @@ async def apply(hass: HomeAssistant, entry_data: dict[str, Any], p: dict[str, An
             payload.update({"recur_type": "interval", "recur_interval_days": 2 if "INTERVAL=2" in rule else 1, "recur_interval_unit": "weeks"})
         elif rule.startswith("FREQ=MONTHLY"):
             payload.update({"recur_type": "interval", "recur_interval_days": 1, "recur_interval_unit": "months"})
-        settings = ctx.get("_settings") or {}
         try:
             chore_engine.create_chore(
                 entry_data["chores"], hass, payload, await chores_ws._make_is_chores_eligible(entry_data))
@@ -666,19 +665,23 @@ async def _meal_answer(hass: HomeAssistant, ctx: dict[str, Any], options: dict[s
             parsed = {}
         if not isinstance(parsed, dict):
             parsed = {}
-        if int(parsed.get("block") or 0) != block:
-            continue
+        own_block = int(parsed.get("block") or 0)
         name = it.get("summary") or ""
         cook = parsed.get("cook") or ""
-        if key == date_key:
-            explicit = (name, cook)
         lo_dates = [x for x in (parsed.get("leftoverDates") or []) if isinstance(x, str)]
         span = int(parsed.get("spanDays") or 1)
         if not lo_dates and span > 1:
             start = date.fromisoformat(key)
             lo_dates = [(start + timedelta(days=i)).isoformat() for i in range(1, span)]
-        if date_key in lo_dates:
+        # 2026.12.4 (#62): a leftover day can be in another meal (Monday's dinner as Tuesday's lunch)
+        lo_blocks = parsed.get("leftoverBlocks") if isinstance(parsed.get("leftoverBlocks"), dict) else {}
+        lo_block = lo_blocks.get(date_key)
+        if date_key in lo_dates and (lo_block if isinstance(lo_block, int) else own_block) == block:
             leftover = (name, cook)
+        if own_block != block:
+            continue
+        if key == date_key:
+            explicit = (name, cook)
         if parsed.get("recur") == "weekly":
             anchor = date.fromisoformat(key)
             if anchor.weekday() == target.weekday() and key <= date_key and (recurring is None or key > recurring[2]):

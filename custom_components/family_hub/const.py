@@ -257,10 +257,18 @@ ICON_URL = "/family_hub_static/icon.png"
 # Optional integration with a self-hosted Grocy instance, so the Meal Suggestions box can offer "Add from Grocy"
 CONF_GROCY_URL = "grocy_url"
 CONF_GROCY_API_KEY = "grocy_api_key"
+# 2026.12.3 (#11): off for a Grocy on HTTPS with its own (self-signed) certificate, which Home Assistant can't check
+CONF_GROCY_VERIFY_SSL = "grocy_verify_ssl"
 # Opt-in, off by default: powers both the card's "Expiring Soon" list and the Daily Digest's expiring-items counts.
 CONF_GROCY_EXPIRING_ENABLED = "grocy_expiring_enabled"
 # Same pattern as CONF_GROCY_EXPIRING_ENABLED, mirrored for the "Low Stock" list (products currently below their own min.
 CONF_GROCY_LOW_STOCK_ENABLED = "grocy_low_stock_enabled"
+# 2026.12.4: Mealie (Beta) - off until switched on under Configure > Mealie (Beta); see mealie.py
+CONF_MEALIE_ENABLED = "mealie_enabled"
+CONF_MEALIE_URL = "mealie_url"
+CONF_MEALIE_TOKEN = "mealie_token"
+CONF_MEALIE_VERIFY_SSL = "mealie_verify_ssl"
+CONF_MEALIE_SYNC_MEALPLAN = "mealie_sync_mealplan"
 # Superseded as of v116: there used to be a third, household-level gate here
 
 # Which Grocy recipes' ingredients have already been pushed onto Grocy's shopping list, per planning week

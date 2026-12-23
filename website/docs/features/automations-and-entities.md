@@ -123,4 +123,6 @@ Every screen that opens a Family Hub dashboard becomes a **device** in Home Assi
 
 So an automation can, say, switch the kitchen tablet to Agenda in the evening and back to Week in the morning, or turn its screen saver off during a party.
 
+A screen keeps its device (and entity IDs) even after weeks away (2026.12.4+). Devices not seen for 30 days are removed once a day; see [Settings → Devices](/docs/settings-modal#devices-tab-admin-only) to forget one sooner.
+
 The names above are the usual ones. Your exact entity IDs depend on people's names and any renames, so check Settings → Devices & services → Family Hub → Entities.

@@ -35,16 +35,20 @@ from .const import (
     CONF_DEFAULT_NOTIFY,
     CONF_GROCY_API_KEY,
     CONF_GROCY_URL,
+    CONF_GROCY_VERIFY_SSL,
+    CONF_MEALIE_ENABLED,
+    CONF_MEALIE_SYNC_MEALPLAN,
+    CONF_MEALIE_TOKEN,
+    CONF_MEALIE_URL,
+    CONF_MEALIE_VERIFY_SSL,
     CONF_INITIAL_GOALS_IN_CHORES,
     CONF_INITIAL_CALENDARS,
     CONF_INITIAL_GOALS_IN_REWARDS,
     CONF_INITIAL_MEMBER_USER_IDS,
     CONF_INITIAL_ROUTINES_ENABLED,
     CONF_INITIAL_USER_PROFILES,
-    CONF_MEAL_PLAN_ENTITY,
     CONF_OVERRIDES_TEXT,
     CONF_POLL_MINUTES,
-    CONF_REMINDERS_ENTITY,
     CONF_UPDATE_FILE,
     DAILY_DIGEST_NOTIFY_KEY,
     DEFAULT_DAILY_DIGEST_TIME,
@@ -104,6 +108,9 @@ def _build_grocy_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_GROCY_API_KEY, default=defaults.get(CONF_GROCY_API_KEY, "")
             ): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
+            vol.Optional(
+                CONF_GROCY_VERIFY_SSL, default=defaults.get(CONF_GROCY_VERIFY_SSL, True) is not False
+            ): selector.BooleanSelector(),
         }
     )
 
@@ -408,6 +415,7 @@ class FamilyHubConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._collected_options[CONF_GROCY_URL] = url
             if api_key:
                 self._collected_options[CONF_GROCY_API_KEY] = api_key
+            self._collected_options[CONF_GROCY_VERIFY_SSL] = user_input.get(CONF_GROCY_VERIFY_SSL, True) is not False
             return await self.async_step_notifications()
 
         return self.async_show_form(
@@ -610,7 +618,7 @@ class FamilyHubOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_menu(
             step_id="init",
             menu_options=[
-                "settings", "reminders", "grocy", "test_notify", "upcoming", "restore_backup", "update",
+                "settings", "reminders", "grocy", "mealie", "test_notify", "upcoming", "restore_backup", "update",
             ],
         )
 
@@ -649,6 +657,7 @@ class FamilyHubOptionsFlow(config_entries.OptionsFlow):
                     **self.config_entry.options,
                     CONF_GROCY_URL: url,
                     CONF_GROCY_API_KEY: api_key,
+                    CONF_GROCY_VERIFY_SSL: user_input.get(CONF_GROCY_VERIFY_SSL, True) is not False,
                 },
             )
 
@@ -656,6 +665,46 @@ class FamilyHubOptionsFlow(config_entries.OptionsFlow):
             step_id="grocy",
             data_schema=_build_grocy_schema(dict(self.config_entry.options)),
         )
+
+    async def async_step_mealie(self, user_input: dict[str, Any] | None = None):
+        """2026.12.4: Mealie (Beta). Off until switched on here; the step's description carries the Beta warning. The
+        connection is checked before it's saved (version and whose token it is), so a wrong URL or token says so here."""
+        errors: dict[str, str] = {}
+        placeholders = {"detail": ""}
+        current = dict(self.config_entry.options)
+        if user_input is not None:
+            on = bool(user_input.get(CONF_MEALIE_ENABLED))
+            url = (user_input.get(CONF_MEALIE_URL) or "").strip().rstrip("/")
+            token = (user_input.get(CONF_MEALIE_TOKEN) or "").strip() or current.get(CONF_MEALIE_TOKEN, "")
+            verify = user_input.get(CONF_MEALIE_VERIFY_SSL, True) is not False
+            if on and (not url or not token):
+                errors["base"] = "mealie_missing"
+            elif on:
+                from .mealie import MealieClient, MealieError
+                try:
+                    await MealieClient(self.hass, url, token, verify).about()
+                except MealieError as err:
+                    errors["base"] = "mealie_failed"
+                    placeholders["detail"] = str(err)[:200]
+            if not errors:
+                return self.async_create_entry(title="", data={
+                    **current,
+                    CONF_MEALIE_ENABLED: on,
+                    CONF_MEALIE_URL: url,
+                    CONF_MEALIE_TOKEN: token,
+                    CONF_MEALIE_VERIFY_SSL: verify,
+                    CONF_MEALIE_SYNC_MEALPLAN: bool(user_input.get(CONF_MEALIE_SYNC_MEALPLAN)),
+                })
+            current = {**current, **user_input}
+        schema = vol.Schema({
+            vol.Optional(CONF_MEALIE_ENABLED, default=bool(current.get(CONF_MEALIE_ENABLED))): selector.BooleanSelector(),
+            vol.Optional(CONF_MEALIE_URL, default=current.get(CONF_MEALIE_URL, "")): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.URL)),
+            # left blank keeps the saved token (it's never shown back)
+            vol.Optional(CONF_MEALIE_TOKEN, default=""): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
+            vol.Optional(CONF_MEALIE_VERIFY_SSL, default=current.get(CONF_MEALIE_VERIFY_SSL, True) is not False): selector.BooleanSelector(),
+            vol.Optional(CONF_MEALIE_SYNC_MEALPLAN, default=bool(current.get(CONF_MEALIE_SYNC_MEALPLAN))): selector.BooleanSelector(),
+        })
+        return self.async_show_form(step_id="mealie", data_schema=schema, errors=errors, description_placeholders=placeholders)
 
     async def async_step_test_notify(self, user_input: dict[str, Any] | None = None):
         """Fire a one-off notification at any registered notify.* target right now, independent of calendars/reminders"""

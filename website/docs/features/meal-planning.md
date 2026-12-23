@@ -53,7 +53,7 @@ features described in its own section below.
   header's "💡 Suggestions" button open the Recipe Box itself, filtered to
   its "💡 Suggested" chip, so suggesting and picking a meal both happen in
   the same searchable list as everything else.
-- **Search** inside the Recipe Box, including its Suggested filter.
+- **Search** inside the Recipe Box, including its Suggested filter. With Grocy, the search also looks at each recipe's ingredients (2026.12.4+): type "capsicum" to find every recipe that uses it. With [Mealie](/docs/features/mealie) on, it searches Mealie's ingredients too.
 
 ## The meal editor
 
@@ -78,7 +78,11 @@ Tap an empty meal block (or the pencil on a planned one) to open the editor:
   for one week).
 - **♻️ Leftovers**: also show this meal on any other days you pick (they
   don't need to be in a row), for a big pot of chili that covers Tuesday
-  and Thursday.
+  and Thursday. Each day has its own meal (2026.12.4+), so Monday's dinner
+  can be Tuesday's lunch: tick the day, and a picker next to it starts on
+  the same meal. If that day has no Lunch block, pick **+ Lunch** (or
+  **+ Another meal…** and type a name): saving adds that block to just that
+  day, the same as **+ → Meal Block**.
 - **🗑️ Remove <block> from <day>** (2026.11.2+): on an extra block, one added
   with **+ → Meal Block** for a day or a weekday (not the everyday Breakfast,
   Lunch and Dinner), this takes it off just that day. Tap it twice to be sure.

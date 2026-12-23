@@ -504,6 +504,7 @@ else if (!st.opts.a11yOnly) loadHousehold(host._hass || host.hass);
 });
 });
 st.obs.observe(host.shadowRoot, { childList: true, subtree: true });
+if (window.__fhModalLift) window.__fhModalLift.watch(host);
 apply(host);
 }
 function detach(host) {
@@ -511,6 +512,7 @@ const st = attached.get(host);
 if (!st) return;
 if (st.obs) st.obs.disconnect();
 clearTimeout(st.timer);
+if (window.__fhModalLift) window.__fhModalLift.unwatch(host);
 attached.delete(host);
 }
 const refreshAll = () => attached.forEach((st, host) => apply(host));
@@ -955,6 +957,387 @@ window.__fhText = {
   },
 };
 })();
+// 2026.12.3 (#59): ask a weather entity only for a forecast it offers. supported_features: 1 daily, 2 hourly,
+// 4 twice daily. Daily if offered, else twice daily (the daytime part, the night's low), else hourly made into days.
+if (!window.__fhForecast) {
+  window.__fhForecast = (function () {
+    const pad = (n) => String(n).padStart(2, "0");
+    const dayKey = (s) => { const d = new Date(s); return isNaN(d.getTime()) ? String(s || "").slice(0, 10) : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+    const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+    function type(st) {
+      const a = (st && st.attributes) || {};
+      const f = a.supported_features;
+      // no number: an older or unusual entity - keep asking for daily as before
+      if (typeof f !== "number") return "daily";
+      if (f & 1) return "daily";
+      if (f & 4) return "twice_daily";
+      if (f & 2) return "hourly";
+      return null;
+    }
+    function toDaily(list, t) {
+      if (!Array.isArray(list) || !list.length || !t || t === "daily") return Array.isArray(list) ? list : [];
+      const days = new Map();
+      list.forEach((f) => {
+        if (!f || !f.datetime) return;
+        const k = dayKey(f.datetime);
+        if (!days.has(k)) days.set(k, []);
+        days.get(k).push(f);
+      });
+      const out = [];
+      days.forEach((items, k) => {
+        let pick;
+        if (t === "twice_daily") pick = items.find((f) => f.is_daytime === true) || items[0];
+        else pick = items.reduce((best, f) => (Math.abs(new Date(f.datetime).getHours() - 13) < Math.abs(new Date(best.datetime).getHours() - 13) ? f : best), items[0]);
+        const temps = items.map((f) => num(f.temperature)).filter((v) => v !== null);
+        const lows = items.map((f) => (num(f.templow) !== null ? f.templow : (t === "twice_daily" && f.is_daytime === true ? null : num(f.temperature)))).filter((v) => v !== null);
+        const probs = items.map((f) => num(f.precipitation_probability)).filter((v) => v !== null);
+        const rain = items.map((f) => num(f.precipitation)).filter((v) => v !== null);
+        // twice daily with only the night left (an evening forecast): no daytime high for that day, just the low
+        const nightOnly = t === "twice_daily" && !items.some((f) => f.is_daytime === true);
+        const day = Object.assign({}, pick, {
+          datetime: `${k}T${pad(new Date(pick.datetime).getHours())}:00:00`,
+          temperature: nightOnly ? null : t === "twice_daily" && num(pick.temperature) !== null && pick.is_daytime === true ? pick.temperature : (temps.length ? Math.max.apply(null, temps) : pick.temperature),
+          templow: lows.length ? Math.min.apply(null, lows) : pick.templow,
+        });
+        if (probs.length) day.precipitation_probability = Math.max.apply(null, probs);
+        if (rain.length && t === "hourly") day.precipitation = Math.round(rain.reduce((a, b) => a + b, 0) * 10) / 10;
+        delete day.is_daytime;
+        out.push(day);
+      });
+      return out.sort((a, b) => (a.datetime < b.datetime ? -1 : 1));
+    }
+    return { type, toDaily, dayKey };
+  })();
+}
+// 2026.12.3 (#55, #60): a card's pop-up shows over the whole dashboard.
+//  - #55: on a Sections dashboard each card sits in its own layer, so a card further down the page was drawn over
+//    another card's pop-up. While a pop-up is open, the card and the boxes around it (up to the view) are lifted
+//    above their neighbours, and put back when it closes.
+//  - #60: on a phone the pop-up starts below Home Assistant's top bar (--fh-modal-top), so its X is never under it.
+if (!window.__fhModalLift) {
+  window.__fhModalLift = (function () {
+    const lifted = new Map();
+    const STOP = /^(hui-view|hui-view-container|hui-[a-z-]*-view|ha-panel-lovelace|home-assistant-main|home-assistant)$/;
+    function chain(host) {
+      const out = [host];
+      let n = host;
+      for (let i = 0; i < 40 && n; i++) {
+        const pn = n.parentNode;
+        const p = pn && pn.nodeType === 11 && pn.host ? pn.host : n.parentElement;
+        if (!p || p === document.body || p === document.documentElement || STOP.test(p.localName || "")) break;
+        out.push(p);
+        n = p;
+      }
+      return out;
+    }
+    // the bottom of Home Assistant's top bar, when one shows (none in kiosk mode or a full-screen panel)
+    function headerBottom() {
+      try {
+        const main = document.querySelector("home-assistant");
+        const q = (el, sel) => (el && el.shadowRoot ? el.shadowRoot.querySelector(sel) : null);
+        const hm = q(main, "home-assistant-main");
+        const panel = hm && hm.shadowRoot && hm.shadowRoot.querySelector("ha-panel-lovelace, partial-panel-resolver ha-panel-lovelace");
+        const root = q(panel, "hui-root");
+        const head = root && root.shadowRoot && root.shadowRoot.querySelector(".header, app-header, .toolbar");
+        if (!head) return 0;
+        const cs = getComputedStyle(head);
+        if (cs.display === "none" || cs.visibility === "hidden") return 0;
+        const r = head.getBoundingClientRect();
+        return r.height > 0 && r.bottom > 0 && r.top < 80 ? Math.round(r.bottom) : 0;
+      } catch (e) {
+        return 0;
+      }
+    }
+    function anyOpen(host) {
+      const root = host.shadowRoot;
+      if (!root) return false;
+      const els = root.querySelectorAll(".modal-overlay");
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        if (el.classList.contains("open") || (el.style.display && el.style.display !== "none")) return true;
+      }
+      return false;
+    }
+    function set(host, on) {
+      if (on) {
+        host.style.setProperty("--fh-modal-top", headerBottom() + "px");
+        if (lifted.has(host)) return;
+        const saved = chain(host).map((el) => [el, el.style.getPropertyValue("z-index"), el.style.getPropertyPriority("z-index")]);
+        saved.forEach(([el]) => el.style.setProperty("z-index", "9", "important"));
+        lifted.set(host, saved);
+      } else {
+        const saved = lifted.get(host);
+        if (!saved) return;
+        lifted.delete(host);
+        saved.forEach(([el, v, pr]) => { if (v) el.style.setProperty("z-index", v, pr); else el.style.removeProperty("z-index"); });
+      }
+    }
+    const watched = new WeakMap();
+    function watch(host) {
+      if (!host.shadowRoot || watched.has(host) || !window.MutationObserver) return;
+      let queued = false;
+      const check = () => {
+        queued = false;
+        set(host, host.isConnected && anyOpen(host));
+      };
+      const obs = new MutationObserver(() => {
+        if (queued) return;
+        queued = true;
+        Promise.resolve().then(check);
+      });
+      obs.observe(host.shadowRoot, { attributes: true, attributeFilter: ["class", "style"], subtree: true, childList: true });
+      watched.set(host, obs);
+      check();
+    }
+    function unwatch(host) {
+      const obs = watched.get(host);
+      if (obs) obs.disconnect();
+      watched.delete(host);
+      set(host, false);
+    }
+    return { watch, unwatch, set, headerBottom, anyOpen };
+  })();
+}
+// 2026.12.4 (#61): what's in each Grocy recipe, for searching the Recipe Box by ingredient. One fetch for the whole
+// box, shared by every card on the page and kept 10 minutes; onReady runs when a fetch this call started has finished.
+if (!window.__fhRecipeIngredients) {
+  window.__fhRecipeIngredients = (function () {
+    let data = null;
+    let at = 0;
+    let pending = null;
+    function get(hass, onReady) {
+      if ((!data || Date.now() - at > 600000) && !pending && hass && hass.connection) {
+        pending = hass.connection.sendMessagePromise({ type: "family_hub/get_grocy_recipe_ingredient_index" })
+          .then((r) => { data = (r && r.recipes) || {}; at = Date.now(); })
+          .catch(() => { data = data || {}; at = Date.now(); })
+          .then(() => { pending = null; if (onReady) onReady(); });
+      }
+      return data;
+    }
+    // does this Recipe Box entry's Grocy recipe use something matching term (already lower case)?
+    function matches(recipe, term, index) {
+      if (!index || !recipe || !recipe.grocyRecipeId || !term) return false;
+      const words = index[String(recipe.grocyRecipeId)];
+      return Array.isArray(words) && words.some((w) => String(w).toLowerCase().includes(term));
+    }
+    function reset() { data = null; at = 0; }
+    return { get, matches, reset };
+  })();
+}
+// 2026.12.4: Mealie (Beta) for the Recipe Box, the Recipe Viewer and the meal editor. status() is null until Mealie
+// has answered (and stays {enabled:false} while it's switched off), so nothing Mealie shows until it's on.
+if (!window.__fhMealie) {
+  window.__fhMealie = (function () {
+    let status = null;
+    let at = 0;
+    let pending = null;
+    const searches = new Map();
+    const waiting = new Set();
+    function load(hass, onReady) {
+      if ((status && Date.now() - at < 600000) || !hass || !hass.connection) return;
+      if (onReady) waiting.add(onReady);
+      if (pending) return;
+      pending = hass.connection.sendMessagePromise({ type: "family_hub/mealie/status" })
+        .then((r) => { status = r || { enabled: false }; })
+        .catch(() => { status = { enabled: false }; })
+        .then(() => {
+          at = Date.now();
+          pending = null;
+          const fns = Array.from(waiting);
+          waiting.clear();
+          fns.forEach((fn) => { try { fn(status); } catch (e) { /* a card went away */ } });
+        });
+    }
+    function get(hass, onReady) {
+      load(hass, onReady);
+      return status;
+    }
+    function on() {
+      return !!(status && status.enabled);
+    }
+    // the Mealie slug of a Recipe Box entry or a meal: its mealieSlug, or its link when that's a Mealie recipe page
+    function slugOf(item) {
+      if (!item) return null;
+      if (item.mealieSlug) return item.mealieSlug;
+      return slugOfLink(item.link);
+    }
+    function slugOfLink(link) {
+      if (!on() || !status.url || !link) return null;
+      const base = String(status.url).replace(/\/+$/, "") + "/";
+      const l = String(link).trim();
+      if (l.indexOf(base) !== 0) return null;
+      const m = /^(?:g\/[^/]+\/r|recipe)\/([^/?#]+)/.exec(l.slice(base.length));
+      return m ? decodeURIComponent(m[1]) : null;
+    }
+    // Mealie's own search (it looks at ingredients too); null until it answers, then a Set of slugs
+    function search(hass, term, onReady) {
+      if (!on() || !term || term.length < 2 || !hass || !hass.connection) return null;
+      const hit = searches.get(term);
+      if (hit && Date.now() - hit.at < 120000) return hit.slugs;
+      if (hit && hit.pending) return null;
+      searches.set(term, { pending: true, at: Date.now(), slugs: null });
+      hass.connection.sendMessagePromise({ type: "family_hub/mealie/search", query: term })
+        .then((r) => searches.set(term, { at: Date.now(), slugs: new Set((r && r.slugs) || []) }))
+        .catch(() => searches.set(term, { at: Date.now(), slugs: new Set() }))
+        .then(() => { if (onReady) onReady(); });
+      return null;
+    }
+    // ask the server to sync the meal plan a moment after a change (several quick edits make one sync)
+    let syncTimer = null;
+    function syncSoon(hass, onDone) {
+      if (!on() || !status.sync_mealplan || !hass || !hass.connection) return;
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        hass.connection.sendMessagePromise({ type: "family_hub/mealie/sync_mealplan" })
+          .then((r) => { if (onDone) onDone(r || {}); })
+          .catch(() => {});
+      }, 2500);
+    }
+    function reset() { status = null; at = 0; searches.clear(); }
+    return { get, on, slugOf, slugOfLink, search, syncSoon, reset };
+  })();
+}
+// 2026.12.4: dictation through Home Assistant's own Assist speech-to-text (the household's voice pipeline), so it
+// works with whatever speech engine is set up there. start() records from the microphone, streams 16 kHz audio to
+// assist_pipeline/run (stt stage only) and hands back the words; nothing is sent anywhere else. The microphone
+// needs a secure page (https, or the Home Assistant app).
+if (!window.__fhDictate) {
+  window.__fhDictate = (function () {
+    const RATE = 16000;
+    function micPossible() {
+      return !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia &&
+        (window.AudioContext || window.webkitAudioContext));
+    }
+    let cached = null;
+    async function check(hass) {
+      if (!micPossible()) return { ok: false, reason: "insecure" };
+      if (!hass || !hass.connection) return { ok: false, reason: "no_assist" };
+      if (cached && Date.now() - cached.at < 300000) return cached.res;
+      let res;
+      try {
+        const r = await hass.connection.sendMessagePromise({ type: "assist_pipeline/pipeline/list" });
+        const list = (r && r.pipelines) || [];
+        const p = list.find((x) => x.id === r.preferred_pipeline) || list.find((x) => x.stt_engine) || list[0];
+        res = p && p.stt_engine ? { ok: true, pipeline: p.id } : { ok: false, reason: "no_stt" };
+      } catch (e) {
+        res = { ok: false, reason: "no_assist" };
+      }
+      cached = { at: Date.now(), res };
+      return res;
+    }
+    // float samples at the microphone's rate -> 16 kHz 16-bit PCM (averaging each output sample's span)
+    function toPcm16(input, rate) {
+      const ratio = rate / RATE;
+      const n = Math.floor(input.length / ratio);
+      const out = new Int16Array(n);
+      for (let i = 0; i < n; i++) {
+        const a = Math.floor(i * ratio);
+        const b = Math.max(a + 1, Math.min(input.length, Math.floor((i + 1) * ratio)));
+        let sum = 0;
+        for (let j = a; j < b; j++) sum += input[j];
+        const v = Math.max(-1, Math.min(1, sum / (b - a)));
+        out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+      }
+      return out;
+    }
+    // opts: onState("listening"|"thinking"|"idle"), onText(text), onError(reason), maxSeconds
+    function start(hass, opts) {
+      const o = opts || {};
+      const cb = (name, a) => { try { if (o[name]) o[name](a); } catch (e) { /* the card went away */ } };
+      let stopped = false, finished = false, handler = null, gotText = false;
+      let stream = null, ctx = null, node = null, src = null, unsub = null, timer = null;
+      const pending = [];
+      const sock = () => hass && hass.connection && hass.connection.socket;
+      function sendPcm(pcm) {
+        const s = sock();
+        if (!s || handler == null) return;
+        const data = new Uint8Array(1 + pcm.length * 2);
+        data[0] = handler;
+        data.set(new Uint8Array(pcm.buffer), 1);
+        s.send(data);
+      }
+      function stopAudio() {
+        clearTimeout(timer);
+        if (node) { try { node.disconnect(); } catch (e) { /* gone */ } node.onaudioprocess = null; }
+        if (src) { try { src.disconnect(); } catch (e) { /* gone */ } }
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        if (ctx && ctx.state !== "closed") ctx.close().catch(() => {});
+        node = src = stream = ctx = null;
+      }
+      function endRun() {
+        if (finished) return;
+        finished = true;
+        stopped = true;
+        stopAudio();
+        if (unsub) { const u = unsub; unsub = null; Promise.resolve(u).then((f) => { try { f(); } catch (e) { /* already closed */ } }); }
+        cb("onState", "idle");
+      }
+      const ctl = {
+        // stop listening and let Home Assistant finish the words it has
+        stop() {
+          if (stopped) return;
+          stopped = true;
+          stopAudio();
+          const s = sock();
+          if (s && handler != null) s.send(new Uint8Array([handler]));
+          cb("onState", "thinking");
+          if (handler == null) endRun();
+        },
+        // give up: no words come back
+        cancel() { gotText = true; endRun(); },
+      };
+      (async () => {
+        const ready = await check(hass);
+        if (!ready.ok) { cb("onError", ready.reason); return endRun(); }
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+        } catch (e) {
+          cb("onError", "mic_denied");
+          return endRun();
+        }
+        if (stopped) return endRun();
+        const AC = window.AudioContext || window.webkitAudioContext;
+        ctx = new AC();
+        const rate = ctx.sampleRate;
+        src = ctx.createMediaStreamSource(stream);
+        node = ctx.createScriptProcessor(4096, 1, 1);
+        node.onaudioprocess = (ev) => {
+          if (stopped) return;
+          const pcm = toPcm16(ev.inputBuffer.getChannelData(0), rate);
+          if (handler == null) pending.push(pcm); else sendPcm(pcm);
+        };
+        src.connect(node);
+        node.connect(ctx.destination);
+        cb("onState", "listening");
+        timer = setTimeout(() => ctl.stop(), Math.max(3, o.maxSeconds || 20) * 1000);
+        unsub = hass.connection.subscribeMessage((ev) => {
+          const d = (ev && ev.data) || {};
+          if (ev.type === "run-start") {
+            handler = d.runner_data && d.runner_data.stt_binary_handler_id;
+            if (handler == null) { cb("onError", "failed"); return endRun(); }
+            pending.splice(0).forEach(sendPcm);
+            if (stopped) { const s = sock(); if (s) s.send(new Uint8Array([handler])); }
+          } else if (ev.type === "stt-vad-end") {
+            ctl.stop();
+          } else if (ev.type === "stt-end") {
+            const text = String((d.stt_output && d.stt_output.text) || "").trim();
+            if (text) { gotText = true; cb("onText", text); }
+          } else if (ev.type === "error") {
+            if (!gotText) cb("onError", d.code === "stt-no-text-recognized" ? "nothing_heard" : "failed");
+            gotText = true;
+            endRun();
+          } else if (ev.type === "run-end") {
+            if (!gotText) cb("onError", "nothing_heard");
+            endRun();
+          }
+        }, { type: "assist_pipeline/run", start_stage: "stt", end_stage: "stt", pipeline: ready.pipeline, input: { sample_rate: RATE } });
+        Promise.resolve(unsub).catch(() => { cb("onError", "failed"); endRun(); });
+      })().catch(() => { cb("onError", "failed"); endRun(); });
+      return ctl;
+    }
+    return { start, check, micPossible, toPcm16, _reset: () => { cached = null; } };
+  })();
+}
 // FH-EINK END
 // FH-MODAL-SCROLL START - source: tools/modal_scroll_guard.js, copied into each card by tools/sync_modal_scroll_guard.py
 // 2026.11.1.13: the page behind a card's open popup doesn't scroll. Home Assistant's dashboard layout can make a card's
@@ -1492,11 +1875,18 @@ let recipes = this._recipes.slice();
 const suggestedNameSet = new Set((this._suggestions || []).map((s) => (s.name || "").trim().toLowerCase()));
 const term = (this._lovedSearchTerm || "").trim().toLowerCase();
 if (term) {
+// 2026.12.4 (#61): a Grocy recipe also matches by what's in it ("capsicum" finds every recipe that uses it)
+const ri = window.__fhRecipeIngredients;
+const ingredients = ri ? ri.get(this._hass, () => { if ((this._lovedSearchTerm || "").trim()) this._renderLoved(); }) : null;
+const mealieHits = window.__fhMealie ? window.__fhMealie.search(this._hass, term, () => { if ((this._lovedSearchTerm || "").trim().toLowerCase() === term) this._renderLoved(); }) : null;
 recipes = recipes.filter(
 (r) =>
 (r.name || "").toLowerCase().includes(term) ||
 (r.description || "").toLowerCase().includes(term) ||
-(r.category || "").toLowerCase().includes(term)
+(r.category || "").toLowerCase().includes(term) ||
+(ri && ri.matches(r, term, ingredients)) ||
+// 2026.12.4: Mealie (Beta) searches its recipes' ingredients itself
+(mealieHits && window.__fhMealie.slugOf(r) && mealieHits.has(window.__fhMealie.slugOf(r)))
 );
 }
 const activeCategory = this._recipeBoxCategory || "All";
@@ -1528,7 +1918,7 @@ if (isListView) {
 const media = r.image
 ? `<div class="recipe-row-media" style="background-image:url('${String(r.image).replace(/'/g, "%27")}')"></div>`
 : `<div class="recipe-row-media recipe-row-media-placeholder"><span>${initial}</span></div>`;
-const category = r.category ? `<span class="recipe-row-category">${r.category}</span>` : "";
+const category = r.category ? `<span class="recipe-row-category">${__fhEsc(r.category)}</span>` : "";
 const trailing = selectMode
 ? `<div class="recipe-row-select-badge">${isSelected ? "&#10003;" : ""}</div>`
 : `<div class="recipe-row-actions">
@@ -1538,7 +1928,7 @@ const trailing = selectMode
 return `<div class="recipe-row ${isSelected ? "is-selected" : ""}" data-idx="${idx}">
 ${media}
 <div class="recipe-row-body">
-<div class="recipe-row-name">${r.name}</div>
+<div class="recipe-row-name">${__fhEsc(r.name)}</div>
 ${category}
 </div>
 ${trailing}
@@ -1547,7 +1937,7 @@ ${trailing}
 const media = r.image
 ? `<div class="recipe-card-media" style="background-image:url('${String(r.image).replace(/'/g, "%27")}')"></div>`
 : `<div class="recipe-card-media recipe-card-media-placeholder"><span>${initial}</span></div>`;
-const category = r.category ? `<span class="recipe-card-category">${r.category}</span>` : "";
+const category = r.category ? `<span class="recipe-card-category">${__fhEsc(r.category)}</span>` : "";
 const overlay = selectMode
 ? `<div class="recipe-card-select-badge">${isSelected ? "&#10003;" : ""}</div>`
 : `<button type="button" class="recipe-card-heart ${isLoved ? "is-loved" : ""}" data-idx="${idx}" title="${isLoved ? this._t("recipe_box.remove_from_loved", "Remove from loved") : this._t("recipe_box.love_this_dish", "Love this dish")}">${isLoved ? "&#10084;&#65039;" : "&#129293;"}</button>
@@ -1556,7 +1946,7 @@ return `<div class="recipe-card ${isSelected ? "is-selected" : ""}" data-idx="${
 ${media}
 ${overlay}
 <div class="recipe-card-body">
-<div class="recipe-card-name">${r.name}</div>
+<div class="recipe-card-name">${__fhEsc(r.name)}</div>
 ${category}
 </div>
 </div>`;
@@ -1573,6 +1963,9 @@ this._toggleRecipeBoxSelected(recipe.uid);
 this._addAdditionalRecipeFromLoved(recipe);
 } else if (this._pickerMode) {
 this._selectLovedDish(recipe);
+} else if (!recipe.grocyRecipeId && window.__fhMealie && window.__fhMealie.slugOf(recipe)) {
+// 2026.12.4: a Mealie (Beta) recipe opens in the same Recipe Viewer
+this._openGrocyRecipeViewer("mealie:" + window.__fhMealie.slugOf(recipe), recipe.name, recipe.link, false, null, recipe);
 } else if (recipe.grocyRecipeId) {
 // Root cause: browsing the Recipe Box always opened the small `.dish-detail-overlay` "menu" first
 this._openGrocyRecipeViewer(recipe.grocyRecipeId, recipe.name, recipe.link, false, null, recipe);
@@ -2134,7 +2527,7 @@ const live = getComputedStyle(this);
 [
 "--fc-bg", "--fc-card", "--fc-card-menu", "--fc-border", "--fc-text", "--fc-text-secondary",
 "--fc-accent", "--fc-accent-text", "--fc-accent2", "--fc-accent3",
-"--fc-surface-alt", "--fc-surface2", "--fc-glass-blur", "--fh-header-offset",
+"--fc-surface-alt", "--fc-surface2", "--fc-glass-blur", "--fc-glass-filter", "--fh-header-offset",
 ].forEach((name) => {
 const value = live.getPropertyValue(name);
 if (value && value.trim()) this._grocyRecipeViewerPortalEl.style.setProperty(name, value.trim());
@@ -2166,7 +2559,7 @@ const live = getComputedStyle(this);
 [
 "--fc-bg", "--fc-card", "--fc-card-menu", "--fc-border", "--fc-text", "--fc-text-secondary",
 "--fc-accent", "--fc-accent-text", "--fc-accent2", "--fc-accent3",
-"--fc-surface-alt", "--fc-surface2", "--fc-glass-blur", "--fh-header-offset",
+"--fc-surface-alt", "--fc-surface2", "--fc-glass-blur", "--fc-glass-filter", "--fh-header-offset",
 ].forEach((name) => {
 const value = live.getPropertyValue(name);
 if (value && value.trim()) this._fhStepEditorPortalEl.style.setProperty(name, value.trim());
@@ -2176,6 +2569,7 @@ return overlay;
 },
 _openGrocyRecipeViewer(recipeId, fallbackName, fallbackLink, isPreview, tabs, sourceRecipe) {
 if (!recipeId) return;
+this._setRecipeViewerSource(String(recipeId).indexOf("mealie:") === 0 ? "mealie" : "grocy");
 this._grocyRecipeViewerRecipeId = recipeId;
 this._grocyRecipeViewerFallbackLink = fallbackLink || "";
 // the actual Recipe Box entry this viewer was opened FROM, if any - only ever passed by the Recipe Box's own primary browse click
@@ -2286,6 +2680,8 @@ statusEl.classList.add("is-error");
 },
 async _fetchGrocyRecipeDetail(recipeId) {
 if (!this._hass) return;
+if (String(recipeId).indexOf("mealie:") === 0) return this._fetchMealieRecipeDetail(String(recipeId).slice(7));
+this._setRecipeViewerSource("grocy");
 const statusEl = this._grocyViewerOverlay().querySelector(".grocy-recipe-viewer-status");
 statusEl.textContent = __fhT("text.loading_recipe_from_grocy", "Loading recipe from Grocy…");
 statusEl.classList.remove("is-error");
@@ -2366,6 +2762,84 @@ this._grocyRecipeViewerRecipeId = recipeId;
 this._renderActiveGrocyRecipeViewerTab(recipeId);
 this._grocyViewerOverlay().querySelector(".modal-box").scrollTop = 0;
 },
+// 2026.12.4: Mealie (Beta) - the viewer shows a Mealie recipe in the same layout as a Grocy one (mealie.py's recipe_detail)
+async _fetchMealieRecipeDetail(slug) {
+const statusEl = this._grocyViewerOverlay().querySelector(".grocy-recipe-viewer-status");
+this._setRecipeViewerSource("mealie");
+statusEl.textContent = __fhT("text.loading_recipe_from_mealie", "Loading recipe from Mealie (Beta)…");
+statusEl.classList.remove("is-error");
+try {
+const result = await this._hass.connection.sendMessagePromise({ type: "family_hub/mealie/recipe", slug });
+if (!result || result.enabled === false) {
+statusEl.textContent = __fhT("text.mealie_is_off", "Mealie (Beta) is switched off - turn it on under Settings > Devices & Services > Family Hub > Configure > Mealie (Beta).");
+return;
+}
+if (result.error || !result.recipe) {
+statusEl.textContent = __fhT("text.couldn_t_load_this_recipe_from_mealie", "Couldn't load this recipe from Mealie: %0%", {0: result.error || "not found"});
+statusEl.classList.add("is-error");
+return;
+}
+statusEl.textContent = "";
+this._mealieViewerSlug = slug;
+this._renderGrocyRecipeDetail(result.recipe);
+this._loadMealieShoppingLists();
+} catch (e) {
+statusEl.textContent = __fhT("text.couldn_t_reach_mealie", "Couldn't reach Mealie.");
+statusEl.classList.add("is-error");
+}
+},
+// Grocy-only buttons hide for a Mealie recipe, and the Mealie shopping list row shows instead
+_setRecipeViewerSource(source) {
+const ov = this._grocyViewerOverlay();
+if (!ov) return;
+const mealie = source === "mealie";
+ov.classList.toggle("source-mealie", mealie);
+["grocy-recipe-viewer-consume-btn", "grocy-recipe-viewer-edit-steps-btn"].forEach((c) => {
+const b = ov.querySelector("." + c);
+if (b) b.style.display = mealie ? "none" : "";
+});
+const open = ov.querySelector(".grocy-recipe-viewer-open-btn");
+if (open) open.textContent = mealie ? __fhT("text.open_in_mealie", "🔗 Open in Mealie") : __fhT("text.open_in_grocy", "🔗 Open in Grocy");
+const row = ov.querySelector(".mealie-list-row");
+if (row) row.style.display = mealie ? "" : "none";
+if (!mealie) this._mealieViewerSlug = null;
+},
+async _loadMealieShoppingLists() {
+const ov = this._grocyViewerOverlay();
+const sel = ov && ov.querySelector(".mealie-list-select");
+if (!sel) return;
+try {
+const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/mealie/shopping_lists" });
+const lists = (r && r.lists) || [];
+let saved = "";
+try { saved = localStorage.getItem("familyHubMealieListLocal") || ""; } catch (e) { saved = ""; }
+const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+sel.innerHTML = lists.map((l) => `<option value="${esc(l.id)}"${l.id === saved ? " selected" : ""}>${esc(l.name || l.id)}</option>`).join("");
+ov.querySelector(".mealie-list-add-btn").disabled = !lists.length;
+if (!lists.length) ov.querySelector(".mealie-list-status").textContent = (r && r.error) || __fhT("text.no_mealie_shopping_lists", "No shopping lists in Mealie yet.");
+} catch (e) {
+sel.innerHTML = "";
+}
+},
+async _addMealieRecipeToList() {
+const ov = this._grocyViewerOverlay();
+const sel = ov.querySelector(".mealie-list-select");
+const statusEl = ov.querySelector(".mealie-list-status");
+const slug = this._mealieViewerSlug;
+if (!slug || !sel || !sel.value) return;
+try { localStorage.setItem("familyHubMealieListLocal", sel.value); } catch (e) { /* private mode */ }
+const base = this._grocyRecipeViewerBaseServings || 1;
+const scale = this._grocyRecipeViewerServings && base ? Math.max(0.1, this._grocyRecipeViewerServings / base) : 1;
+statusEl.textContent = __fhT("text.adding_to_mealie", "Adding to Mealie…");
+try {
+const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/mealie/add_to_list", list_id: sel.value, slug, scale });
+statusEl.textContent = r && r.success
+? __fhT("text.added_to_the_mealie_list", "Added to %0% in Mealie.", {0: sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : ""})
+: __fhT("text.couldn_t_add_to_mealie", "Couldn't add to Mealie: %0%", {0: (r && r.error) || "unknown error"});
+} catch (e) {
+statusEl.textContent = __fhT("text.couldn_t_reach_mealie", "Couldn't reach Mealie.");
+}
+},
 _renderGrocyRecipeDetail(recipe) {
 const photoEl = this._grocyViewerOverlay().querySelector(".grocy-recipe-viewer-photo");
 if (recipe.image) {
@@ -2385,7 +2859,7 @@ const statDefs = [
 ["Total", recipe.total_time],
 ].filter(([, value]) => (value || "").trim());
 statsEl.innerHTML = statDefs
-.map(([label, value]) => `<div class="grocy-recipe-stat"><span class="grocy-recipe-stat-label">${label}</span><span class="grocy-recipe-stat-value">${value}</span></div>`)
+.map(([label, value]) => `<div class="grocy-recipe-stat"><span class="grocy-recipe-stat-label">${label}</span><span class="grocy-recipe-stat-value">${__fhEsc(value)}</span></div>`)
 .join("");
 this._grocyViewerOverlay().querySelector(".grocy-recipe-viewer-servings").textContent = recipe.servings
 ? __fhT("text.makes_x_serving_x", "Makes %0% serving%1%", {0: recipe.servings, 1: recipe.servings === 1 ? "" : "s"})
@@ -2666,14 +3140,14 @@ if (group !== lastGroup) {
 lastGroup = group;
 // 2026.11.1.10: each section counts from 1 again, so "Sauce" reads 1, 2, 3 under its own heading
 numInGroup = 0;
-if (group) groupHtml = `<div class="grocy-recipe-ingredient-group">${group}</div>`;
+if (group) groupHtml = `<div class="grocy-recipe-ingredient-group">${__fhEsc(group)}</div>`;
 }
 numInGroup++;
-const note = ing.note ? ` <span class="grocy-recipe-ingredient-note">(${ing.note})</span>` : "";
+const note = ing.note ? ` <span class="grocy-recipe-ingredient-note">(${__fhEsc(ing.note)})</span>` : "";
 const amountText = this._formatScaledIngredientAmount(ing, ratio);
 // Numbered circular badge (task #251/mockup) in place of the amount leading the row
 const checked = this._grocyRecipeViewerCheckedIngredients && this._grocyRecipeViewerCheckedIngredients.has(idx) ? " checked-off" : "";
-return `${groupHtml}<label class="grocy-recipe-ingredient-row${checked}" data-idx="${idx}"><input type="checkbox" class="grocy-recipe-ingredient-check"${checked ? " checked" : ""} /><span class="grocy-recipe-ingredient-badge">${numInGroup}</span><span><span class="grocy-recipe-ingredient-amount">${amountText}</span> ${ing.product || ""}${note}</span></label>`;
+return `${groupHtml}<label class="grocy-recipe-ingredient-row${checked}" data-idx="${idx}"><input type="checkbox" class="grocy-recipe-ingredient-check"${checked ? " checked" : ""} /><span class="grocy-recipe-ingredient-badge">${numInGroup}</span><span><span class="grocy-recipe-ingredient-amount">${__fhEsc(amountText)}</span> ${__fhEsc(ing.product || "")}${note}</span></label>`;
 })
 .join("");
 ingredientsEl.querySelectorAll(".grocy-recipe-ingredient-row").forEach((row) => {
@@ -3250,7 +3724,7 @@ this._editingDishSteps = recipe ? recipe.steps || [] : [];
           </div>
         </div>
         <div class="recipe-box-search-row">
-          <input data-fh-placeholder="text.search_recipes" type="text" class="loved-search" placeholder="${__fhT("text.search_recipes", "🔍 Search recipes...", null, "h")}" />
+          <input data-fh-placeholder="text.search_recipes" type="text" class="loved-search" placeholder="${__fhT("text.search_recipes", "🔍 Search recipes or ingredients...", null, "h")}" />
           <div class="recipe-view-toggle">
             <button type="button" class="recipe-view-btn" data-view="grid" title="Grid view" aria-label="Grid view" data-i18n-title="recipe_box.grid_view_title">&#9638;</button>
             <button type="button" class="recipe-view-btn" data-view="list" title="List view" aria-label="List view" data-i18n-title="recipe_box.list_view_title">&#9776;</button>
@@ -3306,6 +3780,12 @@ this._editingDishSteps = recipe ? recipe.steps || [] : [];
           <div class="grocy-recipe-viewer-description"></div>
           <div class="grocy-recipe-viewer-footer">
             <button data-fh-t="text.mark_consumed_deduct_from_grocy_stock" type="button" class="suggestion-add-btn grocy-recipe-viewer-consume-btn">${__fhT("text.mark_consumed_deduct_from_grocy_stock", "🍴 Mark Consumed (deduct from Grocy stock)", null, "h")}</button>
+            <div class="mealie-list-row" style="display:none;">
+            <span class="mealie-beta-tag">Mealie (Beta)</span>
+            <select class="mealie-list-select"></select>
+            <button data-fh-t="text.add_to_mealie_list" type="button" class="suggestion-add-btn mealie-list-add-btn">${__fhT("text.add_to_mealie_list", "🛒 Add ingredients to this Mealie list", null, "h")}</button>
+            <div class="mealie-list-status"></div>
+            </div>
             <button data-fh-t="text.open_in_grocy" type="button" class="suggestion-add-btn grocy-recipe-viewer-open-btn">${__fhT("text.open_in_grocy", "🔗 Open in Grocy", null, "h")}</button>
             <!-- See the matching comment in family-week-calendar-card.js -
                  moved out of .grocy-recipe-viewer-recipe-actions (source-
@@ -3403,6 +3883,7 @@ this._editingDishSteps = recipe ? recipe.steps || [] : [];
     root.querySelector(".grocy-recipe-viewer-open-btn").addEventListener("click", () => {
       if (this._grocyRecipeViewerFallbackLink) window.open(this._grocyRecipeViewerFallbackLink, "_blank", "noopener");
     });
+root.querySelector(".mealie-list-add-btn").addEventListener("click", () => this._addMealieRecipeToList());
     root.querySelector(".grocy-recipe-viewer-consume-btn").addEventListener("click", () => this._consumeGrocyRecipeIngredients());
     root.querySelector(".grocy-recipe-viewer-scale-down").addEventListener("click", () => this._adjustGrocyRecipeViewerServings(-1));
     root.querySelector(".grocy-recipe-viewer-scale-up").addEventListener("click", () => this._adjustGrocyRecipeViewerServings(1));
@@ -3635,6 +4116,8 @@ this._editingDishSteps = recipe ? recipe.steps || [] : [];
       "--fc-surface-alt": this._hexToRgba(theme.colors.surfaceAlt, cardOpacity / 100),
       "--fc-surface2": this._hexToRgba(theme.colors.surface2, cardOpacity / 100),
       "--fc-glass-blur": `${glassBlur}px`,
+      // #57: no backdrop-filter at all without real glass - even blur(0px) costs a render pass on wall tablets
+      "--fc-glass-filter": glassBlur > 0 ? `blur(${glassBlur}px)` : "none",
     };
         // the theme's own background image (the Liquid Glass aurora, or any image a theme sets in Theme Builder) now paints behind this card too
     Object.assign(vars, this._fhThemeBgVars(theme.background));
@@ -3808,6 +4291,13 @@ this._editingDishSteps = recipe ? recipe.steps || [] : [];
       .recipe-card.is-selected, .recipe-row.is-selected { outline: 3px solid var(--fc-accent); }
       .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(40,34,20,0.45); z-index: 1000; align-items: center; justify-content: center; }
       .modal-overlay.open { display: flex; }
+      /* 2026.12.3 (#60): on a phone a pop-up starts below Home Assistant's top bar (--fh-modal-top, measured when it
+         opens; 0 with no bar) and its X stays in reach while the pop-up scrolls. The full-screen viewers keep their own. */
+      @media (max-width: 700px) {
+        .modal-overlay:not(.grocy-recipe-viewer-overlay):not(.fh-step-editor-overlay) { top: var(--fh-modal-top, 0px); }
+        .modal-overlay:not(.grocy-recipe-viewer-overlay):not(.fh-step-editor-overlay) > .modal-box { box-sizing: border-box; max-height: calc(100% - 24px); }
+        .modal-overlay:not(.grocy-recipe-viewer-overlay):not(.fh-step-editor-overlay) > .modal-box > .modal-close { position: sticky; top: 0; right: auto; float: right; margin: -8px -8px 4px 8px; z-index: 10; }
+      }
       .modal-box { position: relative; background: var(--fc-card-menu, var(--fc-card)); color: var(--fc-text); border-radius: 14px; padding: 24px 22px 18px; width: min(92vw, 480px); max-height: 85vh; overflow-y: auto; box-shadow: 0 8px 30px rgba(58,53,44,0.3); }
       .modal-close { position: absolute; top: 10px; right: 10px; width: 36px; height: 36px; border-radius: 50%; border: none; background: var(--fc-surface-alt); color: var(--fc-text); font-size: 18px; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: var(--fc-shadow); }
       .modal-box h2 { margin: 0 26px 14px 0; font-size: 1.2em; color: var(--fc-text); }
@@ -3954,7 +4444,7 @@ this._editingDishSteps = recipe ? recipe.steps || [] : [];
       .grocy-recipe-ingredients-accordion { margin: 10px 0; }
       .grocy-recipe-ingredients-accordion .accordion-toggle { font-size: 13px; padding: 8px 10px; }
       .grocy-recipe-ingredients-accordion .accordion-body { padding-left: 4px; }
-      .grocy-recipe-viewer-footer { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+      .grocy-recipe-viewer-footer { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; } .mealie-list-row { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px dashed var(--fc-border); border-radius: 12px; } .mealie-list-row select { min-height: 36px; border-radius: 10px; border: 1px solid var(--fc-border); background: var(--fc-card); color: var(--fc-text); padding: 4px 8px; } .mealie-beta-tag, .mealie-import-beta { display: inline-block; align-self: flex-start; font-size: 11px; font-weight: 800; letter-spacing: .03em; padding: 2px 8px; border-radius: 999px; background: #f6d365; color: #5a3d00; } .mealie-list-status { font-size: 12px; color: var(--fc-text-secondary); }
       .grocy-recipe-viewer-open-btn { width: 100%; box-sizing: border-box; }
       /* Consuming ingredients is a real, one-way Grocy stock deduction (see
          _consumeGrocyRecipeIngredients) - kept visually secondary next to Open in

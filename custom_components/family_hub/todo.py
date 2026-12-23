@@ -185,7 +185,7 @@ class _ChoresListBase(TodoListEntity):
                 _LOGGER.debug("Family Hub: couldn't rename chore %s from to-do item: %s", item.uid, err)
         if item.status == TodoItemStatus.COMPLETED and chore.get("status") not in (CHORE_STATUS_APPROVED, CHORE_STATUS_PENDING_VERIFICATION):
             try:
-                completed = chore_engine.complete_chore(
+                chore_engine.complete_chore(
                     chores, self._entry_data["rewards"], self.hass, item.uid, self._completing_actor(chore),
                     permissions=self._entry_data.get("permissions"),
                 )

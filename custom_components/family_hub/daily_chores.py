@@ -31,7 +31,6 @@ from homeassistant.util import dt as dt_util
 
 from . import chore_engine
 from .const import (
-    CHORE_ASSIGNMENT_MODE_DIRECT,
     CHORE_BIN_SENTINEL,
     CHORE_KEY_IMPORTANT,
     CHORE_KEY_IN_PROGRESS,

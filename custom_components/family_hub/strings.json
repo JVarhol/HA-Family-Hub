@@ -45,7 +45,8 @@
         "description": "Connect a self-hosted Grocy instance to add Grocy recipes to your meals, the recipe viewer and importer, a grocery list from the week's meals, your Grocy shopping list, stock on the My Pantry card, and Expiring Soon and Low Stock lists. Leave both fields blank if you don't use Grocy; this can be added later from Configure.",
         "data": {
           "grocy_url": "Grocy URL (e.g. http://homeassistant.local:9192)",
-          "grocy_api_key": "Grocy API key"
+          "grocy_api_key": "Grocy API key",
+          "grocy_verify_ssl": "Check Grocy's security certificate (turn off for a Grocy on HTTPS with its own self-signed certificate)"
         }
       },
       "notifications": {
@@ -81,6 +82,7 @@
           "settings": "Family Hub Settings",
           "reminders": "Calendar reminders",
           "grocy": "Grocy",
+          "mealie": "Mealie (Beta)",
           "test_notify": "Test a notification",
           "upcoming": "Upcoming notifications",
           "restore_backup": "Restore a backup",
@@ -96,7 +98,8 @@
         "description": "Optional: connect a self-hosted Grocy instance to add Grocy recipes to your meals, the recipe viewer and importer, a grocery list from the week's meals, your Grocy shopping list, stock on the My Pantry card, and Expiring Soon and Low Stock lists. Leave both fields blank if you don't use Grocy. The API key is stored here, in Family Hub's own integration settings - not in the card's Settings panel.",
         "data": {
           "grocy_url": "Grocy URL (e.g. http://homeassistant.local:9192)",
-          "grocy_api_key": "Grocy API key"
+          "grocy_api_key": "Grocy API key",
+          "grocy_verify_ssl": "Check Grocy's security certificate (turn off for a Grocy on HTTPS with its own self-signed certificate)"
         }
       },
       "reminders": {
@@ -171,6 +174,17 @@
         "data": {
           "push_device_settings": "Also restore and push per-device settings"
         }
+      },
+      "mealie": {
+        "title": "Mealie (Beta)",
+        "description": "⚠️ BETA: Mealie support is new and still being tested. It can change, and meal plan sync can edit or remove meals in both Family Hub and Mealie. Back up first (Configure → Restore a backup has the history) and report problems on GitHub.\n\nWhen it's on: your Mealie recipes appear in the Recipe Box (and its search), a recipe's ingredients can go onto a Mealie shopping list, and Import a Recipe can save a link straight into Mealie. Create an API token in Mealie under your profile → API Tokens.",
+        "data": {
+          "mealie_enabled": "Enable Mealie (Beta)",
+          "mealie_url": "Mealie URL (e.g. http://homeassistant.local:9925)",
+          "mealie_token": "Mealie API token (leave blank to keep the saved one)",
+          "mealie_verify_ssl": "Check Mealie's security certificate (turn off for HTTPS with a self-signed certificate)",
+          "mealie_sync_mealplan": "Sync the meal plan both ways (Beta)"
+        }
       }
     },
     "abort": {
@@ -186,7 +200,9 @@
       "update_failed": "Couldn't install the update: {error}",
       "invalid_target": "\"{target}\" isn't a valid notify target - it should look like notify.mobile_app_something.",
       "test_failed": "Couldn't send the test notification: {error}",
-      "invalid_backup_file": "That file doesn't look like a Family Hub backup export: {error}. Make sure you're uploading a .json file created by Family Hub's own Export a backup step."
+      "invalid_backup_file": "That file doesn't look like a Family Hub backup export: {error}. Make sure you're uploading a .json file created by Family Hub's own Export a backup step.",
+      "mealie_missing": "Fill in the Mealie URL and API token to turn Mealie on.",
+      "mealie_failed": "Couldn't connect to Mealie: {detail}"
     }
   },
   "device_automation": {
@@ -197,6 +213,17 @@
     }
   },
   "fh_ui": {
+    "dictation": {
+      "button": "Dictate",
+      "listening": "Listening… tap the microphone when you're done.",
+      "thinking": "Working out what you said…",
+      "insecure": "The microphone only works when Home Assistant is opened over https, or in the Home Assistant app.",
+      "no_stt": "Set up speech-to-text in Home Assistant (Settings > Voice assistants) to use the microphone.",
+      "no_assist": "Home Assistant's Assist isn't available, so the microphone can't be used.",
+      "mic_denied": "Family Hub isn't allowed to use the microphone. Allow it in the browser or app settings.",
+      "nothing_heard": "Didn't catch that. Tap the microphone and try again.",
+      "failed": "Dictation stopped working. Try again."
+    },
     "nav": {
       "legend_events": "Events",
       "legend_reminders": "Reminders",
@@ -430,7 +457,10 @@
       "delete_scope_title": "Delete which events?",
       "saved_untick": "Untick all",
       "saved_rule": "On every event called “%name%”",
-      "saved_stop": "Stop"
+      "saved_stop": "Stop",
+      "start_label": "Start",
+      "end_label": "End",
+      "end_before_start": "The end can't be before the start."
     },
     "more_menu_tpl": {
       "blank_name": "Blank",
@@ -640,6 +670,10 @@
       "goals_show_on_hint": "Chores page adds each person's goals to their own column of the Chores board, with Log Progress/Approve/Send Back actions right there. Rewards page adds a Goals section to the Rewards page alongside the star catalog.",
       "confetti_label": "Confetti when a chore is completed",
       "confetti_hint": "Pops a quick confetti animation across the screen whenever someone marks a chore done on the Chores board.",
+      "approvals_wait_label": "Approvals from earlier days",
+      "approvals_wait_wait": "Wait for a grown-up",
+      "approvals_wait_auto": "Approve on their own",
+      "approvals_wait_hint": "When a repeating chore or a routine item is still waiting for approval the next day. Wait: its stars wait in \"Waiting from earlier days\" on the Chores board until someone approves or declines. Approve on their own: the stars are paid without a check.",
       "danger_zone_label": "Danger Zone (admin only)",
       "clear_all_chores": "Clear all chores",
       "clear_all_goals": "Clear all goals",
@@ -842,6 +876,13 @@
       "devices_identify_sent": "Sent - check that device's screen",
       "devices_identify_all_sent": "Sent - check each device's screen",
       "devices_identify_failed": "Identify failed",
+      "devices_forget": "Forget",
+      "devices_forget_hint": "Removes this device's settings and its entities from Home Assistant. It comes back if it opens Family Hub again.",
+      "devices_forget_confirm": "Tap again to forget",
+      "devices_forget_old": "Forget devices not seen for 30 days",
+      "devices_forgotten": "Forgotten",
+      "devices_forget_none": "Nothing to forget",
+      "devices_forget_failed": "Couldn't forget that device",
       "devices_apply": "Apply",
       "section_holiday_backgrounds": "Holiday Backgrounds",
       "holiday_backgrounds_hint": "Show a photo on a holiday or special day - normally just behind that day's own column, or check \"Expand to full screen\" to take over the whole card for just that day, the whole week, or the whole month. If two enabled holidays would both want the screen on the same day, the more specific one wins (a day beats a week, a week beats a month), and if it's still a tie, whichever's own date is closest to today wins. Turn on any of the holidays below, or add a date of your own.",
@@ -1614,7 +1655,12 @@
       "try_this_one": "Try this one",
       "nudge_hint": "Nudges name one chore at a time, the quickest one left, and never look the same twice in a row. Gentle: up to 2 a day. More: up to 3. They come on their phone (or take turns with their Companion screen), with Start a 5-minute timer, Swap for another and Not today. Ignore two and they stop for the day. Finishing one can bring a \"one more?\".",
       "daily_time_weekdays": "Deal time, Monday to Friday",
-      "daily_time_weekends": "Deal time, Saturday and Sunday"
+      "daily_time_weekends": "Deal time, Saturday and Sunday",
+      "waiting_approvals": "%n% waiting from earlier days",
+      "waiting_kind_routine": "Routine",
+      "waiting_kind_chore": "Chore",
+      "waiting_decline": "Decline",
+      "waiting_failed": "Couldn't do that - try again."
     },
     "daily_digest": {
       "title": "Daily Digest",
@@ -2073,6 +2119,7 @@
         "layout_heading": "Layout",
         "loading": "Loading…",
         "no_grocy_lists": "No Grocy shopping lists found yet.",
+        "grocy_error": "Family Hub couldn't reach Grocy ({error}). If Grocy uses HTTPS with its own certificate, turn off \"Check Grocy's security certificate\" under Settings → Devices & Services → Family Hub → Configure → Grocy.",
         "no_todo_lists": "No to-do lists found on this Home Assistant instance yet.",
         "todo_lists_heading": "To-Do Lists",
         "wishlist_check_title": "Show this list as a wish list - image, link and description per item, with claiming.",
@@ -2598,7 +2645,7 @@
       "divider": "+ Divider",
       "photo": "+ Photo",
       "add_recipe": "Add Recipe",
-      "search_recipes": "🔍 Search recipes...",
+      "search_recipes": "🔍 Search recipes or ingredients...",
       "fewer_servings": "Fewer servings",
       "more_servings": "More servings",
       "e_g_dinner": "e.g. Dinner",
@@ -2669,6 +2716,11 @@
       "card_color": "Card color",
       "repeat_weekly_until_turned_off_or": "🔁 Repeat weekly (until turned off or overridden for one week)",
       "leftovers": "♻️ Leftovers",
+      "leftovers_which_meal": "Which meal",
+      "leftovers_add_to_day": "Add to this day",
+      "leftovers_another_meal": "+ Another meal…",
+      "leftovers_new_meal_placeholder": "Meal name, e.g. Lunch",
+      "leftovers_type_meal_name": "Type a name for the new meal on %0%.",
       "also_show_this_meal_on": "Also show this meal on:",
       "pick_any_day_s_they_don_t_need_to_be_in": "Pick any day(s) - they don't need to be in a row.",
       "move_to_another_week": "📅 Move to another week",
@@ -3148,7 +3200,22 @@
       "manage_ingredients_with_grocy": "Manage Ingredients with Grocy",
       "manage_ingredients_on_hint": "Each ingredient is matched to a Grocy product, for stock and shopping lists.",
       "manage_ingredients_off_hint_2": "Quick import: nothing is matched to Grocy products. The ingredients still go on the recipe's ingredient list as plain text.",
-      "x_removed_from_x": "%0% removed from %1%."
+      "x_removed_from_x": "%0% removed from %1%.",
+      "loading_recipe_from_mealie": "Loading recipe from Mealie (Beta)…",
+      "mealie_is_off": "Mealie (Beta) is switched off - turn it on under Settings > Devices & Services > Family Hub > Configure > Mealie (Beta).",
+      "couldn_t_load_this_recipe_from_mealie": "Couldn't load this recipe from Mealie: %0%",
+      "couldn_t_reach_mealie": "Couldn't reach Mealie.",
+      "open_in_mealie": "🔗 Open in Mealie",
+      "no_mealie_shopping_lists": "No shopping lists in Mealie yet.",
+      "adding_to_mealie": "Adding to Mealie…",
+      "added_to_the_mealie_list": "Added to %0% in Mealie.",
+      "couldn_t_add_to_mealie": "Couldn't add to Mealie: %0%",
+      "add_to_mealie_list": "🛒 Add ingredients to this Mealie list",
+      "save_straight_to_mealie": "🥕 Save straight to Mealie",
+      "paste_a_recipe_link_first": "Paste a recipe link first.",
+      "saving_to_mealie": "Mealie is reading the recipe…",
+      "saved_to_mealie": "Saved \"%0%\" to Mealie - it's in your Recipe Box now.",
+      "couldn_t_save_to_mealie": "Mealie couldn't import that link: %0%"
     },
     "privacy": {
       "locked_label": "Privacy Mode is on - tap to unlock",
@@ -3581,7 +3648,8 @@
       "copied_week": "Copied %n% meals from last week%skip%.",
       "copied_week_skip": " (%n% spots already had one)",
       "copied_none": "Nothing to copy - last week had no meals in the empty spots.",
-      "spot_taken": "That spot already has a meal - move or clear it first."
+      "spot_taken": "That spot already has a meal - move or clear it first.",
+      "resize_days": "Drag to change the last day"
     },
     "breaks": {
       "title": "🏖️ Holidays & breaks",

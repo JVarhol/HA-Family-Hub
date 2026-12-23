@@ -50,6 +50,16 @@ a granular per-person permissions system.
   "Awaiting approval"; anyone with verify permission taps **Approve** (pays
   out its star value, extends a 🔥 streak if it was on time) or **Reject**
   ("↩ Sent back", with an optional note, reopens it for a redo).
+- **Approvals from earlier days** (2026.12.4+, #54): a chore or routine step
+  that nobody approved on the day waits. **Waiting from earlier days** sits
+  at the top of the Chores board for anyone who can approve, listing who,
+  what, which day and how many stars, with **Approve** and **Decline**. It
+  holds chores done before today that are still waiting, and repeating
+  chores and routine steps whose stars were held when their day ended.
+  **Settings → General → Chores, Rewards & Routines → Approvals from earlier
+  days** picks **Wait for a grown-up** (the default) or **Approve on their
+  own** (the old way: paid at the next day without a check). Anything left
+  for 60 days is dropped.
 - **Calendar recurrence and entity triggers**: repeat dates stay anchored to the
   initial schedule, independently of completion and approval. Availability defaults
   to 00:00 in the Home Assistant timezone, or a chosen time. A sensor-driven

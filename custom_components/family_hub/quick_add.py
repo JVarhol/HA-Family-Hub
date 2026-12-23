@@ -128,7 +128,7 @@ def _clean_title(raw: str) -> str:
     while prev != t:
         prev = t
         t = re.sub(rf"^(?:{filler})\b\s*", "", t, flags=re.I).strip(" ,.;:-–—")
-        t = re.sub(rf"\s*\b(?:at|on|for|with|to|by|from|the|and|is|due|in|of|this|next|every)$", "", t, flags=re.I).strip(" ,.;:-–—")
+        t = re.sub(r"\s*\b(?:at|on|for|with|to|by|from|the|and|is|due|in|of|this|next|every)$", "", t, flags=re.I).strip(" ,.;:-–—")
     t = re.sub(r"\s+", " ", t)
     if t and t[0].islower():
         t = t[0].upper() + t[1:]

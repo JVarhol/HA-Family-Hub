@@ -9,6 +9,10 @@ unlock a deeper recipe/grocery layer on top of the meal planner above.
 Leave both fields blank and none of this appears. Family Hub works exactly
 as described everywhere else on this site with no Grocy at all.
 
+Grocy on HTTPS with a self-signed certificate (2026.12.4+)? Turn off **Check
+Grocy's security certificate** on the same page. If Family Hub can't reach
+Grocy, the To-Do Lists card's Grocy lists say why instead of looking empty.
+
 - **Your Grocy recipes are in the Recipe Box automatically**: every recipe
   in Grocy shows up in the Recipe Box on its own, and renaming one in Grocy
   renames it here too. A recipe added in Grocy appears the next time the

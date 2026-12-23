@@ -191,6 +191,21 @@ _DEVICE_NAME_MAX_LEN = 80
 # -------------------------------------------------------------------------- Every signed-in device (not admin-gated
 
 
+def _browser_login_id(hass: HomeAssistant, connection: websocket_api.ActiveConnection) -> Optional[str]:
+    """The id of this browser's own Home Assistant login (its refresh token), or None. A long-lived access token is left
+    out: one token can be typed into several wall tablets, and they must stay separate devices."""
+    token_id = getattr(connection, "refresh_token_id", None) or None
+    if not token_id:
+        return None
+    try:
+        token = hass.auth.async_get_refresh_token(token_id)
+    except Exception:  # noqa: BLE001 - no way to tell, so don't match on it
+        return None
+    if token is None or str(getattr(token, "token_type", "")) == "long_lived_access_token":
+        return None
+    return token_id
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "family_hub/device_settings/report",
@@ -201,6 +216,7 @@ _DEVICE_NAME_MAX_LEN = 80
         vol.Optional("instance_id"): str,
         vol.Optional("instance_settings"): dict,
         vol.Optional("instance_label"): str,
+        vol.Optional("instance_path"): str,
         vol.Optional("is_kiosk_account"): bool,
     }
 )
@@ -225,8 +241,21 @@ async def ws_report(hass: HomeAssistant, connection: websocket_api.ActiveConnect
             connection.send_error(msg["id"], "invalid_format", "instance_settings contained an unrecognized key or invalid value")
             return
     blob = entry_data["device_settings"]
+    # 2026.12.3 (#56): recognise a browser that lost its saved id (Safari and the iPhone/Mac apps clear a site's storage
+    # after about a week away). Same Home Assistant login on that browser -> the device it already was, and the card
+    # takes that id back (device_id in the answer). Same dashboard page on that device -> the placement it already was.
+    refresh_token_id = _browser_login_id(hass, connection)
+    if device_id not in blob["devices"]:
+        known = shared.device_for_login(blob["devices"], refresh_token_id)
+        if known:
+            device_id = known
     is_new_device = device_id not in blob["devices"]
     record = _device_record(blob["devices"], device_id)
+    if refresh_token_id:
+        record["refresh_token_id"] = refresh_token_id
+    instance_path = (msg.get("instance_path") or "").strip()[:200]
+    if instance_id and instance_id not in record["instances"] and instance_path:
+        instance_id = shared.instance_for_path(record, instance_path) or instance_id
     if bool(msg.get("is_kiosk_account")) and "privacy_participates" not in record:
         record["privacy_participates"] = True
     record["settings"] = cleaned
@@ -241,6 +270,8 @@ async def ws_report(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         instance_record = _instance_record(record, instance_id)
         instance_record["settings"] = cleaned_instance
         instance_record["last_seen"] = dt_util.utcnow().isoformat()
+        if instance_path:
+            instance_record["path"] = instance_path
         instance_label = (msg.get("instance_label") or "").strip()
         if instance_label:
             instance_record["instance_label"] = instance_label[:_DEVICE_NAME_MAX_LEN]
@@ -252,8 +283,33 @@ async def ws_report(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         {
             "screensaver_enabled": record.get("screensaver_enabled", True),
             "privacy_participates": record.get("privacy_participates", True),
+            # the ids this browser is known by - the card keeps them if they differ from what it sent
+            "device_id": device_id,
+            "instance_id": instance_id or None,
         },
     )
+
+
+def _mark_seen(entry_data: dict[str, Any], record: dict[str, Any], instance_id: str) -> None:
+    """Notes that a device (and its dashboard placement) is still around - saved at most once an hour per device."""
+    now = dt_util.utcnow()
+    targets = [record]
+    instances = record.get("instances")
+    if instance_id and isinstance(instances, dict) and isinstance(instances.get(instance_id), dict):
+        targets.append(instances[instance_id])
+    changed = False
+    for target in targets:
+        seen = dt_util.parse_datetime(str(target.get("last_seen") or "")) if target.get("last_seen") else None
+        if seen is None or (now - seen).total_seconds() > 3600:
+            target["last_seen"] = now.isoformat()
+            changed = True
+    store = entry_data.get("device_settings_store")
+    if changed and store is not None:
+        if hasattr(store, "async_delay_save"):
+            blob = entry_data["device_settings"]
+            store.async_delay_save(lambda: blob, 10)
+        else:
+            entry_data["device_settings_store_dirty"] = True
 
 
 @websocket_api.websocket_command(
@@ -280,6 +336,8 @@ async def ws_get_pending(hass: HomeAssistant, connection: websocket_api.ActiveCo
         return
     result = {"seq": record.get("pending_seq", 0), "settings": record.get("pending_settings")}
     instance_id = (msg.get("instance_id") or "").strip()
+    # 2026.12.3 (#56): a device that checks in is still in use, so the 30-day clean-up leaves it alone
+    _mark_seen(entry_data, record, instance_id)
     if instance_id:
         instances = record.get("instances")
         instance_record = instances.get(instance_id) if isinstance(instances, dict) else None
@@ -400,7 +458,9 @@ async def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
     if entry_data is None:
         return
     blob = entry_data["device_settings"]
-    connection.send_result(msg["id"], {"devices": blob["devices"], "presets": blob["presets"], "fields": DEVICE_SETTINGS_FIELDS})
+    # the login a device was last seen with stays on the server
+    devices = {d: {k: v for k, v in rec.items() if k != "refresh_token_id"} if isinstance(rec, dict) else rec for d, rec in blob["devices"].items()}
+    connection.send_result(msg["id"], {"devices": devices, "presets": blob["presets"], "fields": DEVICE_SETTINGS_FIELDS})
 
 
 def _push_settings(hass: HomeAssistant, entry_data: dict[str, Any], device_id: str, settings: dict[str, Any]) -> int:
@@ -645,6 +705,34 @@ ALL_COMMANDS = (
     ws_apply_preset,
     ws_identify,
 )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "family_hub/device_settings/forget",
+        vol.Optional("device_ids"): [str],
+        vol.Optional("older_than_days"): vol.All(int, vol.Range(min=1, max=3650)),
+    }
+)
+@websocket_api.async_response
+async def ws_forget(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """2026.12.3 (#56): forget devices by id, or every device and placement not seen for older_than_days."""
+    entry_data = _require_admin(hass, connection, msg["id"])
+    if entry_data is None:
+        return
+    forgotten: list[str] = []
+    instances: dict[str, list[str]] = {}
+    ids = [str(d).strip() for d in (msg.get("device_ids") or []) if str(d).strip()]
+    if ids:
+        forgotten = await shared.async_forget_devices(hass, entry_data, ids)
+    if msg.get("older_than_days"):
+        stale = await shared.async_forget_stale(hass, entry_data, days=int(msg["older_than_days"]))
+        forgotten += stale["devices"]
+        instances = stale["instances"]
+    connection.send_result(msg["id"], {"forgotten": forgotten, "instances": instances, "devices": entry_data["device_settings"]["devices"]})
+
+
+ALL_COMMANDS = ALL_COMMANDS + (ws_forget,)
 
 
 def async_register_all(hass: HomeAssistant) -> None:

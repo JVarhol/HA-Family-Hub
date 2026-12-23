@@ -17,7 +17,7 @@ from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.util import dt as dt_util
 
 from . import people as people_mod
-from . import chore_engine, goal_engine, libraries, privacy_mode_shared, reward_engine, routine_engine, routine_library, sensor as timer_sensor, store as chores_store, switch as device_settings_switch, timer_engine
+from . import approvals, chore_engine, goal_engine, libraries, privacy_mode_shared, reward_engine, routine_engine, routine_library, sensor as timer_sensor, store as chores_store, switch as device_settings_switch, timer_engine
 from .const import (
     ALARM_AUTO_STOP_SECONDS,
     ALARM_REANNOUNCE_SECONDS,
@@ -49,7 +49,6 @@ from .const import (
     PERMISSION_EDIT_CHORE,
     PERMISSION_REWARD_ADD,
     PERMISSION_REWARD_OVERRIDE,
-    PERMISSION_AUTO_APPROVE,
     PERMISSION_ROUTINES_MANAGE_ANY,
     PERMISSION_ROUTINES_MANAGE_OWN,
     PERMISSION_STAR_OVERRIDE,
@@ -60,15 +59,12 @@ from .const import (
     REWARD_KEY_TIMER_MINUTES,
     ROUTINE_CATEGORIES,
     EVENT_FAMILY_HUB_TIMER_FINISHED,
-    NATIVE_TIMER_EVENT_CANCELLED,
     NATIVE_TIMER_EVENT_FINISHED,
     SETTINGS_KEY_ALARM_DEVICES,
     SETTINGS_KEY_ALARM_TTS_ENTITY,
     SETTINGS_KEY_PROFILE_IS_ALARM_KIOSK,
     TIMER_ALARM_AUDIENCE_EVERYONE,
     TIMER_ALARM_AUDIENCE_KIOSKS,
-    TIMER_ALARM_AUDIENCE_SELF,
-    TIMER_ALARM_AUDIENCES,
     TIMER_ENTITY_PREFIX,
     TIMER_FAMILY_ENTITY_PREFIX,
     TIMER_FAMILY_POOL_SIZE,
@@ -659,7 +655,11 @@ async def _save_chores(hass: HomeAssistant, entry_data: dict[str, Any]) -> None:
 
 async def async_update_chore_schedule(hass: HomeAssistant, entry_data: dict[str, Any]) -> None:
     """Advance before an action/read, so a delayed poll never exposes a stale occurrence."""
-    changed = chore_engine.sweep_due_recurrences(entry_data["chores"], hass, rewards=entry_data["rewards"])
+    store = entry_data.get("settings_store")
+    settings = (await store.async_load() or {}) if store is not None else {}
+    # 2026.12.4 (#54): the household's "Approvals from earlier days" (approvals.wait_enabled; on unless switched off)
+    keep_waiting = not (isinstance(settings, dict) and settings.get("approvalsWait") is False)
+    changed = chore_engine.sweep_due_recurrences(entry_data["chores"], hass, rewards=entry_data["rewards"], keep_waiting=keep_waiting)
     if changed:
         await _save_chores(hass, entry_data)
         await _save_rewards(hass, entry_data)
@@ -1925,7 +1925,6 @@ async def ws_kiosk_list_login_users(hass: HomeAssistant, connection: websocket_a
         return
     settings = await _load_settings(entry_data)
     enabled_ids = settings.get("kioskLoginEnabledUserIds") or []
-    profiles = settings.get("userProfiles") or {}
     try:
         ha_users = await people_mod.async_get_users(hass)
     except Exception:  # noqa: BLE001
@@ -2328,6 +2327,82 @@ async def ws_approve_routine_item(hass: HomeAssistant, connection: websocket_api
     await _save_rewards(hass, entry_data)
     _fire_routine_event(hass, event="item_approved", item=item, actor=_actor_id(connection), done=True)
     connection.send_result(msg["id"], {"item": item})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "family_hub/approvals/list", vol.Optional("elevation_token"): str})
+@websocket_api.async_response
+async def ws_list_waiting_approvals(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """2026.12.4 (#54): approvals still waiting after their day - the waiting list (approvals.py) plus chores done before
+    today and still waiting to be checked. Only for people who can approve; everyone else gets an empty list."""
+    entry_data = _entry_data_or_error(hass, connection, msg["id"])
+    if entry_data is None:
+        return
+    await async_update_chore_schedule(hass, entry_data)
+    user_id, is_admin = await _effective_actor(hass, connection, entry_data, msg)
+    if not _has_permission_ctx(entry_data, user_id, is_admin, PERMISSION_VERIFY):
+        connection.send_result(msg["id"], {"can_approve": False, "waiting": []})
+        return
+    today = dt_util.now().date().isoformat()
+    out = [dict(it) for it in approvals.waiting(entry_data["rewards"])]
+    for chore in entry_data["chores"].values():
+        if not isinstance(chore, dict) or chore.get("status") != "pending_verification":
+            continue
+        done_at = dt_util.parse_datetime(str(chore.get("completed_at") or "")) if chore.get("completed_at") else None
+        day = dt_util.as_local(done_at).date().isoformat() if done_at else ""
+        if day and day < today:
+            out.append({"id": "chore:" + chore["id"], "kind": "chore_pending", "ref_id": chore["id"], "user_id": chore.get("assigned_to") or "",
+                        "title": chore.get("title") or "", "stars": int(chore.get("star_value") or 0), "day": day})
+    out.sort(key=lambda it: (it.get("day") or "", it.get("title") or ""))
+    connection.send_result(msg["id"], {"can_approve": True, "waiting": out})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "family_hub/approvals/resolve",
+        vol.Required("approval_id"): str,
+        vol.Required("approve"): bool,
+        vol.Optional("elevation_token"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_resolve_waiting_approval(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Approve (stars paid) or decline one approval from family_hub/approvals/list. A chore still waiting to be checked
+    ("chore:<id>") goes through the normal approve, or is sent back when declined."""
+    entry_data = _entry_data_or_error(hass, connection, msg["id"])
+    if entry_data is None:
+        return
+    user_id, is_admin = await _effective_actor(hass, connection, entry_data, msg)
+    if not _has_permission_ctx(entry_data, user_id, is_admin, PERMISSION_VERIFY):
+        connection.send_error(msg["id"], "forbidden", "Only an admin (or someone granted chore-verification permission) can approve.")
+        return
+    approval_id = msg["approval_id"]
+    if approval_id.startswith("chore:"):
+        chore_id = approval_id[len("chore:"):]
+        try:
+            if msg["approve"]:
+                chore = chore_engine.approve_chore(entry_data["chores"], entry_data["rewards"], hass, chore_id, user_id)
+            else:
+                chore = chore_engine.reject_chore(entry_data["chores"], hass, chore_id, user_id, None)
+        except chore_engine.ChoreError as err:
+            connection.send_error(msg["id"], err.code, str(err))
+            return
+        await _save_chores(hass, entry_data)
+        await _save_rewards(hass, entry_data)
+        if msg["approve"]:
+            await _notify_chore_approved(hass, entry_data, chore)
+        connection.send_result(msg["id"], {"resolved": approval_id})
+        return
+    entry = approvals.resolve(entry_data["rewards"], approval_id, msg["approve"], user_id)
+    if entry is None:
+        connection.send_error(msg["id"], "not_found", "That approval isn't waiting any more.")
+        return
+    await _save_rewards(hass, entry_data)
+    hass.bus.async_fire("family_hub_chore_event" if entry.get("kind") == "chore" else "family_hub_routine_event", {
+        "event": "waiting_approval_" + ("approved" if msg["approve"] else "declined"),
+        "kind": entry.get("kind"), "id": entry.get("ref_id"), "title": entry.get("title"), "user_id": entry.get("user_id"),
+        "stars": entry.get("stars") if msg["approve"] else 0, "day": entry.get("day"), "actor": user_id,
+    })
+    connection.send_result(msg["id"], {"resolved": approval_id})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "family_hub/routines/delete", vol.Required("item_id"): str})
@@ -4030,6 +4105,8 @@ async def ws_privacy_mode_disable_with_pin(hass: HomeAssistant, connection: webs
 
 
 ALL_COMMANDS = (
+    ws_list_waiting_approvals,
+    ws_resolve_waiting_approval,
     ws_list_chores,
     ws_chores_schedule,
     ws_create_chore,

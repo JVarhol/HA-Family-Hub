@@ -504,6 +504,7 @@ else if (!st.opts.a11yOnly) loadHousehold(host._hass || host.hass);
 });
 });
 st.obs.observe(host.shadowRoot, { childList: true, subtree: true });
+if (window.__fhModalLift) window.__fhModalLift.watch(host);
 apply(host);
 }
 function detach(host) {
@@ -511,6 +512,7 @@ const st = attached.get(host);
 if (!st) return;
 if (st.obs) st.obs.disconnect();
 clearTimeout(st.timer);
+if (window.__fhModalLift) window.__fhModalLift.unwatch(host);
 attached.delete(host);
 }
 const refreshAll = () => attached.forEach((st, host) => apply(host));
@@ -955,6 +957,387 @@ window.__fhText = {
   },
 };
 })();
+// 2026.12.3 (#59): ask a weather entity only for a forecast it offers. supported_features: 1 daily, 2 hourly,
+// 4 twice daily. Daily if offered, else twice daily (the daytime part, the night's low), else hourly made into days.
+if (!window.__fhForecast) {
+  window.__fhForecast = (function () {
+    const pad = (n) => String(n).padStart(2, "0");
+    const dayKey = (s) => { const d = new Date(s); return isNaN(d.getTime()) ? String(s || "").slice(0, 10) : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+    const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+    function type(st) {
+      const a = (st && st.attributes) || {};
+      const f = a.supported_features;
+      // no number: an older or unusual entity - keep asking for daily as before
+      if (typeof f !== "number") return "daily";
+      if (f & 1) return "daily";
+      if (f & 4) return "twice_daily";
+      if (f & 2) return "hourly";
+      return null;
+    }
+    function toDaily(list, t) {
+      if (!Array.isArray(list) || !list.length || !t || t === "daily") return Array.isArray(list) ? list : [];
+      const days = new Map();
+      list.forEach((f) => {
+        if (!f || !f.datetime) return;
+        const k = dayKey(f.datetime);
+        if (!days.has(k)) days.set(k, []);
+        days.get(k).push(f);
+      });
+      const out = [];
+      days.forEach((items, k) => {
+        let pick;
+        if (t === "twice_daily") pick = items.find((f) => f.is_daytime === true) || items[0];
+        else pick = items.reduce((best, f) => (Math.abs(new Date(f.datetime).getHours() - 13) < Math.abs(new Date(best.datetime).getHours() - 13) ? f : best), items[0]);
+        const temps = items.map((f) => num(f.temperature)).filter((v) => v !== null);
+        const lows = items.map((f) => (num(f.templow) !== null ? f.templow : (t === "twice_daily" && f.is_daytime === true ? null : num(f.temperature)))).filter((v) => v !== null);
+        const probs = items.map((f) => num(f.precipitation_probability)).filter((v) => v !== null);
+        const rain = items.map((f) => num(f.precipitation)).filter((v) => v !== null);
+        // twice daily with only the night left (an evening forecast): no daytime high for that day, just the low
+        const nightOnly = t === "twice_daily" && !items.some((f) => f.is_daytime === true);
+        const day = Object.assign({}, pick, {
+          datetime: `${k}T${pad(new Date(pick.datetime).getHours())}:00:00`,
+          temperature: nightOnly ? null : t === "twice_daily" && num(pick.temperature) !== null && pick.is_daytime === true ? pick.temperature : (temps.length ? Math.max.apply(null, temps) : pick.temperature),
+          templow: lows.length ? Math.min.apply(null, lows) : pick.templow,
+        });
+        if (probs.length) day.precipitation_probability = Math.max.apply(null, probs);
+        if (rain.length && t === "hourly") day.precipitation = Math.round(rain.reduce((a, b) => a + b, 0) * 10) / 10;
+        delete day.is_daytime;
+        out.push(day);
+      });
+      return out.sort((a, b) => (a.datetime < b.datetime ? -1 : 1));
+    }
+    return { type, toDaily, dayKey };
+  })();
+}
+// 2026.12.3 (#55, #60): a card's pop-up shows over the whole dashboard.
+//  - #55: on a Sections dashboard each card sits in its own layer, so a card further down the page was drawn over
+//    another card's pop-up. While a pop-up is open, the card and the boxes around it (up to the view) are lifted
+//    above their neighbours, and put back when it closes.
+//  - #60: on a phone the pop-up starts below Home Assistant's top bar (--fh-modal-top), so its X is never under it.
+if (!window.__fhModalLift) {
+  window.__fhModalLift = (function () {
+    const lifted = new Map();
+    const STOP = /^(hui-view|hui-view-container|hui-[a-z-]*-view|ha-panel-lovelace|home-assistant-main|home-assistant)$/;
+    function chain(host) {
+      const out = [host];
+      let n = host;
+      for (let i = 0; i < 40 && n; i++) {
+        const pn = n.parentNode;
+        const p = pn && pn.nodeType === 11 && pn.host ? pn.host : n.parentElement;
+        if (!p || p === document.body || p === document.documentElement || STOP.test(p.localName || "")) break;
+        out.push(p);
+        n = p;
+      }
+      return out;
+    }
+    // the bottom of Home Assistant's top bar, when one shows (none in kiosk mode or a full-screen panel)
+    function headerBottom() {
+      try {
+        const main = document.querySelector("home-assistant");
+        const q = (el, sel) => (el && el.shadowRoot ? el.shadowRoot.querySelector(sel) : null);
+        const hm = q(main, "home-assistant-main");
+        const panel = hm && hm.shadowRoot && hm.shadowRoot.querySelector("ha-panel-lovelace, partial-panel-resolver ha-panel-lovelace");
+        const root = q(panel, "hui-root");
+        const head = root && root.shadowRoot && root.shadowRoot.querySelector(".header, app-header, .toolbar");
+        if (!head) return 0;
+        const cs = getComputedStyle(head);
+        if (cs.display === "none" || cs.visibility === "hidden") return 0;
+        const r = head.getBoundingClientRect();
+        return r.height > 0 && r.bottom > 0 && r.top < 80 ? Math.round(r.bottom) : 0;
+      } catch (e) {
+        return 0;
+      }
+    }
+    function anyOpen(host) {
+      const root = host.shadowRoot;
+      if (!root) return false;
+      const els = root.querySelectorAll(".modal-overlay");
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        if (el.classList.contains("open") || (el.style.display && el.style.display !== "none")) return true;
+      }
+      return false;
+    }
+    function set(host, on) {
+      if (on) {
+        host.style.setProperty("--fh-modal-top", headerBottom() + "px");
+        if (lifted.has(host)) return;
+        const saved = chain(host).map((el) => [el, el.style.getPropertyValue("z-index"), el.style.getPropertyPriority("z-index")]);
+        saved.forEach(([el]) => el.style.setProperty("z-index", "9", "important"));
+        lifted.set(host, saved);
+      } else {
+        const saved = lifted.get(host);
+        if (!saved) return;
+        lifted.delete(host);
+        saved.forEach(([el, v, pr]) => { if (v) el.style.setProperty("z-index", v, pr); else el.style.removeProperty("z-index"); });
+      }
+    }
+    const watched = new WeakMap();
+    function watch(host) {
+      if (!host.shadowRoot || watched.has(host) || !window.MutationObserver) return;
+      let queued = false;
+      const check = () => {
+        queued = false;
+        set(host, host.isConnected && anyOpen(host));
+      };
+      const obs = new MutationObserver(() => {
+        if (queued) return;
+        queued = true;
+        Promise.resolve().then(check);
+      });
+      obs.observe(host.shadowRoot, { attributes: true, attributeFilter: ["class", "style"], subtree: true, childList: true });
+      watched.set(host, obs);
+      check();
+    }
+    function unwatch(host) {
+      const obs = watched.get(host);
+      if (obs) obs.disconnect();
+      watched.delete(host);
+      set(host, false);
+    }
+    return { watch, unwatch, set, headerBottom, anyOpen };
+  })();
+}
+// 2026.12.4 (#61): what's in each Grocy recipe, for searching the Recipe Box by ingredient. One fetch for the whole
+// box, shared by every card on the page and kept 10 minutes; onReady runs when a fetch this call started has finished.
+if (!window.__fhRecipeIngredients) {
+  window.__fhRecipeIngredients = (function () {
+    let data = null;
+    let at = 0;
+    let pending = null;
+    function get(hass, onReady) {
+      if ((!data || Date.now() - at > 600000) && !pending && hass && hass.connection) {
+        pending = hass.connection.sendMessagePromise({ type: "family_hub/get_grocy_recipe_ingredient_index" })
+          .then((r) => { data = (r && r.recipes) || {}; at = Date.now(); })
+          .catch(() => { data = data || {}; at = Date.now(); })
+          .then(() => { pending = null; if (onReady) onReady(); });
+      }
+      return data;
+    }
+    // does this Recipe Box entry's Grocy recipe use something matching term (already lower case)?
+    function matches(recipe, term, index) {
+      if (!index || !recipe || !recipe.grocyRecipeId || !term) return false;
+      const words = index[String(recipe.grocyRecipeId)];
+      return Array.isArray(words) && words.some((w) => String(w).toLowerCase().includes(term));
+    }
+    function reset() { data = null; at = 0; }
+    return { get, matches, reset };
+  })();
+}
+// 2026.12.4: Mealie (Beta) for the Recipe Box, the Recipe Viewer and the meal editor. status() is null until Mealie
+// has answered (and stays {enabled:false} while it's switched off), so nothing Mealie shows until it's on.
+if (!window.__fhMealie) {
+  window.__fhMealie = (function () {
+    let status = null;
+    let at = 0;
+    let pending = null;
+    const searches = new Map();
+    const waiting = new Set();
+    function load(hass, onReady) {
+      if ((status && Date.now() - at < 600000) || !hass || !hass.connection) return;
+      if (onReady) waiting.add(onReady);
+      if (pending) return;
+      pending = hass.connection.sendMessagePromise({ type: "family_hub/mealie/status" })
+        .then((r) => { status = r || { enabled: false }; })
+        .catch(() => { status = { enabled: false }; })
+        .then(() => {
+          at = Date.now();
+          pending = null;
+          const fns = Array.from(waiting);
+          waiting.clear();
+          fns.forEach((fn) => { try { fn(status); } catch (e) { /* a card went away */ } });
+        });
+    }
+    function get(hass, onReady) {
+      load(hass, onReady);
+      return status;
+    }
+    function on() {
+      return !!(status && status.enabled);
+    }
+    // the Mealie slug of a Recipe Box entry or a meal: its mealieSlug, or its link when that's a Mealie recipe page
+    function slugOf(item) {
+      if (!item) return null;
+      if (item.mealieSlug) return item.mealieSlug;
+      return slugOfLink(item.link);
+    }
+    function slugOfLink(link) {
+      if (!on() || !status.url || !link) return null;
+      const base = String(status.url).replace(/\/+$/, "") + "/";
+      const l = String(link).trim();
+      if (l.indexOf(base) !== 0) return null;
+      const m = /^(?:g\/[^/]+\/r|recipe)\/([^/?#]+)/.exec(l.slice(base.length));
+      return m ? decodeURIComponent(m[1]) : null;
+    }
+    // Mealie's own search (it looks at ingredients too); null until it answers, then a Set of slugs
+    function search(hass, term, onReady) {
+      if (!on() || !term || term.length < 2 || !hass || !hass.connection) return null;
+      const hit = searches.get(term);
+      if (hit && Date.now() - hit.at < 120000) return hit.slugs;
+      if (hit && hit.pending) return null;
+      searches.set(term, { pending: true, at: Date.now(), slugs: null });
+      hass.connection.sendMessagePromise({ type: "family_hub/mealie/search", query: term })
+        .then((r) => searches.set(term, { at: Date.now(), slugs: new Set((r && r.slugs) || []) }))
+        .catch(() => searches.set(term, { at: Date.now(), slugs: new Set() }))
+        .then(() => { if (onReady) onReady(); });
+      return null;
+    }
+    // ask the server to sync the meal plan a moment after a change (several quick edits make one sync)
+    let syncTimer = null;
+    function syncSoon(hass, onDone) {
+      if (!on() || !status.sync_mealplan || !hass || !hass.connection) return;
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        hass.connection.sendMessagePromise({ type: "family_hub/mealie/sync_mealplan" })
+          .then((r) => { if (onDone) onDone(r || {}); })
+          .catch(() => {});
+      }, 2500);
+    }
+    function reset() { status = null; at = 0; searches.clear(); }
+    return { get, on, slugOf, slugOfLink, search, syncSoon, reset };
+  })();
+}
+// 2026.12.4: dictation through Home Assistant's own Assist speech-to-text (the household's voice pipeline), so it
+// works with whatever speech engine is set up there. start() records from the microphone, streams 16 kHz audio to
+// assist_pipeline/run (stt stage only) and hands back the words; nothing is sent anywhere else. The microphone
+// needs a secure page (https, or the Home Assistant app).
+if (!window.__fhDictate) {
+  window.__fhDictate = (function () {
+    const RATE = 16000;
+    function micPossible() {
+      return !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia &&
+        (window.AudioContext || window.webkitAudioContext));
+    }
+    let cached = null;
+    async function check(hass) {
+      if (!micPossible()) return { ok: false, reason: "insecure" };
+      if (!hass || !hass.connection) return { ok: false, reason: "no_assist" };
+      if (cached && Date.now() - cached.at < 300000) return cached.res;
+      let res;
+      try {
+        const r = await hass.connection.sendMessagePromise({ type: "assist_pipeline/pipeline/list" });
+        const list = (r && r.pipelines) || [];
+        const p = list.find((x) => x.id === r.preferred_pipeline) || list.find((x) => x.stt_engine) || list[0];
+        res = p && p.stt_engine ? { ok: true, pipeline: p.id } : { ok: false, reason: "no_stt" };
+      } catch (e) {
+        res = { ok: false, reason: "no_assist" };
+      }
+      cached = { at: Date.now(), res };
+      return res;
+    }
+    // float samples at the microphone's rate -> 16 kHz 16-bit PCM (averaging each output sample's span)
+    function toPcm16(input, rate) {
+      const ratio = rate / RATE;
+      const n = Math.floor(input.length / ratio);
+      const out = new Int16Array(n);
+      for (let i = 0; i < n; i++) {
+        const a = Math.floor(i * ratio);
+        const b = Math.max(a + 1, Math.min(input.length, Math.floor((i + 1) * ratio)));
+        let sum = 0;
+        for (let j = a; j < b; j++) sum += input[j];
+        const v = Math.max(-1, Math.min(1, sum / (b - a)));
+        out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+      }
+      return out;
+    }
+    // opts: onState("listening"|"thinking"|"idle"), onText(text), onError(reason), maxSeconds
+    function start(hass, opts) {
+      const o = opts || {};
+      const cb = (name, a) => { try { if (o[name]) o[name](a); } catch (e) { /* the card went away */ } };
+      let stopped = false, finished = false, handler = null, gotText = false;
+      let stream = null, ctx = null, node = null, src = null, unsub = null, timer = null;
+      const pending = [];
+      const sock = () => hass && hass.connection && hass.connection.socket;
+      function sendPcm(pcm) {
+        const s = sock();
+        if (!s || handler == null) return;
+        const data = new Uint8Array(1 + pcm.length * 2);
+        data[0] = handler;
+        data.set(new Uint8Array(pcm.buffer), 1);
+        s.send(data);
+      }
+      function stopAudio() {
+        clearTimeout(timer);
+        if (node) { try { node.disconnect(); } catch (e) { /* gone */ } node.onaudioprocess = null; }
+        if (src) { try { src.disconnect(); } catch (e) { /* gone */ } }
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        if (ctx && ctx.state !== "closed") ctx.close().catch(() => {});
+        node = src = stream = ctx = null;
+      }
+      function endRun() {
+        if (finished) return;
+        finished = true;
+        stopped = true;
+        stopAudio();
+        if (unsub) { const u = unsub; unsub = null; Promise.resolve(u).then((f) => { try { f(); } catch (e) { /* already closed */ } }); }
+        cb("onState", "idle");
+      }
+      const ctl = {
+        // stop listening and let Home Assistant finish the words it has
+        stop() {
+          if (stopped) return;
+          stopped = true;
+          stopAudio();
+          const s = sock();
+          if (s && handler != null) s.send(new Uint8Array([handler]));
+          cb("onState", "thinking");
+          if (handler == null) endRun();
+        },
+        // give up: no words come back
+        cancel() { gotText = true; endRun(); },
+      };
+      (async () => {
+        const ready = await check(hass);
+        if (!ready.ok) { cb("onError", ready.reason); return endRun(); }
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+        } catch (e) {
+          cb("onError", "mic_denied");
+          return endRun();
+        }
+        if (stopped) return endRun();
+        const AC = window.AudioContext || window.webkitAudioContext;
+        ctx = new AC();
+        const rate = ctx.sampleRate;
+        src = ctx.createMediaStreamSource(stream);
+        node = ctx.createScriptProcessor(4096, 1, 1);
+        node.onaudioprocess = (ev) => {
+          if (stopped) return;
+          const pcm = toPcm16(ev.inputBuffer.getChannelData(0), rate);
+          if (handler == null) pending.push(pcm); else sendPcm(pcm);
+        };
+        src.connect(node);
+        node.connect(ctx.destination);
+        cb("onState", "listening");
+        timer = setTimeout(() => ctl.stop(), Math.max(3, o.maxSeconds || 20) * 1000);
+        unsub = hass.connection.subscribeMessage((ev) => {
+          const d = (ev && ev.data) || {};
+          if (ev.type === "run-start") {
+            handler = d.runner_data && d.runner_data.stt_binary_handler_id;
+            if (handler == null) { cb("onError", "failed"); return endRun(); }
+            pending.splice(0).forEach(sendPcm);
+            if (stopped) { const s = sock(); if (s) s.send(new Uint8Array([handler])); }
+          } else if (ev.type === "stt-vad-end") {
+            ctl.stop();
+          } else if (ev.type === "stt-end") {
+            const text = String((d.stt_output && d.stt_output.text) || "").trim();
+            if (text) { gotText = true; cb("onText", text); }
+          } else if (ev.type === "error") {
+            if (!gotText) cb("onError", d.code === "stt-no-text-recognized" ? "nothing_heard" : "failed");
+            gotText = true;
+            endRun();
+          } else if (ev.type === "run-end") {
+            if (!gotText) cb("onError", "nothing_heard");
+            endRun();
+          }
+        }, { type: "assist_pipeline/run", start_stage: "stt", end_stage: "stt", pipeline: ready.pipeline, input: { sample_rate: RATE } });
+        Promise.resolve(unsub).catch(() => { cb("onError", "failed"); endRun(); });
+      })().catch(() => { cb("onError", "failed"); endRun(); });
+      return ctl;
+    }
+    return { start, check, micPossible, toPcm16, _reset: () => { cached = null; } };
+  })();
+}
 // FH-EINK END
 /* FH-SS-ENGINE START - the screensaver's widgets, shared word for word by the calendar card and the
    standalone Screen Saver card (tools/sync_ss_engine.py copies tools/ss_engine.js into both; a test checks they match).
@@ -1455,11 +1838,16 @@ class Layer {
     const hass = this.ctx.hass;
     item.state.forecast = null;
     if (!c.entity || !hass || !hass.connection || typeof hass.connection.subscribeMessage !== "function") return;
+    // #59: only a forecast type the entity offers (NWS has no daily one)
+    const fx = window.__fhForecast;
+    const ftype = fx ? fx.type(hass.states && hass.states[c.entity]) : "daily";
+    if (!ftype) return;
     try {
       const p = hass.connection.subscribeMessage((msg) => {
-        item.state.forecast = (msg && msg.forecast) || null;
+        const list = (msg && msg.forecast) || null;
+        item.state.forecast = list && fx ? fx.toDaily(list, ftype) : list;
         this._refresh(item, this.ctx.hass);
-      }, { type: "weather/subscribe_forecast", forecast_type: "daily", entity_id: c.entity });
+      }, { type: "weather/subscribe_forecast", forecast_type: ftype, entity_id: c.entity });
       item.state.unsub = p;
       if (p && typeof p.catch === "function") p.catch(() => {});
     } catch (e) { /* older HA: attributes.forecast is used instead */ }
@@ -2206,6 +2594,58 @@ window.FamilyHubScreensaver = {
   createEditor: (host, opts) => new Editor(host, opts),
 };
 })();
+// 2026.12.3 (#59): ask a weather entity only for a forecast it offers. supported_features: 1 daily, 2 hourly,
+// 4 twice daily. Daily if offered, else twice daily (the daytime part, the night's low), else hourly made into days.
+if (!window.__fhForecast) {
+  window.__fhForecast = (function () {
+    const pad = (n) => String(n).padStart(2, "0");
+    const dayKey = (s) => { const d = new Date(s); return isNaN(d.getTime()) ? String(s || "").slice(0, 10) : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+    const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+    function type(st) {
+      const a = (st && st.attributes) || {};
+      const f = a.supported_features;
+      // no number: an older or unusual entity - keep asking for daily as before
+      if (typeof f !== "number") return "daily";
+      if (f & 1) return "daily";
+      if (f & 4) return "twice_daily";
+      if (f & 2) return "hourly";
+      return null;
+    }
+    function toDaily(list, t) {
+      if (!Array.isArray(list) || !list.length || !t || t === "daily") return Array.isArray(list) ? list : [];
+      const days = new Map();
+      list.forEach((f) => {
+        if (!f || !f.datetime) return;
+        const k = dayKey(f.datetime);
+        if (!days.has(k)) days.set(k, []);
+        days.get(k).push(f);
+      });
+      const out = [];
+      days.forEach((items, k) => {
+        let pick;
+        if (t === "twice_daily") pick = items.find((f) => f.is_daytime === true) || items[0];
+        else pick = items.reduce((best, f) => (Math.abs(new Date(f.datetime).getHours() - 13) < Math.abs(new Date(best.datetime).getHours() - 13) ? f : best), items[0]);
+        const temps = items.map((f) => num(f.temperature)).filter((v) => v !== null);
+        const lows = items.map((f) => (num(f.templow) !== null ? f.templow : (t === "twice_daily" && f.is_daytime === true ? null : num(f.temperature)))).filter((v) => v !== null);
+        const probs = items.map((f) => num(f.precipitation_probability)).filter((v) => v !== null);
+        const rain = items.map((f) => num(f.precipitation)).filter((v) => v !== null);
+        // twice daily with only the night left (an evening forecast): no daytime high for that day, just the low
+        const nightOnly = t === "twice_daily" && !items.some((f) => f.is_daytime === true);
+        const day = Object.assign({}, pick, {
+          datetime: `${k}T${pad(new Date(pick.datetime).getHours())}:00:00`,
+          temperature: nightOnly ? null : t === "twice_daily" && num(pick.temperature) !== null && pick.is_daytime === true ? pick.temperature : (temps.length ? Math.max.apply(null, temps) : pick.temperature),
+          templow: lows.length ? Math.min.apply(null, lows) : pick.templow,
+        });
+        if (probs.length) day.precipitation_probability = Math.max.apply(null, probs);
+        if (rain.length && t === "hourly") day.precipitation = Math.round(rain.reduce((a, b) => a + b, 0) * 10) / 10;
+        delete day.is_daytime;
+        out.push(day);
+      });
+      return out.sort((a, b) => (a.datetime < b.datetime ? -1 : 1));
+    }
+    return { type, toDaily, dayKey };
+  })();
+}
 /* FH-SS-ENGINE END */
 // Family Hub - Family Week Calendar card.
 // Holiday themes, shared by every Family Hub card: a holiday background can switch the theme
@@ -2918,6 +3358,8 @@ servings: typeof parsed.servings === "number" ? parsed.servings : null,
 // leftovers - how many EXTRA days (beyond the day it's actually entered on) this same meal should keep showing for, same block
 spanDays: typeof parsed.spanDays === "number" && parsed.spanDays > 1 ? parsed.spanDays : 1,
 leftoverDates: Array.isArray(parsed.leftoverDates) ? parsed.leftoverDates.filter((d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) : [],
+// 2026.12.4 (#62): which meal a leftover day shows in, when not the cooked meal's ({ "2026-12-22": 1 } = that day's 2nd block)
+leftoverBlocks: typeof this._cleanLeftoverBlocks === "function" ? this._cleanLeftoverBlocks(parsed.leftoverBlocks) : {},
 additionalRecipes: Array.isArray(parsed.additionalRecipes)
 ? parsed.additionalRecipes
 .filter((r) => r && typeof r.name === "string" && r.name.trim())
@@ -3429,11 +3871,18 @@ let recipes = this._recipes.slice();
 const suggestedNameSet = new Set((this._suggestions || []).map((s) => (s.name || "").trim().toLowerCase()));
 const term = (this._lovedSearchTerm || "").trim().toLowerCase();
 if (term) {
+// 2026.12.4 (#61): a Grocy recipe also matches by what's in it ("capsicum" finds every recipe that uses it)
+const ri = window.__fhRecipeIngredients;
+const ingredients = ri ? ri.get(this._hass, () => { if ((this._lovedSearchTerm || "").trim()) this._renderLoved(); }) : null;
+const mealieHits = window.__fhMealie ? window.__fhMealie.search(this._hass, term, () => { if ((this._lovedSearchTerm || "").trim().toLowerCase() === term) this._renderLoved(); }) : null;
 recipes = recipes.filter(
 (r) =>
 (r.name || "").toLowerCase().includes(term) ||
 (r.description || "").toLowerCase().includes(term) ||
-(r.category || "").toLowerCase().includes(term)
+(r.category || "").toLowerCase().includes(term) ||
+(ri && ri.matches(r, term, ingredients)) ||
+// 2026.12.4: Mealie (Beta) searches its recipes' ingredients itself
+(mealieHits && window.__fhMealie.slugOf(r) && mealieHits.has(window.__fhMealie.slugOf(r)))
 );
 }
 const activeCategory = this._recipeBoxCategory || "All";
@@ -3465,7 +3914,7 @@ if (isListView) {
 const media = r.image
 ? `<div class="recipe-row-media" style="background-image:url('${String(r.image).replace(/'/g, "%27")}')"></div>`
 : `<div class="recipe-row-media recipe-row-media-placeholder"><span>${initial}</span></div>`;
-const category = r.category ? `<span class="recipe-row-category">${r.category}</span>` : "";
+const category = r.category ? `<span class="recipe-row-category">${__fhEsc(r.category)}</span>` : "";
 const trailing = selectMode
 ? `<div class="recipe-row-select-badge">${isSelected ? "&#10003;" : ""}</div>`
 : `<div class="recipe-row-actions">
@@ -3475,7 +3924,7 @@ const trailing = selectMode
 return `<div class="recipe-row ${isSelected ? "is-selected" : ""}" data-idx="${idx}">
 ${media}
 <div class="recipe-row-body">
-<div class="recipe-row-name">${r.name}</div>
+<div class="recipe-row-name">${__fhEsc(r.name)}</div>
 ${category}
 </div>
 ${trailing}
@@ -3484,7 +3933,7 @@ ${trailing}
 const media = r.image
 ? `<div class="recipe-card-media" style="background-image:url('${String(r.image).replace(/'/g, "%27")}')"></div>`
 : `<div class="recipe-card-media recipe-card-media-placeholder"><span>${initial}</span></div>`;
-const category = r.category ? `<span class="recipe-card-category">${r.category}</span>` : "";
+const category = r.category ? `<span class="recipe-card-category">${__fhEsc(r.category)}</span>` : "";
 const overlay = selectMode
 ? `<div class="recipe-card-select-badge">${isSelected ? "&#10003;" : ""}</div>`
 : `<button type="button" class="recipe-card-heart ${isLoved ? "is-loved" : ""}" data-idx="${idx}" title="${isLoved ? __fhT("text.remove_from_loved", "Remove from loved", null, "h") : __fhT("text.love_this_dish", "Love this dish", null, "h")}">${isLoved ? "&#10084;&#65039;" : "&#129293;"}</button>
@@ -3493,7 +3942,7 @@ return `<div class="recipe-card ${isSelected ? "is-selected" : ""}" data-idx="${
 ${media}
 ${overlay}
 <div class="recipe-card-body">
-<div class="recipe-card-name">${r.name}</div>
+<div class="recipe-card-name">${__fhEsc(r.name)}</div>
 ${category}
 </div>
 </div>`;
@@ -3510,6 +3959,9 @@ this._toggleRecipeBoxSelected(recipe.uid);
 this._addAdditionalRecipeFromLoved(recipe);
 } else if (this._pickerMode) {
 this._selectLovedDish(recipe);
+} else if (!recipe.grocyRecipeId && window.__fhMealie && window.__fhMealie.slugOf(recipe)) {
+// 2026.12.4: a Mealie (Beta) recipe opens in the same Recipe Viewer
+this._openGrocyRecipeViewer("mealie:" + window.__fhMealie.slugOf(recipe), recipe.name, recipe.link, false, null, recipe);
 } else if (recipe.grocyRecipeId) {
 // Root cause: browsing the Recipe Box always opened the small `.dish-detail-overlay` "menu" first
 this._openGrocyRecipeViewer(recipe.grocyRecipeId, recipe.name, recipe.link, false, null, recipe);
@@ -4071,7 +4523,7 @@ const live = getComputedStyle(this);
 [
 "--fc-bg", "--fc-card", "--fc-card-menu", "--fc-border", "--fc-text", "--fc-text-secondary",
 "--fc-accent", "--fc-accent-text", "--fc-accent2", "--fc-accent3",
-"--fc-surface-alt", "--fc-surface2", "--fc-glass-blur", "--fh-header-offset",
+"--fc-surface-alt", "--fc-surface2", "--fc-glass-blur", "--fc-glass-filter", "--fh-header-offset",
 ].forEach((name) => {
 const value = live.getPropertyValue(name);
 if (value && value.trim()) this._grocyRecipeViewerPortalEl.style.setProperty(name, value.trim());
@@ -4104,7 +4556,7 @@ const live = getComputedStyle(this);
 [
 "--fc-bg", "--fc-card", "--fc-card-menu", "--fc-border", "--fc-text", "--fc-text-secondary",
 "--fc-accent", "--fc-accent-text", "--fc-accent2", "--fc-accent3",
-"--fc-surface-alt", "--fc-surface2", "--fc-glass-blur", "--fh-header-offset",
+"--fc-surface-alt", "--fc-surface2", "--fc-glass-blur", "--fc-glass-filter", "--fh-header-offset",
 ].forEach((name) => {
 const value = live.getPropertyValue(name);
 if (value && value.trim()) this._fhStepEditorPortalEl.style.setProperty(name, value.trim());
@@ -4114,6 +4566,7 @@ return overlay;
 },
 _openGrocyRecipeViewer(recipeId, fallbackName, fallbackLink, isPreview, tabs, sourceRecipe) {
 if (!recipeId) return;
+this._setRecipeViewerSource(String(recipeId).indexOf("mealie:") === 0 ? "mealie" : "grocy");
 this._grocyRecipeViewerRecipeId = recipeId;
 this._grocyRecipeViewerFallbackLink = fallbackLink || "";
 // the actual Recipe Box entry this viewer was opened FROM, if any - only ever passed by the Recipe Box's own primary browse click
@@ -4224,6 +4677,8 @@ statusEl.classList.add("is-error");
 },
 async _fetchGrocyRecipeDetail(recipeId) {
 if (!this._hass) return;
+if (String(recipeId).indexOf("mealie:") === 0) return this._fetchMealieRecipeDetail(String(recipeId).slice(7));
+this._setRecipeViewerSource("grocy");
 const statusEl = this._grocyViewerOverlay().querySelector(".grocy-recipe-viewer-status");
 statusEl.textContent = __fhT("text.loading_recipe_from_grocy", "Loading recipe from Grocy…");
 statusEl.classList.remove("is-error");
@@ -4304,6 +4759,84 @@ this._grocyRecipeViewerRecipeId = recipeId;
 this._renderActiveGrocyRecipeViewerTab(recipeId);
 this._grocyViewerOverlay().querySelector(".modal-box").scrollTop = 0;
 },
+// 2026.12.4: Mealie (Beta) - the viewer shows a Mealie recipe in the same layout as a Grocy one (mealie.py's recipe_detail)
+async _fetchMealieRecipeDetail(slug) {
+const statusEl = this._grocyViewerOverlay().querySelector(".grocy-recipe-viewer-status");
+this._setRecipeViewerSource("mealie");
+statusEl.textContent = __fhT("text.loading_recipe_from_mealie", "Loading recipe from Mealie (Beta)…");
+statusEl.classList.remove("is-error");
+try {
+const result = await this._hass.connection.sendMessagePromise({ type: "family_hub/mealie/recipe", slug });
+if (!result || result.enabled === false) {
+statusEl.textContent = __fhT("text.mealie_is_off", "Mealie (Beta) is switched off - turn it on under Settings > Devices & Services > Family Hub > Configure > Mealie (Beta).");
+return;
+}
+if (result.error || !result.recipe) {
+statusEl.textContent = __fhT("text.couldn_t_load_this_recipe_from_mealie", "Couldn't load this recipe from Mealie: %0%", {0: result.error || "not found"});
+statusEl.classList.add("is-error");
+return;
+}
+statusEl.textContent = "";
+this._mealieViewerSlug = slug;
+this._renderGrocyRecipeDetail(result.recipe);
+this._loadMealieShoppingLists();
+} catch (e) {
+statusEl.textContent = __fhT("text.couldn_t_reach_mealie", "Couldn't reach Mealie.");
+statusEl.classList.add("is-error");
+}
+},
+// Grocy-only buttons hide for a Mealie recipe, and the Mealie shopping list row shows instead
+_setRecipeViewerSource(source) {
+const ov = this._grocyViewerOverlay();
+if (!ov) return;
+const mealie = source === "mealie";
+ov.classList.toggle("source-mealie", mealie);
+["grocy-recipe-viewer-consume-btn", "grocy-recipe-viewer-edit-steps-btn"].forEach((c) => {
+const b = ov.querySelector("." + c);
+if (b) b.style.display = mealie ? "none" : "";
+});
+const open = ov.querySelector(".grocy-recipe-viewer-open-btn");
+if (open) open.textContent = mealie ? __fhT("text.open_in_mealie", "🔗 Open in Mealie") : __fhT("text.open_in_grocy", "🔗 Open in Grocy");
+const row = ov.querySelector(".mealie-list-row");
+if (row) row.style.display = mealie ? "" : "none";
+if (!mealie) this._mealieViewerSlug = null;
+},
+async _loadMealieShoppingLists() {
+const ov = this._grocyViewerOverlay();
+const sel = ov && ov.querySelector(".mealie-list-select");
+if (!sel) return;
+try {
+const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/mealie/shopping_lists" });
+const lists = (r && r.lists) || [];
+let saved = "";
+try { saved = localStorage.getItem("familyHubMealieListLocal") || ""; } catch (e) { saved = ""; }
+const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+sel.innerHTML = lists.map((l) => `<option value="${esc(l.id)}"${l.id === saved ? " selected" : ""}>${esc(l.name || l.id)}</option>`).join("");
+ov.querySelector(".mealie-list-add-btn").disabled = !lists.length;
+if (!lists.length) ov.querySelector(".mealie-list-status").textContent = (r && r.error) || __fhT("text.no_mealie_shopping_lists", "No shopping lists in Mealie yet.");
+} catch (e) {
+sel.innerHTML = "";
+}
+},
+async _addMealieRecipeToList() {
+const ov = this._grocyViewerOverlay();
+const sel = ov.querySelector(".mealie-list-select");
+const statusEl = ov.querySelector(".mealie-list-status");
+const slug = this._mealieViewerSlug;
+if (!slug || !sel || !sel.value) return;
+try { localStorage.setItem("familyHubMealieListLocal", sel.value); } catch (e) { /* private mode */ }
+const base = this._grocyRecipeViewerBaseServings || 1;
+const scale = this._grocyRecipeViewerServings && base ? Math.max(0.1, this._grocyRecipeViewerServings / base) : 1;
+statusEl.textContent = __fhT("text.adding_to_mealie", "Adding to Mealie…");
+try {
+const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/mealie/add_to_list", list_id: sel.value, slug, scale });
+statusEl.textContent = r && r.success
+? __fhT("text.added_to_the_mealie_list", "Added to %0% in Mealie.", {0: sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : ""})
+: __fhT("text.couldn_t_add_to_mealie", "Couldn't add to Mealie: %0%", {0: (r && r.error) || "unknown error"});
+} catch (e) {
+statusEl.textContent = __fhT("text.couldn_t_reach_mealie", "Couldn't reach Mealie.");
+}
+},
 _renderGrocyRecipeDetail(recipe) {
 const photoEl = this._grocyViewerOverlay().querySelector(".grocy-recipe-viewer-photo");
 if (recipe.image) {
@@ -4323,7 +4856,7 @@ const statDefs = [
 ["Total", recipe.total_time],
 ].filter(([, value]) => (value || "").trim());
 statsEl.innerHTML = statDefs
-.map(([label, value]) => `<div class="grocy-recipe-stat"><span class="grocy-recipe-stat-label">${label}</span><span class="grocy-recipe-stat-value">${value}</span></div>`)
+.map(([label, value]) => `<div class="grocy-recipe-stat"><span class="grocy-recipe-stat-label">${label}</span><span class="grocy-recipe-stat-value">${__fhEsc(value)}</span></div>`)
 .join("");
 this._grocyViewerOverlay().querySelector(".grocy-recipe-viewer-servings").textContent = recipe.servings
 ? __fhT("text.makes_x_serving_x", "Makes %0% serving%1%", {0: recipe.servings, 1: recipe.servings === 1 ? "" : "s"})
@@ -4604,14 +5137,14 @@ if (group !== lastGroup) {
 lastGroup = group;
 // 2026.11.1.10: each section counts from 1 again, so "Sauce" reads 1, 2, 3 under its own heading
 numInGroup = 0;
-if (group) groupHtml = `<div class="grocy-recipe-ingredient-group">${group}</div>`;
+if (group) groupHtml = `<div class="grocy-recipe-ingredient-group">${__fhEsc(group)}</div>`;
 }
 numInGroup++;
-const note = ing.note ? ` <span class="grocy-recipe-ingredient-note">(${ing.note})</span>` : "";
+const note = ing.note ? ` <span class="grocy-recipe-ingredient-note">(${__fhEsc(ing.note)})</span>` : "";
 const amountText = this._formatScaledIngredientAmount(ing, ratio);
 // Numbered circular badge (task #251/mockup) in place of the amount leading the row
 const checked = this._grocyRecipeViewerCheckedIngredients && this._grocyRecipeViewerCheckedIngredients.has(idx) ? " checked-off" : "";
-return `${groupHtml}<label class="grocy-recipe-ingredient-row${checked}" data-idx="${idx}"><input type="checkbox" class="grocy-recipe-ingredient-check"${checked ? " checked" : ""} /><span class="grocy-recipe-ingredient-badge">${numInGroup}</span><span><span class="grocy-recipe-ingredient-amount">${amountText}</span> ${ing.product || ""}${note}</span></label>`;
+return `${groupHtml}<label class="grocy-recipe-ingredient-row${checked}" data-idx="${idx}"><input type="checkbox" class="grocy-recipe-ingredient-check"${checked ? " checked" : ""} /><span class="grocy-recipe-ingredient-badge">${numInGroup}</span><span><span class="grocy-recipe-ingredient-amount">${__fhEsc(amountText)}</span> ${__fhEsc(ing.product || "")}${note}</span></label>`;
 })
 .join("");
 ingredientsEl.querySelectorAll(".grocy-recipe-ingredient-row").forEach((row) => {
@@ -4972,6 +5505,7 @@ font-family: var(--fc-font-family, "Arial Rounded MT Std", "Arial Rounded MT", "
 --fc-bg-blur: 0px;
 --fc-bg-image-opacity: 1;
 --fc-glass-blur: 0px;
+--fc-glass-filter: none;
 }
 ha-card {
 height: 100%;
@@ -5026,8 +5560,8 @@ pointer-events: none;
 .day-col, .month-cell, .planner-grid, .planner-header-cell, .planner-day-cell,
 .menu-banner, .modal-box, .settings-btn, .view-select-btn, .edit-meals-btn, .nav-arrow,
 .week-shortcut, .more-menu-btn, .add-fab-item, .shopping-tab-btn, .chip {
-backdrop-filter: blur(var(--fc-glass-blur, 0px));
--webkit-backdrop-filter: blur(var(--fc-glass-blur, 0px));
+backdrop-filter: var(--fc-glass-filter, none);
+-webkit-backdrop-filter: var(--fc-glass-filter, none);
 }
 .loved-btn, .suggestions-btn, .templates-btn, .print-btn { border: none; border-radius: 16px; padding: 8px 14px; font-size: 13px; font-weight: 700; background: #f2ddd4; color: #7a4436; cursor: pointer; white-space: nowrap; box-shadow: var(--fc-shadow); }
 .suggestions-btn { background: #f2ecc4; color: #7a6a2f; }
@@ -5063,6 +5597,16 @@ backdrop-filter: blur(var(--fc-glass-blur, 0px));
 .quick-add-input { flex: 1 1 auto; min-width: 0; font-size: 16px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--fc-border); background: var(--fc-surface-alt); color: var(--fc-text); }
 .quick-add-btn { flex: 0 0 auto; min-height: 42px; padding: 0 18px; border: none; border-radius: 10px; background: var(--fc-accent); color: var(--fc-accent-text); font-weight: 700; font-size: 15px; cursor: pointer; }
 .quick-add-btn:disabled { opacity: 0.5; cursor: default; }
+/* 2026.12.4: dictation (Home Assistant's Assist speech-to-text) */
+.fh-mic-btn { flex: 0 0 auto; width: 42px; min-height: 42px; border: 1px solid var(--fc-border); border-radius: 10px; background: var(--fc-surface-alt); color: var(--fc-text); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
+.fh-mic-btn.listening { background: #c0392b; color: #fff; border-color: transparent; animation: fh-mic-pulse 1.2s ease-in-out infinite; }
+.fh-mic-btn.thinking { opacity: 0.6; }
+@keyframes fh-mic-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(192, 57, 43, 0.45); } 50% { box-shadow: 0 0 0 7px rgba(192, 57, 43, 0); } }
+@media (prefers-reduced-motion: reduce) { .fh-mic-btn.listening { animation: none; } }
+.fh-dictation-status { margin-top: 6px; font-size: 13px; color: var(--fc-text-secondary); min-height: 0; }
+.fh-dictation-status.is-error { color: #b5583c; }
+.add-event-title-row { display: flex; gap: 8px; align-items: stretch; }
+.add-event-title-row .add-event-title { flex: 1 1 auto; min-width: 0; }
 .quick-add-preview { margin-top: 10px; min-height: 22px; font-size: 15px; }
 .quick-add-preview .qa-kind { display: inline-block; padding: 2px 8px; margin-right: 6px; border-radius: 999px; background: var(--fc-accent); color: var(--fc-accent-text); font-size: 12px; font-weight: 700; vertical-align: 1px; }
 .quick-add-preview .qa-note, .quick-add-preview .qa-problem { display: block; margin-top: 4px; font-size: 13px; color: var(--fc-text-secondary); }
@@ -5767,6 +6311,15 @@ backdrop-filter: blur(var(--fc-glass-blur, 0px));
 .grid.mode-week { display: flex; flex-direction: column; gap: 24px; }
 .week-row { display: flex; gap: 8px; flex: 1 1 0; min-height: 0; }
 .week-row .day-col { flex: 1 1 0; }
+.week-row { position: relative; }
+.span-lanes { flex: 0 0 auto; height: 0; }
+.span-layer { position: absolute; inset: 0; pointer-events: none; z-index: 8; }
+.week-row .span-layer .span-bar { position: absolute; pointer-events: auto; box-sizing: border-box; height: 20px; margin: 0; display: flex; align-items: center; white-space: nowrap; overflow: hidden; }
+.span-bar .span-bar-label { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.span-bar .span-bar-time { font-weight: 600; opacity: 0.85; }
+.span-bar.span-cont-prev { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.span-bar.span-cont-next { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.span-placed { display: none !important; }
 .week-summary { flex: 1 1 0; min-width: 0; min-height: 0; overflow: hidden; cursor: pointer; background: var(--fc-card); border: 1px dashed var(--fc-border); border-radius: 10px; padding: 8px; display: flex; flex-direction: column; gap: 3px; box-shadow: var(--fc-shadow); }
 .ws-heading { text-align: center; font-weight: 700; margin-bottom: 2px; }
 .ws-more, .ws-empty { font-size: 12px; color: var(--fc-text-secondary); }
@@ -5843,6 +6396,11 @@ backdrop-filter: blur(var(--fc-glass-blur, 0px));
 .month-cell.outside { opacity: 0.4; }
 .mc-date { font-size: 12px; font-weight: 700; display: flex; align-items: center; gap: 3px; flex: 0 0 auto; color: var(--fc-text); }
 .mc-events { flex: 1 1 auto; min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+.month-cells { position: relative; }
+.mc-span-lanes { flex: 0 0 auto; margin-top: 2px; }
+.mc-span-layer { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+.month-cells .mc-span-layer .mc-span-bar { position: absolute; pointer-events: auto; box-sizing: border-box; height: 15px; display: flex; align-items: center; font-size: 10px; line-height: 13px; border-radius: 3px; padding: 1px 4px; color: #3a352c; white-space: nowrap; overflow: hidden; cursor: pointer; }
+.month-cells .mc-span-layer .mc-span-bar.has-span-resize { padding-right: 14px; }
 .mc-pill { font-size: 10px; border-radius: 3px; padding: 1px 4px; color: #3a352c; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mc-meal-pill { cursor: pointer; font-weight: 700; }
 .mc-more { font-size: 9px; color: var(--fc-text-secondary); }
@@ -5974,6 +6532,11 @@ backdrop-filter: blur(var(--fc-glass-blur, 0px));
 .month-cell .mc-pill.event-draggable .eq-btns { top: -6px; right: -3px; }
 .month-cell .mc-pill .eq-btn { width: 18px; height: 18px; font-size: 9px; }
 .month-cell.drop-target { outline: 2px dashed var(--fc-accent); outline-offset: -2px; }
+.span-resize { position: absolute; top: 0; bottom: 0; right: 0; width: 12px; cursor: ew-resize; touch-action: none; }
+.span-resize::after { content: ""; position: absolute; top: 25%; bottom: 25%; right: 4px; width: 3px; border-radius: 2px; background: currentColor; opacity: 0.55; }
+.all-day-chip.event-draggable.has-span-resize { padding-right: 54px !important; }
+.all-day-chip.has-span-resize .eq-btns { right: 15px; }
+.span-bar.resizing, .all-day-chip.resizing, .event.resizing { outline: 2px dashed var(--fc-accent); outline-offset: 1px; }
 .tl-resize { position: absolute; left: 20%; right: 20%; bottom: 0; height: 9px; cursor: ns-resize; touch-action: none; border-radius: 4px; }
 .tl-resize::after { content: ""; position: absolute; left: 30%; right: 30%; bottom: 3px; height: 3px; border-radius: 2px; background: currentColor; opacity: 0.55; }
 .tl-event.resizing { z-index: 20; box-shadow: 0 0 0 2px var(--fc-accent); }
@@ -6201,6 +6764,13 @@ ha-card { height: auto; min-height: 100%; overflow: hidden; }
 }
 .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(40,34,20,0.45); z-index: 1000; align-items: center; justify-content: center; }
 .modal-overlay.open { display: flex; }
+/* 2026.12.3 (#60): on a phone a pop-up starts below Home Assistant's top bar (--fh-modal-top, measured when it
+   opens; 0 with no bar) and its X stays in reach while the pop-up scrolls. The full-screen viewers keep their own. */
+@media (max-width: 700px) {
+  .modal-overlay:not(.grocy-recipe-viewer-overlay):not(.fh-step-editor-overlay) { top: var(--fh-modal-top, 0px); }
+  .modal-overlay:not(.grocy-recipe-viewer-overlay):not(.fh-step-editor-overlay) > .modal-box { box-sizing: border-box; max-height: calc(100% - 24px); }
+  .modal-overlay:not(.grocy-recipe-viewer-overlay):not(.fh-step-editor-overlay) > .modal-box > .modal-close { position: sticky; top: 0; right: auto; float: right; margin: -8px -8px 4px 8px; z-index: 10; }
+}
 .loved-overlay { z-index: 1001; }
 .grocy-import-btn { width: 100%; margin-bottom: 10px; background: var(--fc-surface-alt); color: var(--fc-text); box-shadow: none; border: 1px solid var(--fc-border); }
 /* Lives at the bottom of the Grocy picker screen, under the list of Grocy
@@ -6339,7 +6909,7 @@ carries the full instructions instead, same as before this feature. */
 .grocy-recipe-ingredients-accordion { margin: 10px 0; }
 .grocy-recipe-ingredients-accordion .accordion-toggle { font-size: 13px; padding: 8px 10px; }
 .grocy-recipe-ingredients-accordion .accordion-body { padding-left: 4px; }
-.grocy-recipe-viewer-footer { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+.grocy-recipe-viewer-footer { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; } .mealie-list-row { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px dashed var(--fc-border); border-radius: 12px; } .mealie-list-row select { min-height: 36px; border-radius: 10px; border: 1px solid var(--fc-border); background: var(--fc-card); color: var(--fc-text); padding: 4px 8px; } .mealie-beta-tag, .mealie-import-beta { display: inline-block; align-self: flex-start; font-size: 11px; font-weight: 800; letter-spacing: .03em; padding: 2px 8px; border-radius: 999px; background: #f6d365; color: #5a3d00; } .mealie-list-status { font-size: 12px; color: var(--fc-text-secondary); }
 .grocy-recipe-viewer-open-btn { width: 100%; box-sizing: border-box; }
 /* Consuming ingredients is a real, one-way Grocy stock deduction (see
    _consumeGrocyRecipeIngredients) - kept visually secondary next to Open in
@@ -7153,6 +7723,8 @@ instead of the usual stacked field layout. */
 .event-info-edit-content input[type="text"], .event-info-edit-content input[type="date"], .event-info-edit-content input[type="time"], .event-info-edit-content textarea { box-sizing: border-box; width: 100%; font-size: 14px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--fc-border); background: var(--fc-card); color: var(--fc-text); font-family: inherit; }
 .event-info-edit-when-row { display: flex; gap: 8px; }
 .event-info-edit-when-row input { flex: 1 1 auto; min-width: 0; }
+.event-info-edit-when-label { flex: 0 0 auto; min-width: 44px; align-self: center; font-size: 13px; font-weight: 700; color: var(--fc-text-secondary); }
+.event-info-edit-allday-row .size-btn { min-height: 36px; font-size: 13px; }
 .event-info-edit-actions { display: flex; gap: 8px; margin-top: 2px; }
 .event-info-edit-save-btn { min-height: 40px; padding: 6px 14px; border-radius: 10px; border: none; background: var(--fc-accent); color: var(--fc-accent-text); font-size: 13px; font-weight: 700; cursor: pointer; box-shadow: var(--fc-shadow); }
 .event-info-edit-save-btn:disabled { opacity: 0.6; cursor: default; }
@@ -7299,6 +7871,14 @@ instead of the usual stacked field layout. */
 .leftover-days-picker { display: flex; flex-wrap: wrap; gap: 6px; }
 .leftover-day-opt { display: flex; align-items: center; gap: 4px; padding: 5px 9px; border-radius: 12px; background: var(--fc-surface-alt); color: var(--fc-text); font-size: 12px; font-weight: 600; cursor: pointer; user-select: none; }
 .leftover-day-opt input { margin: 0; }
+.leftover-day-block { display: none; margin-left: 4px; font-size: 12px; border: 1px solid var(--fc-border); border-radius: 8px; background: var(--fc-card); color: var(--fc-text); padding: 1px 4px; }
+.leftover-day-opt.picked .leftover-day-block { display: inline-block; }
+/* 2026.12.4: beat the generic ".field label { display: block }" so the tick sits beside the date */
+.leftover-days-picker .leftover-day-opt { display: flex; flex-wrap: wrap; align-items: center; }
+.leftover-days-picker .leftover-day-opt .leftover-day-check { display: inline-block; width: auto; flex: 0 0 auto; margin: 0; }
+.leftover-days-picker .leftover-day-opt .leftover-day-block { width: auto; max-width: 100%; }
+.leftover-day-newblock { display: none; flex: 1 1 100%; margin-top: 4px; font-size: 12px; padding: 3px 6px; border: 1px solid var(--fc-border); border-radius: 8px; background: var(--fc-card); color: var(--fc-text); box-sizing: border-box; }
+.leftover-day-opt.picked.adding-block .leftover-day-newblock { display: block; }
 /* "Roll over to next day if not completed" reminders can now be
    restricted to specific days of the week (see _rolldaysBtnsHtml) - a
    Mon-Sun toggle-button row, same visual language as the Chores card's own
@@ -7476,6 +8056,8 @@ instead of the usual stacked field layout. */
 .device-settings-card input.device-settings-field-input-text { width: 160px; }
 .device-settings-card-actions, .device-settings-instance-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--fc-border); }
 .device-settings-card-actions button, .device-settings-instance-actions button { flex: 0 0 auto; min-height: 36px; padding: 6px 10px; font-size: 12px; }
+.device-settings-forget-btn.armed { background: #c0392b; color: #fff; border-color: #c0392b; }
+.device-settings-forget-old-btn { margin-left: 6px; }
 .device-settings-card input.device-settings-preset-name-input { flex: 1 1 120px; min-width: 100px; box-sizing: border-box; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--fc-border); background: var(--fc-card); color: var(--fc-text); font-size: 12px; }
 .device-settings-instances { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--fc-border); }
 .device-settings-instances-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; color: var(--fc-text-secondary); margin-bottom: 6px; }
@@ -7757,6 +8339,11 @@ this._intervalIsEink = this._getEinkMode() !== "off";
 this._interval = setInterval(() => {
 this._fetchSettings();
 this._refreshAllData();
+// 2026.12.3 (#56): check in every 6 hours, so a screen that's never reloaded isn't forgotten as unused after 30 days
+if (Date.now() - (this._deviceCheckInAt || 0) > 6 * 3600000) {
+this._deviceCheckInAt = Date.now();
+this._checkPendingDeviceSettings();
+}
 }, (this._intervalIsEink ? 5 : 1) * 60 * 1000);
 }
 _restartPollingIfEinkChanged() {
@@ -7786,6 +8373,7 @@ this._syncNotificationClickPath();
 this._subscribeAlarmEvents();
 // Device Settings admin dashboard - see _reportDeviceSettings/ _checkPendingDeviceSettings/_subscribeDeviceSettingsPush/
 this._reportDeviceSettings();
+this._deviceCheckInAt = Date.now();
 this._checkPendingDeviceSettings();
 this._subscribeDeviceSettingsPush();
 this._subscribeDeviceIdentifyPush();
@@ -8738,29 +9326,61 @@ familyCalendarHideNamePillsLocal: { type: "enum", choices: ["on", "off"], defaul
 }
 // A stable, anonymous per-device id - generated once and persisted, never tied to any Home Assistant user account
 _getDeviceId() {
+// 2026.12.3 (#56): the same id for the whole page, even where storage is blocked (a new one was made on every call there)
+if (window.__familyHubDeviceId) return window.__familyHubDeviceId;
 let id = null;
 try {
 id = localStorage.getItem("familyHubDeviceIdLocal");
 } catch (e) {
 }
-if (id) return id;
-id = `dev-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+if (!id) id = `dev-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+this._setDeviceId(id);
+return id;
+}
+_setDeviceId(id) {
+window.__familyHubDeviceId = id;
 try {
 localStorage.setItem("familyHubDeviceIdLocal", id);
 } catch (e) {
 }
-return id;
+}
+// 2026.12.3 (#56): Safari and the iPhone/iPad/Mac apps wipe what a page saves for itself after about a week away, so the
+// browser came back as a new device. Home Assistant now keeps the id in a cookie of its own (FamilyHubDeviceIdView), which
+// isn't wiped: asked once per page, before the first report. prefer=true puts this browser's current id in that cookie.
+_resolveDeviceId(prefer) {
+if (window.__familyHubDeviceIdReady && !prefer) return window.__familyHubDeviceIdReady;
+const local = this._getDeviceId();
+const ask = (async () => {
+try {
+const ctl = typeof AbortController === "function" ? new AbortController() : null;
+const timer = ctl ? setTimeout(() => ctl.abort(), 4000) : null;
+const res = await fetch(`/api/family_hub/device_id?id=${encodeURIComponent(local)}${prefer ? "&prefer=1" : ""}`, { credentials: "same-origin", cache: "no-store", signal: ctl ? ctl.signal : undefined });
+if (timer) clearTimeout(timer);
+const data = res && res.ok ? await res.json() : null;
+const id = data && typeof data.device_id === "string" && /^dev-[a-z0-9]{6,40}$/.test(data.device_id) ? data.device_id : null;
+if (id && id !== local) this._setDeviceId(id);
+} catch (e) {
+// older Family Hub on the server, or offline - the saved id is used
+}
+return this._getDeviceId();
+})();
+if (!prefer) window.__familyHubDeviceIdReady = ask;
+return ask;
 }
 // identifies ONE dashboard/view placement of this card, distinct from _getDeviceId's own per-browser device id above
 _getCardInstanceId() {
 const storageKey = `familyHubCardInstanceIdLocal:${window.location.pathname}`;
+// 2026.12.3 (#56): kept for the page too, so blocked storage doesn't mean a new placement on every call
+const memo = window.__familyHubInstanceIds || (window.__familyHubInstanceIds = {});
 let id = null;
 try {
 id = localStorage.getItem(storageKey);
 } catch (e) {
 }
-if (id) return id;
+if (id) return (memo[storageKey] = id);
+if (memo[storageKey]) return memo[storageKey];
 id = `inst-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+memo[storageKey] = id;
 try {
 localStorage.setItem(storageKey, id);
 } catch (e) {
@@ -8889,6 +9509,7 @@ return segments[0] || path || this._getCardInstanceId();
 // Uploads this device's current snapshot to the backend mirror - best- effort/fire-and-forget
 async _reportDeviceSettings() {
 if (!this._hass || !this._hass.connection) return;
+await this._resolveDeviceId();
 try {
 const currentUserId = this._hass.user && this._hass.user.id;
 const currentUserProfile = currentUserId ? (this._getSettings().userProfiles || {})[currentUserId] : null;
@@ -8900,8 +9521,22 @@ device_name: this._getDeviceName(),
 instance_id: this._getCardInstanceId(),
 instance_settings: this._deviceSettingsSnapshot("instance"),
 instance_label: this._getCardInstanceLabel(),
+instance_path: window.location.pathname || "",
 is_kiosk_account: !!(currentUserProfile && currentUserProfile.isKioskAccount),
 });
+// 2026.12.3 (#56): Home Assistant knew this browser by another id (same login, or same dashboard page) - keep that one
+if (result && typeof result.device_id === "string" && /^dev-[a-z0-9]{6,40}$/.test(result.device_id) && result.device_id !== this._getDeviceId()) {
+this._setDeviceId(result.device_id);
+this._resolveDeviceId(true);
+}
+if (result && typeof result.instance_id === "string" && result.instance_id && result.instance_id !== this._getCardInstanceId()) {
+const key = `familyHubCardInstanceIdLocal:${window.location.pathname}`;
+(window.__familyHubInstanceIds || (window.__familyHubInstanceIds = {}))[key] = result.instance_id;
+try {
+localStorage.setItem(key, result.instance_id);
+} catch (e) {
+}
+}
 // Catch-up for the live per-device screensaver toggle - see DEVICE_SETTINGS_EVENT_SCREENSAVER_TOGGLE's own comment in const.py.
 if (result && typeof result === "object" && "screensaver_enabled" in result) {
 this._screenSaverDeviceEnabled = result.screensaver_enabled !== false;
@@ -9740,6 +10375,7 @@ ${isMe}<span class="device-settings-last-seen">${lastSeen}</span>
 <label class="remind-check-opt device-settings-privacy-participates-opt" title="${this._t("settings.devices_privacy_participates_hint", "Takes effect immediately - no Push needed. Uncheck so this device keeps showing the calendar while Privacy Mode hides it everywhere else - for example a phone that should stay visible while the kitchen kiosk goes private.")}"><input type="checkbox" class="device-settings-privacy-participates-check" data-device-id="${deviceId}" ${privacyParticipates ? "checked" : ""} /> <span>${this._t("settings.devices_privacy_participates_label", "Participates in Privacy Mode")}</span></label>
 <button type="button" class="btn-save device-settings-push-btn" data-device-id="${deviceId}">${this._t("settings.devices_push", "Push to this device")}</button>
 <button type="button" class="btn-cancel device-settings-identify-btn" data-device-id="${deviceId}">${this._t("settings.devices_identify", "Identify")}</button>
+<button type="button" class="btn-cancel device-settings-forget-btn" data-device-id="${deviceId}" title="${this._t("settings.devices_forget_hint", "Removes this device's settings and its entities from Home Assistant. It comes back if it opens Family Hub again.")}">${this._t("settings.devices_forget", "Forget")}</button>
 <input type="text" class="device-settings-preset-name-input" placeholder="${this._t("settings.devices_preset_name_placeholder", "Preset name")}" />
 <button type="button" class="btn-cancel device-settings-save-preset-btn" data-device-id="${deviceId}">${this._t("settings.devices_save_as_preset", "Save as preset")}</button>
 </div>
@@ -9759,6 +10395,9 @@ btn.addEventListener("click", () => this._pushDeviceSettings(btn.dataset.deviceI
 });
 listEl.querySelectorAll(".device-settings-identify-btn").forEach((btn) => {
 btn.addEventListener("click", () => this._identifyDevice(btn.dataset.deviceId));
+});
+listEl.querySelectorAll(".device-settings-forget-btn").forEach((btn) => {
+btn.addEventListener("click", () => this._forgetDeviceTap(btn));
 });
 listEl.querySelectorAll(".device-settings-save-preset-btn").forEach((btn) => {
 btn.addEventListener("click", () => this._saveDeviceSettingsPreset(btn.dataset.deviceId));
@@ -9889,6 +10528,39 @@ if (deviceId === this._getDeviceId()) this._applyPrivacyParticipatesDeviceState(
 this._showSettingsSaveStatus(this._t("settings.devices_privacy_participates_failed", "Couldn't update Privacy Mode participation"), true);
 this._fetchDeviceSettingsAdmin();
 }
+}
+// 2026.12.3 (#56): Forget asks once more on the button itself (tap again within 4 seconds), then removes the device
+_forgetDeviceTap(btn) {
+if (!btn || !btn.dataset.deviceId) return;
+if (btn.dataset.armed !== "1") {
+btn.dataset.armed = "1";
+btn.textContent = this._t("settings.devices_forget_confirm", "Tap again to forget");
+btn.classList.add("armed");
+clearTimeout(btn.__fhDisarm);
+btn.__fhDisarm = setTimeout(() => {
+btn.dataset.armed = "";
+btn.classList.remove("armed");
+btn.textContent = this._t("settings.devices_forget", "Forget");
+}, 4000);
+return;
+}
+clearTimeout(btn.__fhDisarm);
+btn.disabled = true;
+this._forgetDevices({ device_ids: [btn.dataset.deviceId] });
+}
+_forgetOldDevices() {
+this._forgetDevices({ older_than_days: 30 });
+}
+async _forgetDevices(payload) {
+if (!this._hass || !this._hass.connection) return;
+try {
+const result = await this._hass.connection.sendMessagePromise(Object.assign({ type: "family_hub/device_settings/forget" }, payload));
+const n = ((result && result.forgotten) || []).length + Object.values((result && result.instances) || {}).reduce((a, v) => a + v.length, 0);
+this._showSettingsSaveStatus(n ? this._t("settings.devices_forgotten", "Forgotten") : this._t("settings.devices_forget_none", "Nothing to forget"));
+} catch (e) {
+this._showSettingsSaveStatus(this._t("settings.devices_forget_failed", "Couldn't forget that device"), true);
+}
+this._fetchDeviceSettingsAdmin();
 }
 // No dedicated backend command for identifying every device at once
 async _identifyAllDevices() {
@@ -10269,6 +10941,9 @@ goalsShowInChores: false,
 goalsShowInRewards: false,
 // the Chores board's own card-level "Due ..." label defaults to date-only (matches the original behavior everyone's used to)
 choresConfettiOnComplete: true,
+// 2026.12.4 (#54): a repeating chore or routine item still waiting for approval at its next day keeps waiting for a grown-up
+// (true) instead of being approved on its own (false) - read by the backend (approvals.py)
+approvalsWait: true,
 // Optional relative path (e.g. "/lovelace-family/0") opened when someone taps a reminder/event/Daily Digest push notification on their phone
 notificationClickPath: "",
 // Per-user notification profiles - replaces the old flat notify-overrides system
@@ -10966,6 +11641,7 @@ const routinesEnabled = typeof parsed.routinesEnabled === "boolean" ? parsed.rou
 const goalsShowInChores = typeof parsed.goalsShowInChores === "boolean" ? parsed.goalsShowInChores : defaults.goalsShowInChores;
 const goalsShowInRewards = typeof parsed.goalsShowInRewards === "boolean" ? parsed.goalsShowInRewards : defaults.goalsShowInRewards;
 const choresConfettiOnComplete = typeof parsed.choresConfettiOnComplete === "boolean" ? parsed.choresConfettiOnComplete : defaults.choresConfettiOnComplete;
+const approvalsWait = typeof parsed.approvalsWait === "boolean" ? parsed.approvalsWait : defaults.approvalsWait;
 const notificationClickPath = typeof parsed.notificationClickPath === "string" ? parsed.notificationClickPath.trim() : defaults.notificationClickPath;
 let people =
 Array.isArray(parsed.people) && parsed.people.length
@@ -11164,6 +11840,7 @@ routinesEnabled,
 goalsShowInChores,
 goalsShowInRewards,
 choresConfettiOnComplete,
+approvalsWait,
 notificationClickPath,
 people,
 weekendBreakfast,
@@ -11722,6 +12399,8 @@ return fromSettings || this._config.meal_templates_entity;
 }
 // Same pattern as _mealPlanEntity() above, for the weather entity shown in each day-column's forecast - settings.weatherEntity
 _weatherEntity() {
+// 2026.12.4: the Meals card shows no weather (the calendar keeps it)
+if (this._config && this._config.mealsOnly) return "";
 const fromSettings = (this._getSettings().weatherEntity || "").trim();
 return fromSettings || this._config.weather_entity;
 }
@@ -13442,7 +14121,7 @@ pendEl.innerHTML = pending.length
 ? pending
 .map(
 (p) =>
-`<div class="notify-debug-row"><span class="notify-debug-row-main">${p.when} - "${p.summary}" (${p.calendar})</span><span class="notify-debug-row-status notify-debug-row-status-${p.status}">${p.status}</span></div>`
+`<div class="notify-debug-row"><span class="notify-debug-row-main">${__fhEsc(p.when)} - "${__fhEsc(p.summary)}" (${__fhEsc(p.calendar)})</span><span class="notify-debug-row-status notify-debug-row-status-${p.status}">${p.status}</span></div>`
 )
 .join("") + (data.pendingTotal > pending.length ? `<div class="remind-hint">...and ${data.pendingTotal - pending.length} more.</div>` : "")
 : `<div class="notify-profiles-empty-state">${__fhT("text.nothing_pending_in_the_next_x_hours", "Nothing pending in the next %0% hours.", {0: 7 * 24}, "h")}</div>`;
@@ -13971,6 +14650,8 @@ this.style.setProperty("--fc-accent3", theme.colors.accent3);
 this.style.setProperty("--fc-surface-alt", this._hexToRgba(theme.colors.surfaceAlt, cardOpacity / 100));
 this.style.setProperty("--fc-surface2", this._hexToRgba(theme.colors.surface2, cardOpacity / 100));
 this.style.setProperty("--fc-glass-blur", `${glassBlur}px`);
+// #57: no backdrop-filter at all without real glass - even blur(0px) costs a render pass on wall tablets
+this.style.setProperty("--fc-glass-filter", glassBlur > 0 ? `blur(${glassBlur}px)` : "none");
 this.style.setProperty("--fs-day-name", `${theme.fonts.dayName}px`);
 this.style.setProperty("--fs-day-number", `${theme.fonts.dayNumber}px`);
 this.style.setProperty("--fs-wx-temp", `${theme.fonts.wxTemp}px`);
@@ -14042,6 +14723,7 @@ const __familyHubCacheVarNames = [
 "--fc-surface-alt",
 "--fc-surface2",
 "--fc-glass-blur",
+"--fc-glass-filter",
 "--fs-day-name",
 "--fs-day-number",
 "--fs-wx-temp",
@@ -14229,17 +14911,25 @@ return result;
 async _fetchWeather() {
 const weatherEntityId = this._weatherEntity();
 if (!this._hass || !weatherEntityId) return;
+// #59: only a forecast type the entity offers (NWS has no daily one)
+const fx = window.__fhForecast;
+const ftype = fx ? fx.type(this._hass.states && this._hass.states[weatherEntityId]) : "daily";
+if (!ftype) {
+this._forecast = {};
+this._queueRenderGrid();
+return;
+}
 try {
 const result = await this._hass.connection.sendMessagePromise({
 type: "call_service",
 domain: "weather",
 service: "get_forecasts",
-service_data: { type: "daily" },
+service_data: { type: ftype },
 target: { entity_id: weatherEntityId },
 return_response: true,
 });
 const bucket = result && result.response && result.response[weatherEntityId];
-const forecasts = (bucket && bucket.forecast) || [];
+const forecasts = fx ? fx.toDaily((bucket && bucket.forecast) || [], ftype) : ((bucket && bucket.forecast) || []);
 const map = {};
 for (const f of forecasts) {
 const dateKey = (f.datetime || "").slice(0, 10);
@@ -14752,6 +15442,7 @@ grocyRecipeId: parsed.grocyRecipeId,
 servings: parsed.servings,
 spanDays: parsed.spanDays,
 leftoverDates: parsed.leftoverDates,
+leftoverBlocks: parsed.leftoverBlocks || {},
 additionalRecipes: parsed.additionalRecipes,
 };
 // an explicit leftoverDates list (any day(s), not necessarily contiguous with the cooked day or each other) takes over from the legacy
@@ -14771,6 +15462,7 @@ uid: it.uid,
 startDateKey: dateKey,
 dates: leftoverDateKeys,
 blockIndex,
+blocks: parsed.leftoverBlocks || {},
 name: it.summary,
 description: parsed.description,
 link: parsed.link,
@@ -14803,6 +15495,15 @@ additionalRecipes: parsed.additionalRecipes,
 this._mealPlan = map;
 this._recurringMeals = recurring;
 this._leftoverMeals = leftovers;
+// 2026.12.4: Mealie (Beta) meal plan sync - when the plan changed here, ask the server to sync it (a few seconds later,
+// once for several quick edits); what changes in Mealie comes back with the server's own regular sync
+const planSig = items.map((it) => `${it.uid}|${it.summary}|${it.due}|${it.description}`).sort().join("\n");
+if (this._mealPlanSig !== undefined && planSig !== this._mealPlanSig && window.__fhMealie) {
+const mf = window.__fhMealie;
+const run = (st) => { if (st && st.enabled && st.sync_mealplan) mf.syncSoon(this._hass, (r) => { if (r && r.to_family_hub) this._fetchMealPlan(); }); };
+run(mf.get(this._hass, run));
+}
+this._mealPlanSig = planSig;
 } catch (e) {
 this._mealPlan = {};
 this._recurringMeals = [];
@@ -14816,8 +15517,10 @@ const explicit = this._mealPlan[dateKey] && this._mealPlan[dateKey][blockIndex];
 if (explicit) return explicit;
 // Leftovers (v141+, day-picker since v144.10) - a meal entered on some earlier date keeps showing, unchanged
 for (const lo of this._leftoverMeals || []) {
-if (lo.blockIndex !== blockIndex) continue;
 if (!Array.isArray(lo.dates) || !lo.dates.includes(dateKey)) continue;
+// #62: a leftover day can show in another meal (Monday's dinner as Tuesday's lunch)
+const loBlock = lo.blocks && Number.isInteger(lo.blocks[dateKey]) ? lo.blocks[dateKey] : lo.blockIndex;
+if (loBlock !== blockIndex) continue;
 return {
 uid: lo.uid,
 name: lo.name,
@@ -14828,6 +15531,7 @@ cook: lo.cook || "",
 grocyRecipeId: lo.grocyRecipeId,
 servings: lo.servings,
 leftoverDates: lo.dates,
+leftoverBlocks: lo.blocks || {},
 additionalRecipes: lo.additionalRecipes || [],
 // Distinguishes "this is a leftovers projection from an earlier day" from the day it was actually cooked
 leftover: true,
@@ -14859,9 +15563,9 @@ anchorDateKey: best.anchorDateKey,
 };
 }
 // checkDuplicates defaults off because this same function is also the day/menu editor's "mirror this planned meal into the Recipe Box" call
-async _upsertMealPlan(dateKey, blockIndex, name, description, link, color, recur, grocyRecipeId, servings, spanDays, additionalRecipes, leftoverDates, cook) {
+async _upsertMealPlan(dateKey, blockIndex, name, description, link, color, recur, grocyRecipeId, servings, spanDays, additionalRecipes, leftoverDates, cook, leftoverBlocks) {
 if (!this._mealPlanEntityExists()) return false;
-const payload = JSON.stringify({ description, link, color, cook: cook || null, block: blockIndex, recur: recur || null, grocyRecipeId: grocyRecipeId || null, servings: typeof servings === "number" ? servings : null, spanDays: typeof spanDays === "number" && spanDays > 1 ? spanDays : 1, additionalRecipes: Array.isArray(additionalRecipes) ? additionalRecipes : [], leftoverDates: Array.isArray(leftoverDates) ? leftoverDates : [] });
+const payload = JSON.stringify({ description, link, color, cook: cook || null, block: blockIndex, recur: recur || null, grocyRecipeId: grocyRecipeId || null, servings: typeof servings === "number" ? servings : null, spanDays: typeof spanDays === "number" && spanDays > 1 ? spanDays : 1, additionalRecipes: Array.isArray(additionalRecipes) ? additionalRecipes : [], leftoverDates: Array.isArray(leftoverDates) ? leftoverDates : [], leftoverBlocks: this._cleanLeftoverBlocks(leftoverBlocks, leftoverDates) });
 // Deliberately keyed off the EXPLICIT entry for this exact date, not _getMealForDay's projection
 const existing = this._mealPlan[dateKey] && this._mealPlan[dateKey][blockIndex];
 let ok = true;
@@ -15018,7 +15722,7 @@ if (!source) return false;
 const dest = this._mealPlan[toDateKey] && this._mealPlan[toDateKey][toBlockIndex];
 try {
 // spanDays/leftoverDates (v141+/v144.10+, "leftovers") have to be carried over here same as every other field
-const sourcePayload = JSON.stringify({ description: source.description, link: source.link, color: source.color, cook: source.cook || null, block: toBlockIndex, recur: source.recur || null, grocyRecipeId: source.grocyRecipeId || null, servings: typeof source.servings === "number" ? source.servings : null, spanDays: typeof source.spanDays === "number" ? source.spanDays : 1, additionalRecipes: source.additionalRecipes || [], leftoverDates: Array.isArray(source.leftoverDates) ? source.leftoverDates : [] });
+const sourcePayload = JSON.stringify({ description: source.description, link: source.link, color: source.color, cook: source.cook || null, block: toBlockIndex, recur: source.recur || null, grocyRecipeId: source.grocyRecipeId || null, servings: typeof source.servings === "number" ? source.servings : null, spanDays: typeof source.spanDays === "number" ? source.spanDays : 1, additionalRecipes: source.additionalRecipes || [], leftoverDates: Array.isArray(source.leftoverDates) ? source.leftoverDates : [], leftoverBlocks: source.leftoverBlocks || {} });
 await this._hass.callService("todo", "update_item", {
 item: source.uid,
 rename: source.name,
@@ -15026,7 +15730,7 @@ description: sourcePayload,
 due_date: toDateKey,
 }, { entity_id: this._mealPlanEntity() });
 if (dest) {
-const destPayload = JSON.stringify({ description: dest.description, link: dest.link, color: dest.color, cook: dest.cook || null, block: fromBlockIndex, recur: dest.recur || null, grocyRecipeId: dest.grocyRecipeId || null, servings: typeof dest.servings === "number" ? dest.servings : null, spanDays: typeof dest.spanDays === "number" ? dest.spanDays : 1, additionalRecipes: dest.additionalRecipes || [], leftoverDates: Array.isArray(dest.leftoverDates) ? dest.leftoverDates : [] });
+const destPayload = JSON.stringify({ description: dest.description, link: dest.link, color: dest.color, cook: dest.cook || null, block: fromBlockIndex, recur: dest.recur || null, grocyRecipeId: dest.grocyRecipeId || null, servings: typeof dest.servings === "number" ? dest.servings : null, spanDays: typeof dest.spanDays === "number" ? dest.spanDays : 1, additionalRecipes: dest.additionalRecipes || [], leftoverDates: Array.isArray(dest.leftoverDates) ? dest.leftoverDates : [], leftoverBlocks: dest.leftoverBlocks || {} });
 await this._hass.callService("todo", "update_item", {
 item: dest.uid,
 rename: dest.name,
@@ -15354,7 +16058,7 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 </div>
 </div>
 <div class="recipe-box-search-row">
-<input data-fh-placeholder="text.search_recipes" type="text" class="loved-search" placeholder="${__fhT("text.search_recipes", "🔍 Search recipes...", null, "h")}" />
+<input data-fh-placeholder="text.search_recipes" type="text" class="loved-search" placeholder="${__fhT("text.search_recipes", "🔍 Search recipes or ingredients...", null, "h")}" />
 <div class="recipe-view-toggle">
 <button data-fh-title="text.grid_view" data-fh-aria="text.grid_view" type="button" class="recipe-view-btn" data-view="grid" title="${__fhT("text.grid_view", "Grid view", null, "h")}" aria-label="${__fhT("text.grid_view", "Grid view", null, "h")}">&#9638;</button>
 <button data-fh-title="text.list_view" data-fh-aria="text.list_view" type="button" class="recipe-view-btn" data-view="list" title="${__fhT("text.list_view", "List view", null, "h")}" aria-label="${__fhT("text.list_view", "List view", null, "h")}">&#9776;</button>
@@ -15427,6 +16131,12 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 <div class="grocy-recipe-viewer-description"></div>
 <div class="grocy-recipe-viewer-footer">
 <button data-fh-t="text.mark_consumed_deduct_from_grocy_stock" type="button" class="suggestion-add-btn grocy-recipe-viewer-consume-btn">${__fhT("text.mark_consumed_deduct_from_grocy_stock", "🍴 Mark Consumed (deduct from Grocy stock)", null, "h")}</button>
+<div class="mealie-list-row" style="display:none;">
+<span class="mealie-beta-tag">Mealie (Beta)</span>
+<select class="mealie-list-select"></select>
+<button data-fh-t="text.add_to_mealie_list" type="button" class="suggestion-add-btn mealie-list-add-btn">${__fhT("text.add_to_mealie_list", "🛒 Add ingredients to this Mealie list", null, "h")}</button>
+<div class="mealie-list-status"></div>
+</div>
 <button data-fh-t="text.open_in_grocy" type="button" class="suggestion-add-btn grocy-recipe-viewer-open-btn">${__fhT("text.open_in_grocy", "🔗 Open in Grocy", null, "h")}</button>
 <!-- v1.157.0+ bug fix: this used to live inside .grocy-recipe-viewer-
      recipe-actions below, which only shows when the viewer was opened
@@ -15478,6 +16188,7 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 <div data-fh-t="text.paste_a_link_to_a_recipe_page_this" class="recipe-import-hint">${__fhT("text.paste_a_link_to_a_recipe_page_this", "Paste a link to a recipe page - this reads the same structured data most recipe sites already publish for Google/Pinterest, no AI involved.", null, "h")}</div>
 <input type="url" class="recipe-import-url-input" placeholder="https://example.com/some-recipe" />
 <button data-fh-t="text.fetch_recipe" type="button" class="suggestion-add-btn recipe-import-fetch-btn">${__fhT("text.fetch_recipe", "Fetch Recipe", null, "h")}</button>
+<button type="button" class="suggestion-add-btn recipe-import-mealie-btn" style="display:none;"><span class="mealie-import-beta">BETA</span> <span data-fh-t="text.save_straight_to_mealie">${__fhT("text.save_straight_to_mealie", "🥕 Save straight to Mealie", null, "h")}</span></button>
 <div data-fh-t="text.or" class="recipe-import-divider">${__fhT("text.or", "— or —", null, "h")}</div>
 <div data-fh-t="text.paste_the_recipe_s_text_instead_e_g" class="recipe-import-hint">${__fhT("text.paste_the_recipe_s_text_instead_e_g", "Paste the recipe's text instead (e.g. copied from an email, note, or a page with no link). Works best with an \"Ingredients\" line and a \"Directions\"/\"Instructions\" line separating the two parts, but anything is fine to start from.", null, "h")}</div>
 <textarea data-fh-placeholder="text.paste_the_recipe_text_here" class="recipe-import-text-input" rows="4" placeholder="${__fhT("text.paste_the_recipe_text_here", "Paste the recipe text here…", null, "h")}"></textarea>
@@ -15612,7 +16323,8 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 <button class="modal-close quick-add-close" aria-label="Close" data-i18n-title="common.close">&#10005;</button>
 <h2>&#9889; <span data-i18n="quick_add.title">Quick Add</span></h2>
 <div class="remind-hint quick-add-hint" data-i18n="quick_add.hint">Type it like you'd say it: an event, a reminder, a meal, a chore, a reward, or something for a list.</div>
-<div class="quick-add-row"><input type="text" class="quick-add-input" autocomplete="off" maxlength="300" placeholder="Soccer Tuesday 5pm for Emma" /><button type="button" class="quick-add-btn" disabled data-i18n="quick_add.add">Add</button></div>
+<div class="quick-add-row"><input type="text" class="quick-add-input" autocomplete="off" maxlength="300" placeholder="Soccer Tuesday 5pm for Emma" /><button type="button" class="fh-mic-btn quick-add-mic" aria-label="Dictate" data-i18n-title="dictation.button" title="Dictate"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><button type="button" class="quick-add-btn" disabled data-i18n="quick_add.add">Add</button></div>
+<div class="fh-dictation-status quick-add-dictation-status" aria-live="polite"></div>
 <div class="quick-add-preview" aria-live="polite"></div>
 <div class="quick-add-kinds" style="display:none"><span class="quick-add-kinds-label" data-i18n="quick_add.kind_pick_label">Not right? It's a:</span></div>
 <div class="quick-add-status" aria-live="polite"></div>
@@ -16206,6 +16918,14 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 </div>
 <div class="remind-hint" data-i18n="settings.confetti_hint">Pops a quick confetti animation across the screen whenever someone marks a chore done on the Chores board.</div>
 </div>
+<div class="field">
+<label data-i18n="settings.approvals_wait_label">Approvals from earlier days</label>
+<div class="size-btn-row">
+<button type="button" class="size-btn approvals-wait-btn" data-value="wait" data-i18n="settings.approvals_wait_wait">Wait for a grown-up</button>
+<button type="button" class="size-btn approvals-wait-btn" data-value="auto" data-i18n="settings.approvals_wait_auto">Approve on their own</button>
+</div>
+<div class="remind-hint" data-i18n="settings.approvals_wait_hint">When a repeating chore or a routine item is still waiting for approval the next day. Wait: its stars wait in "Waiting from earlier days" on the Chores board until someone approves or declines. Approve on their own: the stars are paid without a check.</div>
+</div>
 <div class="field chores-danger-zone" style="display:none">
 <label data-i18n="settings.danger_zone_label">Danger Zone (admin only)</label>
 <div class="size-btn-row">
@@ -16481,6 +17201,7 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 <div class="field">
 <div class="people-hint" data-i18n="settings.devices_hint">Every dashboard reports its own display settings (Week day count, Current day first, Rows shown in Week view, etc. - see the General tab) here once it's opened at least once. Change a device's values below and hit Push to update it right away - an open dashboard updates instantly, a closed one picks it up the next time it's opened.</div>
 <button type="button" class="btn-cancel device-settings-identify-all-btn">&#128375; <span data-i18n="settings.devices_identify_all">Identify all</span></button>
+<button type="button" class="btn-cancel device-settings-forget-old-btn" data-i18n="settings.devices_forget_old">Forget devices not seen for 30 days</button>
 <div class="device-settings-list"></div>
 <div class="remind-hint device-settings-empty" style="display:none" data-i18n="settings.devices_empty">No devices have reported in yet - open this dashboard's Settings on another device once to have it show up here.</div>
 </div>
@@ -16886,7 +17607,8 @@ ${FAMILY_HUB_SHARED_STYLE_BLOCK}
 </div>
 <div class="field">
 <label class="add-event-title-label" data-i18n="add_event.title_label">Title</label>
-<input data-fh-placeholder="text.e_g_dentist_appointment" type="text" class="add-event-title" placeholder="${__fhT("text.e_g_dentist_appointment", "e.g. Dentist appointment", null, "h")}" maxlength="120" />
+<div class="add-event-title-row"><input data-fh-placeholder="text.e_g_dentist_appointment" type="text" class="add-event-title" placeholder="${__fhT("text.e_g_dentist_appointment", "e.g. Dentist appointment", null, "h")}" maxlength="120" /><button type="button" class="fh-mic-btn add-event-mic" aria-label="Dictate" data-i18n-title="dictation.button" title="Dictate"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button></div>
+<div class="fh-dictation-status add-event-dictation-status" aria-live="polite"></div>
 </div>
 <div class="add-event-tab-panel" data-tab-panel="calendar">
 <div class="field add-event-allday-field">
@@ -17092,6 +17814,11 @@ return;
 const mealPill = e.target.closest(".mc-meal-pill");
 if (mealPill && mealPill.dataset.date) {
 this._openEditorForDate(new Date(mealPill.dataset.date + "T00:00:00"), parseInt(mealPill.dataset.blockIndex || "0", 10));
+return;
+}
+const monthBar = e.target.closest(".mc-span-bar");
+if (monthBar && monthBar.dataset.eventId) {
+this._openEventInfo(monthBar.dataset.eventId);
 return;
 }
 const cell = e.target.closest(".month-cell");
@@ -17310,6 +18037,8 @@ const entry = ((this._editingExistingMeal && this._editingExistingMeal.additiona
 if (!entry) return;
 if (entry.grocyRecipeId) {
 this._openGrocyRecipeViewer(entry.grocyRecipeId, entry.name, entry.link, true, this._buildGrocyRecipeViewerTabsForCurrentMeal());
+} else if (window.__fhMealie && window.__fhMealie.slugOfLink(entry.link)) {
+this._openGrocyRecipeViewer("mealie:" + window.__fhMealie.slugOfLink(entry.link), entry.name, entry.link, true, null);
 } else if (entry.link) {
 window.open(entry.link, "_blank", "noopener");
 }
@@ -17357,6 +18086,8 @@ const entry = (this._editingAdditionalRecipes || [])[idx];
 if (entry) {
 if (entry.grocyRecipeId) {
 this._openGrocyRecipeViewer(entry.grocyRecipeId, entry.name, entry.link, true, this._buildGrocyRecipeViewerTabsForCurrentMeal());
+} else if (window.__fhMealie && window.__fhMealie.slugOfLink(entry.link)) {
+this._openGrocyRecipeViewer("mealie:" + window.__fhMealie.slugOfLink(entry.link), entry.name, entry.link, true, null);
 } else if (entry.link) {
 window.open(entry.link, "_blank", "noopener");
 }
@@ -17406,6 +18137,7 @@ this._openRecipeImport();
 });
 root.querySelector(".recipe-import-close").addEventListener("click", () => this._closeRecipeImport());
 root.querySelector(".recipe-import-fetch-btn").addEventListener("click", () => this._fetchImportedRecipe());
+root.querySelector(".recipe-import-mealie-btn").addEventListener("click", () => this._saveImportToMealie());
 root.querySelector(".recipe-import-parse-text-btn").addEventListener("click", () => this._parseImportedRecipeText());
 root.querySelector(".recipe-import-manual-btn").addEventListener("click", () => this._startManualRecipeEntry());
 root.querySelector(".recipe-import-upload-image-btn").addEventListener("click", () => {
@@ -17493,6 +18225,7 @@ this._switchGrocyRecipeViewerTab(btn.dataset.recipeTabId);
 root.querySelector(".grocy-recipe-viewer-open-btn").addEventListener("click", () => {
 if (this._grocyRecipeViewerFallbackLink) window.open(this._grocyRecipeViewerFallbackLink, "_blank", "noopener");
 });
+root.querySelector(".mealie-list-add-btn").addEventListener("click", () => this._addMealieRecipeToList());
 root.querySelector(".grocy-recipe-viewer-consume-btn").addEventListener("click", () => this._consumeGrocyRecipeIngredients());
 root.querySelector(".grocy-recipe-viewer-scale-down").addEventListener("click", () => this._adjustGrocyRecipeViewerServings(-1));
 root.querySelector(".grocy-recipe-viewer-scale-up").addEventListener("click", () => this._adjustGrocyRecipeViewerServings(1));
@@ -17858,6 +18591,9 @@ this._updateAddEventRecurVisibility();
 });
 });
 this._wireRolldaysToggle(root.querySelector(".add-event-recur-weekdays"));
+// 2026.12.4: dictate the event - "Dentist Tuesday at 3 for Emma" fills the title, date, times and people
+const addEventMic = root.querySelector(".add-event-mic");
+if (addEventMic) addEventMic.addEventListener("click", () => this._toggleDictation(addEventMic, root.querySelector(".add-event-dictation-status"), (text) => this._fillAddEventFromSpeech(text)));
 root.querySelectorAll(".add-event-allday-btn").forEach((btn) => {
 btn.addEventListener("click", () => {
 root.querySelectorAll(".add-event-allday-btn").forEach((b) => b.classList.remove("active"));
@@ -18141,6 +18877,7 @@ root.querySelector(".settings-backup-now-btn").addEventListener("click", () => t
 root.querySelector(".this-device-save-btn").addEventListener("click", () => this._saveThisDeviceName());
 root.querySelector(".this-device-identify-btn").addEventListener("click", () => this._showIdentifyModal());
 root.querySelector(".device-settings-identify-all-btn").addEventListener("click", () => this._identifyAllDevices());
+root.querySelector(".device-settings-forget-old-btn").addEventListener("click", () => this._forgetOldDevices());
 root.querySelector(".add-person-btn").addEventListener("click", () => {
 this._addCalendarRowToDraft();
 });
@@ -18199,6 +18936,12 @@ window.alert((e && e.message) || __fhT("text.couldn_t_clear_goals", "Couldn't cl
 root.querySelectorAll(".chores-confetti-btn").forEach((btn) => {
 btn.addEventListener("click", () => {
 root.querySelectorAll(".chores-confetti-btn").forEach((b) => b.classList.remove("active"));
+btn.classList.add("active");
+});
+});
+root.querySelectorAll(".approvals-wait-btn").forEach((btn) => {
+btn.addEventListener("click", () => {
+root.querySelectorAll(".approvals-wait-btn").forEach((b) => b.classList.remove("active"));
 btn.classList.add("active");
 });
 });
@@ -19800,7 +20543,7 @@ const isPrimary = !!entity && entity === primaryEntity;
 return `
 <div class="notify-profile-calendar-card${isSubscribed ? " selected" : ""}${isPrimary ? " is-primary" : ""}" data-entity="${entity}" style="--cal-card-color:${color}">
 <span class="notify-profile-calendar-swatch"></span>
-<span class="notify-profile-calendar-name">${name}</span>
+<span class="notify-profile-calendar-name">${__fhEsc(name)}</span>
 <span class="notify-profile-calendar-tick" aria-hidden="true">${isSubscribed ? "✓" : ""}</span>
 </div>
 `;
@@ -21708,6 +22451,9 @@ const goalsShowOnValue = settings.goalsShowInChores && settings.goalsShowInRewar
 root.querySelectorAll(".goals-show-on-btn").forEach((btn) => {
 btn.classList.toggle("active", btn.dataset.value === goalsShowOnValue);
 });
+root.querySelectorAll(".approvals-wait-btn").forEach((btn) => {
+btn.classList.toggle("active", btn.dataset.value === (settings.approvalsWait === false ? "auto" : "wait"));
+});
 root.querySelectorAll(".chores-confetti-btn").forEach((btn) => {
 btn.classList.toggle("active", btn.dataset.value === (settings.choresConfettiOnComplete ? "on" : "off"));
 });
@@ -22735,6 +23481,8 @@ const goalsShowInChores = goalsShowOnValue === "chores" || goalsShowOnValue === 
 const goalsShowInRewards = goalsShowOnValue === "rewards" || goalsShowOnValue === "both";
 const activeChoresConfettiBtn = root.querySelector(".chores-confetti-btn.active");
 const choresConfettiOnComplete = activeChoresConfettiBtn ? activeChoresConfettiBtn.dataset.value === "on" : false;
+const activeApprovalsWaitBtn = root.querySelector(".approvals-wait-btn.active");
+const approvalsWait = activeApprovalsWaitBtn ? activeApprovalsWaitBtn.dataset.value !== "auto" : true;
 const notifyClickPathInput = root.querySelector(".notify-click-path-input");
 const notificationClickPath = notifyClickPathInput ? notifyClickPathInput.value.trim() : "";
 const defaults = ["Breakfast", "Lunch", "Dinner"];
@@ -22847,6 +23595,7 @@ routinesEnabled,
 goalsShowInChores,
 goalsShowInRewards,
 choresConfettiOnComplete,
+approvalsWait,
 notificationClickPath,
 people,
 weekendBreakfast,
@@ -23790,7 +24539,7 @@ const itemsHtml = items.length
   ? items
       .map(
         (it) =>
-          `<div class="checklist-item-row"><input type="checkbox" class="checklist-item-check" data-uid="${it.uid}" ${it.status === "completed" ? "checked" : ""} /><span class="checklist-item-row-text${it.status === "completed" ? " done" : ""}">${it.summary}</span></div>`
+          `<div class="checklist-item-row"><input type="checkbox" class="checklist-item-check" data-uid="${it.uid}" ${it.status === "completed" ? "checked" : ""} /><span class="checklist-item-row-text${it.status === "completed" ? " done" : ""}">${__fhEsc(it.summary)}</span></div>`
       )
       .join("")
   : `<div class="remind-hint">${this._t("event_info.checklist_no_items", "No items yet.")}</div>`;
@@ -23996,7 +24745,10 @@ const fmtDate = (d) => this._fmtDate(d, { weekday: "long", month: "short", day: 
 const fmtTime = (d) => this._fmtTimeOfDay(d);
 let whenText;
 if (detail.allDay) {
-whenText = fmtDate(detail.start);
+const days = this._eventDaySpan(detail);
+const last = new Date(detail.start);
+last.setDate(last.getDate() + days - 1);
+whenText = days > 1 ? `${fmtDate(detail.start)} – ${fmtDate(last)}` : fmtDate(detail.start);
 } else {
 const sameDay = this._dateKey(detail.start) === this._dateKey(detail.end);
 whenText = sameDay
@@ -24355,14 +25107,21 @@ const calDot = (entity) => { const p = calOf(entity); return `<span class="event
 const calRow = moveTargets.length
 ? `<div class="event-info-edit-cal-row"><span class="event-info-edit-cal-label">${this._t("event_info.calendar_label", "Calendar")}</span><button type="button" class="event-info-edit-cal-btn" title="${__fhEsc(this._t("event_info.move_tap", "Tap to move it to another calendar"))}">${calDot(detail.calendarEntity)}<span class="event-info-edit-cal-name">${__fhEsc(calName(detail.calendarEntity))}</span> <span class="event-info-edit-cal-chev">&#9662;</span></button></div><div class="remind-hint event-info-edit-move-hint" hidden></div>`
 : "";
-const fmtTimeInput = (d) => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-const allDay = !!detail.allDay;
 content.innerHTML = `
 <input type="text" class="event-info-edit-title" maxlength="120" placeholder="${this._t("add_event.title_placeholder", "Title")}" />
+<div class="size-btn-row event-info-edit-allday-row">
+<button type="button" class="size-btn event-info-edit-allday-btn" data-value="off">${this._t("add_event.timed", "Timed")}</button>
+<button type="button" class="size-btn event-info-edit-allday-btn" data-value="on">${this._t("add_event.allday", "All day")}</button>
+</div>
 <div class="event-info-edit-when-row">
+<span class="event-info-edit-when-label">${this._t("event_info.start_label", "Start")}</span>
 <input type="date" class="event-info-edit-date" />
-${allDay ? "" : '<input type="time" class="hour-select event-info-edit-start-time" />'}
-${allDay ? "" : '<input type="time" class="hour-select event-info-edit-end-time" />'}
+<input type="time" class="hour-select event-info-edit-start-time" />
+</div>
+<div class="event-info-edit-when-row">
+<span class="event-info-edit-when-label">${this._t("event_info.end_label", "End")}</span>
+<input type="date" class="event-info-edit-end-date" />
+<input type="time" class="hour-select event-info-edit-end-time" />
 </div>
 <input type="text" class="event-info-edit-location" maxlength="120" placeholder="${this._t("add_event.location_placeholder", "Location (optional)")}" />
 <textarea class="event-info-edit-description"${this._isDiscreetMode() ? " hidden" : ""} rows="3" maxlength="4000" placeholder="${__fhT("text.optional_details", "Optional details", null, "h")}"></textarea>
@@ -24375,11 +25134,7 @@ ${canDuplicate ? `<button type="button" class="event-info-edit-dup-btn${mode ===
 <span class="event-info-edit-status"></span>
 `;
 content.querySelector(".event-info-edit-title").value = detail.summary || "";
-content.querySelector(".event-info-edit-date").value = this._dateKey(detail.start);
-if (!allDay) {
-content.querySelector(".event-info-edit-start-time").value = fmtTimeInput(detail.start);
-content.querySelector(".event-info-edit-end-time").value = fmtTimeInput(detail.end);
-}
+this._initEventFormWhen(content, detail);
 content.querySelector(".event-info-edit-location").value = detail.location || "";
 // 2026.11.1: the description can be edited too - shown without Family Hub's hidden reminder/category markers, which are kept on save
 content.querySelector(".event-info-edit-description").value = typeof detail.rawDescription === "string" ? this._parseReminderMarker(detail.rawDescription).clean : (detail.description || "");
@@ -24435,31 +25190,16 @@ this._duplicateEventFromForm(content, detail, dupBtn, statusEl, when);
 const saveBtn = content.querySelector(".event-info-edit-save-btn");
 if (saveBtn) saveBtn.addEventListener("click", async () => {
 const title = content.querySelector(".event-info-edit-title").value.trim();
-const dateVal = content.querySelector(".event-info-edit-date").value;
-if (!title || !dateVal) return;
-const eventFields = { summary: title };
+if (!title) return;
+const when = this._eventFormWhenFields(content);
+if (when.error) {
+if (statusEl) statusEl.textContent = when.error;
+return;
+}
+const eventFields = { summary: title, ...when.fields };
 const locationVal = content.querySelector(".event-info-edit-location").value.trim();
 if (locationVal) eventFields.location = locationVal;
 eventFields.description = this._eventDescriptionForSave(content.querySelector(".event-info-edit-description").value, detail);
-if (allDay) {
-const endDate = new Date(`${dateVal}T00:00:00`);
-endDate.setDate(endDate.getDate() + 1);
-eventFields.start_date = dateVal;
-eventFields.end_date = this._dateKey(endDate);
-} else {
-const startTimeVal = content.querySelector(".event-info-edit-start-time").value;
-const endTimeVal = content.querySelector(".event-info-edit-end-time").value;
-if (!startTimeVal || !endTimeVal) return;
-eventFields.start_date_time = `${dateVal}T${startTimeVal}:00`;
-let endDateVal = dateVal;
-// An end time earlier than the start time on the same date picker means the event actually runs past midnight
-if (endTimeVal <= startTimeVal) {
-const d = new Date(`${dateVal}T00:00:00`);
-d.setDate(d.getDate() + 1);
-endDateVal = this._dateKey(d);
-}
-eventFields.end_date_time = `${endDateVal}T${endTimeVal}:00`;
-}
 // 2026.11.2: another calendar was picked - move it (with these edits) instead of saving it where it is
 if (this.__eventMoveTo && this.__eventMoveTo !== detail.calendarEntity) {
 await this._moveEventFromForm(detail, eventFields, this.__eventMoveTo, saveBtn, statusEl);
@@ -24510,6 +25250,81 @@ if (!row) return;
 const anyShown = Array.from(row.querySelectorAll(".event-info-action")).some((el) => el.style.display !== "none");
 row.style.display = anyShown ? "" : "none";
 }
+// Whole calendar days between an event's start and end (all-day end is exclusive, so a one-day event is 1, a timed event within one day is 0)
+_eventDaySpan(detail) {
+if (!detail || !detail.start || !detail.end) return detail && detail.allDay ? 1 : 0;
+const days = Math.round((new Date(detail.end).setHours(0, 0, 0, 0) - new Date(detail.start).setHours(0, 0, 0, 0)) / 86400000);
+return Number.isFinite(days) && days > 0 ? days : 0;
+}
+// Fills the edit form's Timed/All day switch, start and end from the event. The end date shown is the last day the event
+// is on (an all-day event's stored end is the day after). Changing the start date moves the end date along, so the event
+// keeps its length unless the end is changed too.
+_initEventFormWhen(content, detail) {
+const two = (n) => String(n).padStart(2, "0");
+const hm = (d) => `${two(d.getHours())}:${two(d.getMinutes())}`;
+const startDateEl = content.querySelector(".event-info-edit-date");
+const endDateEl = content.querySelector(".event-info-edit-end-date");
+const startTimeEl = content.querySelector(".event-info-edit-start-time");
+const endTimeEl = content.querySelector(".event-info-edit-end-time");
+if (!startDateEl || !endDateEl) return;
+const start = detail.start ? new Date(detail.start) : new Date();
+const lastDay = new Date(start);
+const span = this._eventDaySpan(detail);
+lastDay.setDate(lastDay.getDate() + (detail.allDay ? Math.max(1, span) - 1 : span));
+startDateEl.value = this._dateKey(start);
+endDateEl.value = this._dateKey(lastDay);
+if (detail.allDay || !detail.end) {
+startTimeEl.value = "09:00";
+endTimeEl.value = "10:00";
+} else {
+startTimeEl.value = hm(start);
+endTimeEl.value = hm(new Date(detail.end));
+}
+const setAllDay = (on) => {
+content.dataset.allDay = on ? "1" : "0";
+content.querySelectorAll(".event-info-edit-allday-btn").forEach((b) => b.classList.toggle("active", (b.dataset.value === "on") === on));
+startTimeEl.style.display = on ? "none" : "";
+endTimeEl.style.display = on ? "none" : "";
+};
+setAllDay(!!detail.allDay);
+content.querySelectorAll(".event-info-edit-allday-btn").forEach((b) => b.addEventListener("click", () => setAllDay(b.dataset.value === "on")));
+let prevStart = startDateEl.value;
+startDateEl.addEventListener("change", () => {
+const next = startDateEl.value;
+if (prevStart && next && endDateEl.value) {
+const delta = Math.round((new Date(`${next}T00:00:00`) - new Date(`${prevStart}T00:00:00`)) / 86400000);
+const end = new Date(`${endDateEl.value}T00:00:00`);
+end.setDate(end.getDate() + delta);
+endDateEl.value = this._dateKey(end);
+}
+prevStart = next;
+});
+}
+// Reads the edit form's Timed/All day switch, start and end into calendar fields ({start_date, end_date} or
+// {start_date_time, end_date_time}), or {error} when they don't make an event
+_eventFormWhenFields(content) {
+const allDay = content.dataset.allDay === "1";
+const startDate = content.querySelector(".event-info-edit-date").value;
+const endDateInput = content.querySelector(".event-info-edit-end-date");
+let endDate = (endDateInput && endDateInput.value) || startDate;
+if (!startDate) return { error: this._t("event_info.duplicate_need", "Give it a title and a date.") };
+if (endDate < startDate) return { error: this._t("event_info.end_before_start", "The end can't be before the start.") };
+if (allDay) {
+const end = new Date(`${endDate}T00:00:00`);
+end.setDate(end.getDate() + 1);
+return { allDay, fields: { start_date: startDate, end_date: this._dateKey(end) } };
+}
+const startTime = content.querySelector(".event-info-edit-start-time").value;
+const endTime = content.querySelector(".event-info-edit-end-time").value;
+if (!startTime || !endTime) return { error: this._t("event_info.duplicate_need_time", "Pick a start and end time.") };
+if (endDate === startDate && endTime <= startTime) {
+// An end time earlier than the start time on the same day means the event actually runs past midnight
+const next = new Date(`${startDate}T00:00:00`);
+next.setDate(next.getDate() + 1);
+endDate = this._dateKey(next);
+}
+return { allDay, fields: { start_date_time: `${startDate}T${startTime}:00`, end_date_time: `${endDate}T${endTime}:00` } };
+}
 async _duplicateEventFromForm(content, detail, dupBtn, statusEl, when) {
 const title = content.querySelector(".event-info-edit-title").value.trim();
 const dateVal = when ? when.date : content.querySelector(".event-info-edit-date").value;
@@ -24523,7 +25338,14 @@ if (locationVal) data.location = locationVal;
 const descBox = content.querySelector(".event-info-edit-description");
 const desc = (descBox ? descBox.value : (detail.description || "")).trim();
 if (desc) data.description = desc;
-if (detail.allDay) {
+if (!when) {
+const formWhen = this._eventFormWhenFields(content);
+if (formWhen.error) {
+if (statusEl) statusEl.textContent = formWhen.error;
+return;
+}
+Object.assign(data, formWhen.fields);
+} else if (detail.allDay) {
 const startDay = new Date(`${dateVal}T00:00:00`);
 const days = Math.max(1, Math.round((new Date(detail.end).setHours(0, 0, 0, 0) - new Date(detail.start).setHours(0, 0, 0, 0)) / 86400000) || 1);
 const endDay = new Date(startDay);
@@ -24903,8 +25725,12 @@ this._openMenuLinkAddForm();
 return;
 }
 const name = this._root.querySelector(".input-name").value.trim();
+const mealieSlug = !this._currentGrocyRecipeId && window.__fhMealie ? window.__fhMealie.slugOfLink(url) : null;
 if (this._currentGrocyRecipeId) {
 this._openGrocyRecipeViewer(this._currentGrocyRecipeId, name, url, false, this._buildGrocyRecipeViewerTabsForCurrentMeal());
+} else if (mealieSlug) {
+// 2026.12.4: a Mealie (Beta) recipe opens in the Recipe Viewer, with its ingredients ready for a Mealie shopping list
+this._openGrocyRecipeViewer("mealie:" + mealieSlug, name, url, false, null);
 } else {
 window.open(url, "_blank", "noopener");
 }
@@ -24955,7 +25781,7 @@ if (additionalRecipes.length) {
 const namesHtml = additionalRecipes
 .map((r, idx) => {
 const hasLink = !!(r.grocyRecipeId || (r.link && r.link.trim()));
-return `<span class="${hasLink ? "mvar-link" : ""}" data-idx="${idx}">${r.name}</span>`;
+return `<span class="${hasLink ? "mvar-link" : ""}" data-idx="${idx}">${__fhEsc(r.name)}</span>`;
 })
 .join(", ");
 additionalEl.innerHTML = `<span data-fh-t="text.also" class="mvar-label">${__fhT("text.also", "Also:", null, "h")}</span>${namesHtml}`;
@@ -25012,7 +25838,7 @@ list.innerHTML = entries
 .map((r, idx) => {
 const hasLink = !!(r.grocyRecipeId || (r.link && r.link.trim()));
 return `<div class="additional-recipe-row">
-<span class="additional-recipe-name${hasLink ? " has-link" : ""}" data-idx="${idx}" title="${hasLink ? __fhT("text.open_recipe", "Open recipe", null, "h") : ""}">${r.name}</span>
+<span class="additional-recipe-name${hasLink ? " has-link" : ""}" data-idx="${idx}" title="${hasLink ? __fhT("text.open_recipe", "Open recipe", null, "h") : ""}">${__fhEsc(r.name)}</span>
 <button data-fh-title="text.edit" type="button" class="additional-recipe-edit" data-idx="${idx}" title="${__fhT("text.edit", "Edit", null, "h")}" aria-label="${__fhT("text.edit_x", "Edit %0%", {0: r.name}, "h")}">&#9998;</button>
 <button data-fh-title="text.remove" type="button" class="additional-recipe-remove" data-idx="${idx}" title="${__fhT("text.remove", "Remove", null, "h")}" aria-label="${__fhT("text.remove_x", "Remove %0%", {0: r.name}, "h")}">&#10005;</button>
 </div>`;
@@ -25109,25 +25935,169 @@ const dayDate = new Date(start);
 dayDate.setDate(start.getDate() + dayIndex);
 this._openEditorForDate(dayDate, blockIndex);
 }
-_renderLeftoverDaysPicker(cookedDayDate, checkedDateKeys) {
+_renderLeftoverDaysPicker(cookedDayDate, checkedDateKeys, blockMap, cookedBlockIndex) {
 const container = this._root.querySelector(".leftover-days-picker");
 if (!container) return;
 const checked = new Set(Array.isArray(checkedDateKeys) ? checkedDateKeys : []);
+const map = blockMap && typeof blockMap === "object" ? blockMap : {};
+const cookedIdx = Number.isInteger(cookedBlockIndex) ? cookedBlockIndex : 0;
+const cookedName = (this._getBlocksForDay(new Date(cookedDayDate))[cookedIdx] || "").toLowerCase();
 const dayNames = this._weekdayNames("short");
+const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 let html = "";
 for (let i = 1; i <= 13; i++) {
 const d = new Date(cookedDayDate);
 d.setDate(d.getDate() + i);
 const key = this._dateKey(d);
 const label = `${dayNames[d.getDay()]} ${this._fmtDate(d, { month: "numeric", day: "numeric" })}`;
-html += `<label class="leftover-day-opt"><input type="checkbox" class="leftover-day-check" value="${key}"${checked.has(key) ? " checked" : ""}> ${label}</label>`;
+// #62: which meal of that day the leftovers go in - the cooked meal's own by default (by name, so a weekend Breakfast doesn't shift it)
+const blocks = this._getBlocksForDay(d);
+let sel = Number.isInteger(map[key]) ? map[key] : blocks.findIndex((b) => b.toLowerCase() === cookedName);
+if (sel < 0 || sel >= blocks.length) sel = Math.min(cookedIdx, Math.max(0, blocks.length - 1));
+// #62 + 2026.12.4: always a picker, so a day with only Dinner can still take leftovers at lunch - its "Add to this day"
+// group adds a meal block to just that day when the meal is saved (see _addLeftoverDayBlocks)
+const visible = blocks.map((b, bi) => ({ b, bi })).filter((x) => !this._isDayBlockHidden(key, x.b));
+if (!visible.some((x) => x.bi === sel) && visible.length) sel = visible[0].bi;
+const present = new Set(visible.map((x) => x.b.toLowerCase()));
+const pendingAdd = null;
+const suggestions = [];
+if (visible.length < 10) {
+this._getAllKnownBlockNames().concat(["Breakfast", "Lunch", "Dinner", "Snack"]).forEach((n) => {
+const lc = String(n).toLowerCase();
+if (n && !present.has(lc) && !suggestions.some((x) => x.toLowerCase() === lc) && suggestions.length < 6) suggestions.push(n);
+});
+}
+const opt = (value, text, on) => `<option value="${esc(value)}"${on ? " selected" : ""}>${esc(text)}</option>`;
+const select = `<select class="leftover-day-block" data-date="${key}" data-default="${blocks.findIndex((b) => b.toLowerCase() === cookedName)}" title="${esc(__fhT("text.leftovers_which_meal", "Which meal", null, "a"))}">${visible.map((x) => opt(String(x.bi), x.b, !pendingAdd && x.bi === sel)).join("")}${
+visible.length < 10 ? `<optgroup label="${esc(__fhT("text.leftovers_add_to_day", "Add to this day", null, "a"))}">${suggestions.map((n) => opt(`add:${n}`, `+ ${n}`, pendingAdd === n)).join("")}${opt("new", __fhT("text.leftovers_another_meal", "+ Another meal…", null, "a"), false)}</optgroup>` : ""
+}</select><input type="text" class="leftover-day-newblock" maxlength="30" data-date="${key}" placeholder="${esc(__fhT("text.leftovers_new_meal_placeholder", "Meal name, e.g. Lunch", null, "a"))}">`;
+html += `<label class="leftover-day-opt${checked.has(key) ? " picked" : ""}"><input type="checkbox" class="leftover-day-check" value="${key}"${checked.has(key) ? " checked" : ""}> ${label}${select}</label>`;
 }
 container.innerHTML = html;
 this._syncLeftoversAccordion(checked.size);
 // Keeps the collapsed header's "(2 days)" count honest as boxes are ticked - label only
 container.querySelectorAll(".leftover-day-check").forEach((cb) => {
-cb.addEventListener("change", () => this._updateLeftoversAccordionLabel());
+cb.addEventListener("change", () => {
+const opt = cb.closest(".leftover-day-opt");
+if (opt) opt.classList.toggle("picked", cb.checked);
+this._updateLeftoversAccordionLabel();
 });
+});
+// picking a meal for a day also ticks that day
+container.querySelectorAll(".leftover-day-newblock").forEach((inp) => {
+inp.addEventListener("click", (e) => { e.stopPropagation(); e.preventDefault(); inp.focus(); });
+});
+container.querySelectorAll(".leftover-day-block").forEach((s) => {
+s.addEventListener("click", (e) => e.stopPropagation());
+s.addEventListener("change", () => {
+const optEl = s.closest(".leftover-day-opt");
+optEl.classList.toggle("adding-block", s.value === "new");
+if (s.value === "new") setTimeout(() => { const inp = optEl.querySelector(".leftover-day-newblock"); if (inp) inp.focus(); }, 0);
+const cb = s.closest(".leftover-day-opt").querySelector(".leftover-day-check");
+if (cb && !cb.checked) {
+cb.checked = true;
+cb.dispatchEvent(new Event("change"));
+}
+});
+});
+}
+// #62: { dateKey: blockIndex } for the ticked days whose meal differs from the cooked meal's own
+_readLeftoverBlocksPicker() {
+const out = {};
+if (!this._root) return out;
+this._root.querySelectorAll(".leftover-day-opt").forEach((opt) => {
+const cb = opt.querySelector(".leftover-day-check");
+const s = opt.querySelector(".leftover-day-block");
+if (!cb || !cb.checked || !s) return;
+const addName = this._leftoverAddName(opt);
+if (addName) {
+let idx = this._getBlocksForDay(new Date(`${cb.value}T00:00:00`)).findIndex((b) => b.toLowerCase() === addName.toLowerCase());
+if (idx < 0 && this._leftoverAddedIdx && Number.isInteger(this._leftoverAddedIdx[cb.value])) idx = this._leftoverAddedIdx[cb.value];
+if (idx >= 0 && String(idx) !== s.dataset.default) out[cb.value] = idx;
+return;
+}
+const v = parseInt(s.value, 10);
+if (Number.isInteger(v) && String(v) !== s.dataset.default) out[cb.value] = v;
+});
+return out;
+}
+// the meal block a ticked leftover day asks to add ("add:Lunch", or "new" + the typed name), or ""
+_leftoverAddName(optEl) {
+const s = optEl && optEl.querySelector(".leftover-day-block");
+if (!s) return "";
+if (s.value.indexOf("add:") === 0) return s.value.slice(4).trim().slice(0, 30);
+if (s.value === "new") {
+const inp = optEl.querySelector(".leftover-day-newblock");
+return inp ? inp.value.trim().slice(0, 30) : "";
+}
+return "";
+}
+// 2026.12.4: before the meal is saved, add the meal blocks the leftover days asked for - on just those days, the same
+// way + > Meal Block does (dateBlocks; a block taken off that day earlier is put back). false = a "new" one has no name yet.
+// the blocks the ticked leftover days ask to add, or null (after a toast) when a "new" one has no name yet
+_collectLeftoverBlockAdds() {
+if (!this._root) return [];
+const adds = [];
+let missing = "";
+this._root.querySelectorAll(".leftover-day-opt").forEach((optEl) => {
+const cb = optEl.querySelector(".leftover-day-check");
+const s = optEl.querySelector(".leftover-day-block");
+if (!cb || !cb.checked || !s) return;
+if (s.value === "new" && !this._leftoverAddName(optEl)) { if (!missing) missing = cb.value; return; }
+const name = this._leftoverAddName(optEl);
+if (name) adds.push({ date: cb.value, name });
+});
+if (missing) {
+const d = new Date(`${missing}T00:00:00`);
+this._showToast(__fhT("text.leftovers_type_meal_name", "Type a name for the new meal on %0%.", { 0: this._fmtDate(d, { weekday: "short", month: "numeric", day: "numeric" }) }), true);
+return null;
+}
+return adds;
+}
+async _addLeftoverDayBlocks(given) {
+const adds = given === undefined ? this._collectLeftoverBlockAdds() : given;
+if (!adds) return false;
+if (!adds.length) return true;
+const settings = this._getSettings();
+const dateBlocks = {};
+Object.keys(settings.dateBlocks || {}).forEach((d) => { dateBlocks[d] = (settings.dateBlocks[d] || []).slice(); });
+const hiddenDayBlocks = {};
+Object.keys(settings.hiddenDayBlocks || {}).forEach((d) => { hiddenDayBlocks[d] = (settings.hiddenDayBlocks[d] || []).slice(); });
+let changedDates = false;
+let changedHidden = false;
+// where each added block lands in that day's list, in case the settings reload after saving is slow
+this._leftoverAddedIdx = {};
+adds.forEach(({ date, name }) => {
+const lc = name.toLowerCase();
+const before = this._getBlocksForDay(new Date(`${date}T00:00:00`));
+const at = before.findIndex((b) => b.toLowerCase() === lc);
+this._leftoverAddedIdx[date] = at >= 0 ? at : before.length;
+if (this._isDayBlockHidden(date, name)) {
+hiddenDayBlocks[date] = (hiddenDayBlocks[date] || []).filter((n) => n.toLowerCase() !== lc);
+if (!hiddenDayBlocks[date].length) delete hiddenDayBlocks[date];
+changedHidden = true;
+return;
+}
+const have = this._getBlocksForDay(new Date(`${date}T00:00:00`));
+if (have.some((b) => b.toLowerCase() === lc) || have.length >= 10) return;
+dateBlocks[date] = (dateBlocks[date] || []).concat([name]);
+changedDates = true;
+});
+const patch = {};
+if (changedDates) patch.dateBlocks = dateBlocks;
+if (changedHidden) patch.hiddenDayBlocks = hiddenDayBlocks;
+if (Object.keys(patch).length) await this._persistSettingsPatch(patch);
+return true;
+}
+_cleanLeftoverBlocks(raw, onlyDates) {
+const out = {};
+if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+const keep = Array.isArray(onlyDates) ? new Set(onlyDates) : null;
+Object.keys(raw).forEach((k) => {
+const v = raw[k];
+if (/^\d{4}-\d{2}-\d{2}$/.test(k) && Number.isInteger(v) && v >= 0 && v < 10 && (!keep || keep.has(k))) out[k] = v;
+});
+return out;
 }
 _syncLeftoversAccordion(pickedCount) {
 const root = this._root;
@@ -25202,7 +26172,7 @@ const canRemove = canEdit || (s.suggested_by && s.suggested_by === myId);
 return `
 <div class="menu-suggestion-row" data-uid="${s.uid}">
 <div class="menu-suggestion-text">
-<div class="menu-suggestion-name">${s.name}</div>
+<div class="menu-suggestion-name">${__fhEsc(s.name)}</div>
 <div class="menu-suggestion-by">${__fhT("text.suggested_by_x", "suggested by %0%", {0: who}, "h")}</div>
 </div>
 ${canEdit ? `<button data-fh-t="text.add_to_menu" type="button" class="menu-suggestion-apply">${__fhT("text.add_to_menu", "Add to menu", null, "h")}</button>` : ""}
@@ -25301,7 +26271,7 @@ this._updateMenuLinkOpenBtn();
 const recurCheck = root.querySelector(".input-recur-weekly");
 if (recurCheck) recurCheck.checked = !!(existing && existing.recur === "weekly");
 // This path is only ever reached for a CONCRETE slot now (a leftovers PROJECTION redirects to its source day above, before getting here)
-this._renderLeftoverDaysPicker(dayDate, existing ? existing.leftoverDates : []);
+this._renderLeftoverDaysPicker(dayDate, existing ? existing.leftoverDates : [], existing ? existing.leftoverBlocks : {}, blockIndex);
 this._editingMealConcrete = !!(existing && existing.name && !existing.recurring && !existing.leftover);
 const moveField = root.querySelector(".move-meal-field");
 if (moveField) {
@@ -25452,6 +26422,11 @@ const recur = root.querySelector(".input-recur-weekly").checked ? "weekly" : nul
 const servingsRaw = root.querySelector(".input-servings").value.trim();
 const servings = this._currentGrocyRecipeId && servingsRaw ? parseInt(servingsRaw, 10) || null : null;
 const leftoverDates = this._readLeftoverDaysPicker();
+// only wait when a leftover day asked for a new meal block, so an ordinary save goes straight through
+const leftoverBlockAdds = this._collectLeftoverBlockAdds();
+if (!leftoverBlockAdds) return;
+if (leftoverBlockAdds.length) await this._addLeftoverDayBlocks(leftoverBlockAdds);
+const leftoverBlocks = this._readLeftoverBlocksPicker();
 const wasLeftoverProjection = !!(this._editingExistingMeal && this._editingExistingMeal.leftover);
 // No-linked-to-do-list error message, shared by every branch below that writes to the meal plan
 const noListError = `⚠️ Couldn't save - no Menu to-do list is linked. Set one in Settings → Menu Blocks.`;
@@ -25465,10 +26440,10 @@ __fhT("text.x_repeats_weekly_ok_update_it_for_this", "\"%0%\" repeats weekly.\n\
 if (applyToAll) {
 saveOk = await this._upsertMealPlanByUid(this._editingMealAnchorUid, blockIndex, name, description, link, this._currentColor, recur, this._currentGrocyRecipeId, servings, this._editingAdditionalRecipes, this._currentCook);
 } else {
-saveOk = await this._upsertMealPlan(dateKey, blockIndex, name, description, link, this._currentColor, null, this._currentGrocyRecipeId, servings, 1, this._editingAdditionalRecipes, leftoverDates, this._currentCook);
+saveOk = await this._upsertMealPlan(dateKey, blockIndex, name, description, link, this._currentColor, null, this._currentGrocyRecipeId, servings, 1, this._editingAdditionalRecipes, leftoverDates, this._currentCook, leftoverBlocks);
 }
 } else {
-saveOk = await this._upsertMealPlan(dateKey, blockIndex, name, description, link, this._currentColor, recur, this._currentGrocyRecipeId, servings, 1, this._editingAdditionalRecipes, leftoverDates, this._currentCook);
+saveOk = await this._upsertMealPlan(dateKey, blockIndex, name, description, link, this._currentColor, recur, this._currentGrocyRecipeId, servings, 1, this._editingAdditionalRecipes, leftoverDates, this._currentCook, leftoverBlocks);
 }
 if (!saveOk) {
 // Stop here on purpose - the editor stays open (its typed values untouched) and the recipe is NOT mirrored into the Recipe Box below
@@ -26441,7 +27416,7 @@ return `
 <div class="grocery-list-meal-row" data-recipe-id="${m.recipeId}" data-servings="${typeof m.servings === "number" ? m.servings : ""}">
 <input type="checkbox" class="grocery-list-meal-check" data-recipe-id="${m.recipeId}" ${added ? "" : "checked"}>
 <div>
-<div class="grocery-list-meal-name">${m.name}</div>
+<div class="grocery-list-meal-name">${__fhEsc(m.name)}</div>
 <div class="grocery-list-meal-days">${daysLabel}${m.dates.length > 1 ? __fhT("text.added_once_for_this_recipe", " (added once for this recipe)", null, "h") : ""}${servingsLabel}</div>
 </div>
 <span class="grocery-list-meal-badge ${added ? "is-added" : "is-pending"}">${added ? __fhT("text.added", "Added", null, "h") : __fhT("text.not_added_yet", "Not added yet", null, "h")}</span>
@@ -26710,7 +27685,7 @@ return `
 <div class="grocy-shopping-list-item-row ${item.done ? "is-done" : ""}" data-item-id="${item.id}">
 <input type="checkbox" class="grocy-shopping-list-item-check" ${item.done ? "checked" : ""}>
 <div class="grocy-shopping-list-item-info">
-<div class="grocy-shopping-list-item-name">${item.name}</div>
+<div class="grocy-shopping-list-item-name">${__fhEsc(item.name)}</div>
 ${amountLabel || noteLabel || priceLabel ? `<div class="grocy-shopping-list-item-amount">${amountLabel}${noteLabel}${priceLabel}</div>` : ""}
 </div>
 ${putawayBtn}
@@ -27068,13 +28043,13 @@ const recipeChips = recipes.length
 ? `<div class="grocy-expiring-item-recipes">${recipes
 .map(
 (r) =>
-`<button type="button" class="grocy-expiring-item-recipe-chip" data-recipe-id="${r.id}" data-recipe-name="${r.name}" data-recipe-link="${r.link}">&#127859; ${r.name}</button>`
+`<button type="button" class="grocy-expiring-item-recipe-chip" data-recipe-id="${__fhEsc(r.id)}" data-recipe-name="${__fhEsc(r.name)}" data-recipe-link="${__fhEsc(r.link)}">&#127859; ${__fhEsc(r.name)}</button>`
 )
 .join("")}</div>`
 : "";
 return `
 <div class="grocy-expiring-item-row">
-<div class="grocy-expiring-item-name">${item.name}</div>
+<div class="grocy-expiring-item-name">${__fhEsc(item.name)}</div>
 <div class="grocy-expiring-item-when ${item.days_until <= 7 ? "is-soon" : ""}">${when}</div>
 ${recipeChips}
 </div>
@@ -27142,7 +28117,7 @@ itemsEl.innerHTML = items
 const need = item.min_stock_amount != null ? ` (min ${item.min_stock_amount})` : "";
 return `
 <div class="grocy-low-stock-item-row">
-<div class="grocy-low-stock-item-name">${item.name}</div>
+<div class="grocy-low-stock-item-name">${__fhEsc(item.name)}</div>
 <div class="grocy-low-stock-item-missing">${__fhT("text.short_x_x", "Short %0%%1%", {0: item.amount_missing, 1: need}, "h")}</div>
 </div>
 `;
@@ -27177,6 +28152,13 @@ this._submitQuickAdd();
 }
 });
 root.querySelector(".quick-add-btn").addEventListener("click", () => this._submitQuickAdd());
+// 2026.12.4: say it instead of typing it - the words land in the box and get the usual preview; nothing is added until Add
+const qaMic = root.querySelector(".quick-add-mic");
+if (qaMic) qaMic.addEventListener("click", () => this._toggleDictation(qaMic, root.querySelector(".quick-add-dictation-status"), (text) => {
+input.value = text;
+this._quickAddKind = null;
+this._previewQuickAdd();
+}));
 const kinds = root.querySelector(".quick-add-kinds");
 [["event", "Event"], ["reminder", "Reminder"], ["meal", "Meal"], ["chore", "Chore"], ["reward", "Reward"], ["list_item", "List item"]].forEach(([kind, label]) => {
 const b = document.createElement("button");
@@ -27203,6 +28185,116 @@ input.focus();
 examples.appendChild(b);
 });
 }
+// -- Dictation (2026.12.4): window.__fhDictate (tools/eink_kit.js) streams the microphone to Home Assistant's Assist
+// speech-to-text. One at a time per card; tapping the mic again stops listening and keeps what was heard.
+_dictationMessage(reason) {
+const msgs = {
+insecure: ["dictation.insecure", "The microphone only works when Home Assistant is opened over https, or in the Home Assistant app."],
+no_stt: ["dictation.no_stt", "Set up speech-to-text in Home Assistant (Settings > Voice assistants) to use the microphone."],
+no_assist: ["dictation.no_assist", "Home Assistant's Assist isn't available, so the microphone can't be used."],
+mic_denied: ["dictation.mic_denied", "Family Hub isn't allowed to use the microphone. Allow it in the browser or app settings."],
+nothing_heard: ["dictation.nothing_heard", "Didn't catch that. Tap the microphone and try again."],
+failed: ["dictation.failed", "Dictation stopped working. Try again."],
+};
+const m = msgs[reason] || msgs.failed;
+return this._t(m[0], m[1]);
+}
+_setDictationStatus(el, text, isError) {
+if (!el) return;
+el.textContent = text || "";
+el.classList.toggle("is-error", !!isError);
+}
+_toggleDictation(btn, statusEl, onText) {
+if (this._dictation && this._dictationBtn === btn) {
+this._dictation.stop();
+return;
+}
+this._cancelDictation();
+if (!window.__fhDictate || !this._hass) return;
+const setState = (state) => {
+btn.classList.toggle("listening", state === "listening");
+btn.classList.toggle("thinking", state === "thinking");
+btn.setAttribute("aria-pressed", state === "listening" ? "true" : "false");
+if (state === "listening") this._setDictationStatus(statusEl, this._t("dictation.listening", "Listening… tap the microphone when you're done."));
+else if (state === "thinking") this._setDictationStatus(statusEl, this._t("dictation.thinking", "Working out what you said…"));
+else if (state === "idle" && this._dictationBtn === btn) { this._dictation = null; this._dictationBtn = null; }
+};
+this._dictationBtn = btn;
+this._dictation = window.__fhDictate.start(this._hass, {
+onState: setState,
+onText: (text) => {
+this._setDictationStatus(statusEl, "");
+onText(text);
+},
+onError: (reason) => {
+this._setDictationStatus(statusEl, this._dictationMessage(reason), true);
+},
+});
+}
+_cancelDictation() {
+if (this._dictation) {
+try { this._dictation.cancel(); } catch (e) { /* already finished */ }
+}
+if (this._dictationBtn) this._dictationBtn.classList.remove("listening", "thinking");
+this._dictation = null;
+this._dictationBtn = null;
+}
+// Add event: "Dentist Tuesday at 3 for Emma" fills the title, the date, the times and the people, through the same
+// parser Quick Add uses (family_hub/quick_add/parse, kind event - it saves nothing). Anything it can't place stays
+// in the title so no words are lost.
+async _fillAddEventFromSpeech(text) {
+const root = this._root;
+if (!root) return;
+const titleEl = root.querySelector(".add-event-title");
+if (titleEl) titleEl.value = text;
+let item = null;
+try {
+const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/quick_add/parse", text, kind: "event" });
+item = r && r.item;
+} catch (e) {
+item = null;
+}
+if (!item) return;
+if (titleEl && item.title) titleEl.value = String(item.title).slice(0, 120);
+const date = item.date ? String(item.date).slice(0, 10) : "";
+const dateEl = root.querySelector(".add-event-date");
+if (date && dateEl && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+dateEl.value = date;
+dateEl.dispatchEvent(new Event("change", { bubbles: true }));
+}
+const time = item.time ? String(item.time).slice(0, 5) : "";
+const allDayBtn = (v) => root.querySelector(`.add-event-allday-btn[data-value="${v}"]`);
+if (time) {
+const timed = allDayBtn("off");
+if (timed && !timed.classList.contains("active")) timed.click();
+const startEl = root.querySelector(".add-event-start-time");
+const endEl = root.querySelector(".add-event-end-time");
+if (startEl) startEl.value = time;
+if (endEl) {
+let end = item.end_time ? String(item.end_time).slice(0, 5) : "";
+if (!end) {
+const [h, m] = time.split(":").map(Number);
+const mins = Math.min(23 * 60 + 59, h * 60 + m + 60);
+end = `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
+}
+endEl.value = end;
+}
+} else if (date) {
+const allDay = allDayBtn("on");
+if (allDay && !allDay.classList.contains("active")) allDay.click();
+}
+const names = (item.people || []).map((n) => String(n).trim().toLowerCase()).filter(Boolean);
+if (names.length) {
+root.querySelectorAll(".add-event-people-check").forEach((cb) => {
+const label = cb.closest("label");
+const name = label ? label.textContent.trim().toLowerCase() : "";
+if (name && names.includes(name) && !cb.checked) {
+cb.checked = true;
+cb.dispatchEvent(new Event("change", { bubbles: true }));
+}
+});
+}
+}
 _openQuickAdd() {
 const root = this._root;
 if (!root) return;
@@ -27214,6 +28306,7 @@ this._quickAddLast = null;
 root.querySelector(".quick-add-preview").innerHTML = "";
 root.querySelector(".quick-add-kinds").style.display = "none";
 this._setQuickAddStatus("");
+this._setDictationStatus(root.querySelector(".quick-add-dictation-status"), "");
 root.querySelector(".quick-add-btn").disabled = true;
 const lang = ((this._hass && (this._hass.locale && this._hass.locale.language || this._hass.language)) || "en").toLowerCase();
 root.querySelector(".quick-add-english").style.display = lang.startsWith("en") ? "none" : "";
@@ -27222,6 +28315,7 @@ setTimeout(() => input.focus(), 50);
 }
 _closeQuickAdd() {
 clearTimeout(this._quickAddTimer);
+this._cancelDictation();
 const overlay = this._root && this._root.querySelector(".quick-add-overlay");
 if (overlay) overlay.classList.remove("open");
 }
@@ -27405,6 +28499,36 @@ this._grocyStatus = { loading: false, configured: null, error: "Couldn't reach G
 }
 this._renderGrocyPicker();
 }
+// 2026.12.4: Mealie (Beta) - the link goes straight to Mealie, which reads the page itself; the recipe then shows up in the
+// Recipe Box like every other Mealie recipe
+async _saveImportToMealie() {
+const root = this._root;
+const url = root.querySelector(".recipe-import-url-input").value.trim();
+const statusEl = root.querySelector(".recipe-import-status");
+statusEl.classList.remove("is-error");
+if (!/^https?:\/\//i.test(url)) {
+statusEl.textContent = __fhT("text.paste_a_recipe_link_first", "Paste a recipe link first.");
+statusEl.classList.add("is-error");
+return;
+}
+const btn = root.querySelector(".recipe-import-mealie-btn");
+btn.disabled = true;
+statusEl.textContent = __fhT("text.saving_to_mealie", "Mealie is reading the recipe…");
+try {
+const r = await this._hass.connection.sendMessagePromise({ type: "family_hub/mealie/import_url", url });
+if (r && r.success) {
+statusEl.textContent = __fhT("text.saved_to_mealie", "Saved \"%0%\" to Mealie - it's in your Recipe Box now.", {0: r.name || ""});
+this._fetchRecipes();
+} else {
+statusEl.textContent = __fhT("text.couldn_t_save_to_mealie", "Mealie couldn't import that link: %0%", {0: (r && r.error) || "unknown error"});
+statusEl.classList.add("is-error");
+}
+} catch (e) {
+statusEl.textContent = __fhT("text.couldn_t_reach_mealie", "Couldn't reach Mealie.");
+statusEl.classList.add("is-error");
+}
+btn.disabled = false;
+}
 _openRecipeImport(prefillUrl) {
 // pendingImage: a photo uploaded straight from the paste screen, before there's even a parsed recipe yet to attach it to
 this._recipeImport = { recipe: null, matches: [], products: [], units: [], locations: [], choices: [], creatingIdx: null, configured: true, newLocationChoice: {}, ingredientFilter: "", editingRecipeId: null, pendingImage: "" };
@@ -27416,6 +28540,12 @@ root.querySelector(".recipe-import-instructions-block").style.display = "";
 root.querySelector(".recipe-import-create-btn").textContent = __fhT("text.add_to_grocy", "💾 Add to Grocy");
 root.querySelector(".recipe-import-url-input").value = prefillUrl || "";
 root.querySelector(".recipe-import-text-input").value = "";
+// 2026.12.4: Mealie (Beta) - shown only while Mealie is switched on
+const mealieBtn = root.querySelector(".recipe-import-mealie-btn");
+if (mealieBtn && window.__fhMealie) {
+const showMealie = (st) => { mealieBtn.style.display = st && st.enabled ? "" : "none"; };
+showMealie(window.__fhMealie.get(this._hass, showMealie));
+}
 const uploadPreviewEl = root.querySelector(".recipe-import-upload-image-preview");
 if (uploadPreviewEl) {
 uploadPreviewEl.removeAttribute("src");
@@ -27815,7 +28945,7 @@ const newProductForm = formVisible
 : "";
 // A reference-list suggestion for an ingredient with no real Grocy match yet (see _match_grocery_reference on the backend)
 const suggestionHtml = suggestion && !formVisible && !state.choices[idx]
-? `<div class="recipe-import-suggestion" data-idx="${idx}">${__fhT("text.looks_like", "Looks like", null, "h")} <strong>${suggestion.name}</strong> ${__fhT("text.sold_by_the_x_used_in_x", "— sold by the %0%, used in %1%.", {0: suggestion.purchase_unit_name, 1: suggestion.stock_unit_name}, "h")} <button data-fh-t="text.use_this" type="button" class="recipe-import-suggestion-use-btn" data-idx="${idx}">${__fhT("text.use_this", "Use this", null, "h")}</button></div>`
+? `<div class="recipe-import-suggestion" data-idx="${idx}">${__fhT("text.looks_like", "Looks like", null, "h")} <strong>${__fhEsc(suggestion.name)}</strong> ${__fhT("text.sold_by_the_x_used_in_x", "— sold by the %0%, used in %1%.", {0: suggestion.purchase_unit_name, 1: suggestion.stock_unit_name}, "h")} <button data-fh-t="text.use_this" type="button" class="recipe-import-suggestion-use-btn" data-idx="${idx}">${__fhT("text.use_this", "Use this", null, "h")}</button></div>`
 : "";
 // Wrapped in one group element (rather than the bare sibling blocks this used to return) purely so the ingredient search box below has a
 const searchHay = `${m.raw || ""} ${m.product_name || ""}`.toLowerCase().replace(/"/g, "&quot;");
@@ -28473,7 +29603,7 @@ list.innerHTML = recipes
 .map(
 (r, idx) =>
 `<div class="loved-item selectable" data-idx="${idx}">
-<div class="loved-name"><span>${r.name}</span><span data-fh-title="text.preview_recipe" class="grocy-picker-preview" title="${__fhT("text.preview_recipe", "Preview recipe", null, "h")}">&#128065;</span></div>
+<div class="loved-name"><span>${__fhEsc(r.name)}</span><span data-fh-title="text.preview_recipe" class="grocy-picker-preview" title="${__fhT("text.preview_recipe", "Preview recipe", null, "h")}">&#128065;</span></div>
 </div>`
 )
 .join("");
@@ -29186,6 +30316,8 @@ this._fetchEvents();
 _closeAddEvent() {
 this._root.querySelector(".add-event-overlay").classList.remove("open");
 this._setAddEventError("");
+this._cancelDictation();
+this._setDictationStatus(this._root.querySelector(".add-event-dictation-status"), "");
 }
 _updateAddEventFieldVisibility(allDay) {
 const field = this._root.querySelector(".add-event-time-field");
@@ -29762,6 +30894,7 @@ if (!this._root) return;
 this._renderGridQueued = false;
 this._applySizeVars();
 this._eventDetails = {};
+this._spanEvents = {};
 if (this._viewMode === "month") {
 this._renderMonthGrid();
 } else if (this._viewMode === "split") {
@@ -29826,8 +30959,9 @@ this._openEventInfo(id);
 _renderMonthGrid() {
 const gridEl = this._root.querySelector(".grid");
 gridEl.className = "grid mode-month";
-const { dayNames, cellsHtml } = this._buildMonthCellsHtml(null);
+const { dayNames, cellsHtml, spanSegs } = this._buildMonthCellsHtml(null);
 gridEl.innerHTML = `<div class="month-weekday-row">${[0, 1, 2, 3, 4, 5, 6].map((i) => `<div class="mwd">${dayNames[(i + this._firstWeekday()) % 7]}</div>`).join("")}</div><div class="month-cells">${cellsHtml}</div>`;
+this._layoutMonthSpanBars(gridEl.querySelector(".month-cells"), spanSegs);
 }
 // split out of the old _renderMonthGrid so the classic Month view and the new "split" variant's own calendar pane
 // 2026.11.2: a Month pill's details, registered like the Week view's, so Edit mode can work with it
@@ -29865,7 +30999,7 @@ const eventPeople = filterKeys.length ? people.filter((p) => filterKeys.includes
 // see _renderWeekGrid's identical comment - a multi-person event
 // should still surface when filtering to just one of its tagged people.
 const filterEntitySet = filterKeys.length ? new Set(eventPeople.map((p) => p.entity)) : null;
-let cellsHtml = "";
+const cellsData = [];
 for (let i = 0; i < 42; i++) {
 const cellDate = new Date(gridStart);
 cellDate.setDate(gridStart.getDate() + i);
@@ -29940,16 +31074,19 @@ const peopleEntities = this._eventPeopleEntities(person.entity, evStart, ev.summ
 if (filterEntitySet && !peopleEntities.some((e) => filterEntitySet.has(e))) continue;
 if (personIsBirthdays) hasBirthday = true;
 // carry start/end/allDay through onto the pill data so this cell can (a) sort all-day events to the top - see the dayEvents.sort below - and
+const allDayEv = this._isAllDay(ev);
 dayEvents.push({
 summary: this._displaySummary(ev, evStart),
 color: personColor,
 bg: this._eventCollageStyle(peopleEntities, people, colorMap),
 isReminder,
-allDay: this._isAllDay(ev),
+allDay: allDayEv,
 start: evStart,
 end: evEnd,
 // 2026.11.2: so Edit mode can drag/delete it from Month view too
 src: { ev, person },
+// an event over several days becomes one bar across the week's cells (see the lanes below)
+spanKey: !isReminder && this._isSpanEvent(evStart, evEnd, allDayEv) ? `${person.entity}|${ev.uid || ev.summary || ""}|${ev.recurrence_id || ""}|${evStart.getTime()}` : null,
 });
 }
 }
@@ -29969,6 +31106,53 @@ dayEvents.push({ summary: this._discreetText(r.summary), color: remColor, bg: `b
 }
 // Same stable-sort idiom already used for the day agenda list (_buildMonthSplitDetailHtml) and the Week view's own day column
 dayEvents.sort((a, b) => (a.allDay === b.allDay ? a.start - b.start : a.allDay ? -1 : 1));
+cellsData.push({ i, cellDate, dateKey, isToday, outside, dayStart, dayEnd, dayEvents, hasBirthday, badges });
+}
+// Multi-day events: one bar per calendar row (7 cells), in up to MC_MAX_LANES lanes the whole row reserves above its
+// pills (.mc-span-lanes). An event that got a bar leaves its cells' pill lists, the rest share what is left of the 3 rows
+// a cell shows. The bars themselves are drawn over the cells by _layoutMonthSpanBars.
+const MC_MAX_LANES = 3;
+const spanSegs = [];
+const placedByCell = cellsData.map(() => new Set());
+const lanesPerRow = [];
+for (let r = 0; r < 6; r++) {
+const rowCells = cellsData.slice(r * 7, r * 7 + 7);
+const segMap = new Map();
+rowCells.forEach((cd, ci) => cd.dayEvents.forEach((e) => {
+if (!e.spanKey) return;
+let seg = segMap.get(e.spanKey);
+if (!seg) segMap.set(e.spanKey, (seg = { e, a: ci, b: ci }));
+seg.b = ci;
+}));
+const segs = Array.from(segMap.values()).sort((x, y) => x.a - y.a || (y.b - y.a) - (x.b - x.a));
+const laneEnd = [];
+for (const seg of segs) {
+let lane = laneEnd.findIndex((end) => end < seg.a);
+if (lane < 0) {
+if (laneEnd.length >= MC_MAX_LANES) continue;
+lane = laneEnd.length;
+laneEnd.push(-1);
+}
+laneEnd[lane] = seg.b;
+for (let c = seg.a; c <= seg.b; c++) placedByCell[r * 7 + c].add(seg.e.spanKey);
+const e = seg.e;
+spanSegs.push({
+row: r, a: seg.a, b: seg.b, lane,
+id: this._registerMonthPillDetail(e, rowCells[seg.a].dateKey),
+style: this._pillStyle(e),
+summary: e.summary,
+timeLabel: !e.allDay && e.start >= rowCells[seg.a].dayStart ? this._fmtTimeOfDay(e.start) : "",
+contPrev: e.start < rowCells[seg.a].dayStart,
+contNext: e.end > rowCells[seg.b].dayEnd,
+});
+}
+lanesPerRow.push(laneEnd.length);
+}
+let cellsHtml = "";
+for (const cd of cellsData) {
+const { i, cellDate, dateKey, isToday, outside, dayStart, dayEnd, hasBirthday, badges } = cd;
+const laneCount = lanesPerRow[Math.floor(i / 7)];
+const dayEvents = cd.dayEvents.filter((e) => !(e.spanKey && placedByCell[i].has(e.spanKey)));
 // Copied from _buildDayColumnHtml's identical isPastEvent logic rather than shared
 const isBeforeToday = dayStart.getTime() < today.getTime();
 const greyOutPast = settings.greyOutPastEvents && (isToday || isBeforeToday);
@@ -29978,7 +31162,7 @@ if (!greyOutPast) return false;
 if (isBeforeToday) return true;
 return e.isReminder ? e.start.getTime() <= nowMs : e.end.getTime() <= nowMs;
 };
-const shown = dayEvents.slice(0, 3);
+const shown = dayEvents.slice(0, Math.max(0, 3 - laneCount));
 const more = dayEvents.length - shown.length;
 let pillsHtml =
 shown
@@ -29990,7 +31174,7 @@ const continueClass = `${continuesFromPrev ? " mc-continue-prev" : ""}${continue
 const prefix = continuesFromPrev ? "◂ " : "";
 const suffix = continuesToNext ? " ▸" : "";
 const mcId = this._registerMonthPillDetail(e, dateKey);
-return `<div class="mc-pill${e.isReminder ? " mc-reminder-pill" : ""}${continueClass}${isPastEvent(e) ? " past" : ""}"${mcId ? ` data-event-id="${mcId}"` : ""} style="${this._pillStyle(e)}">${e.isReminder ? (e.isChore ? "&#129529; " : "&#128276; ") : ""}${prefix}${e.summary}${suffix}</div>`;
+return `<div class="mc-pill${e.isReminder ? " mc-reminder-pill" : ""}${continueClass}${isPastEvent(e) ? " past" : ""}"${mcId ? ` data-event-id="${mcId}"` : ""} style="${this._pillStyle(e)}">${e.isReminder ? (e.isChore ? "&#129529; " : "&#128276; ") : ""}${prefix}${__fhEsc(e.summary)}${suffix}</div>`;
 })
 .join("") + (more > 0 ? `<div class="mc-more">${__fhT("text.x_more", "+%0% more", {0: more}, "h")}</div>` : "");
 // meals render BEFORE (above) events/reminders in each cell, not after
@@ -30004,7 +31188,7 @@ const m = this._getMealForDay(dateKey, cellDate, bi);
 if (!m || !m.name || !m.name.trim()) return "";
 const repeatIcon = m.recur === "weekly" ? "\u{1F501} " : "";
 const leftoverIcon = m.leftover ? "\u{267B}\u{FE0F} " : "";
-return `<div class="mc-pill mc-meal-pill" style="background:${m.color || "#f0e6c4"}" data-date="${dateKey}" data-block-index="${bi}">\u{1F37D}\u{FE0F} ${repeatIcon}${leftoverIcon}${m.name}</div>`;
+return `<div class="mc-pill mc-meal-pill" style="background:${m.color || "#f0e6c4"}" data-date="${dateKey}" data-block-index="${bi}">\u{1F37D}\u{FE0F} ${repeatIcon}${leftoverIcon}${__fhEsc(m.name)}</div>`;
 })
 .join("");
 }
@@ -30021,10 +31205,59 @@ const dayColHolidayDark = matchedHolidayBg ? this._isHolidayBackgroundDark(match
 cellsHtml += `<div class="month-cell ${isToday ? "today" : ""} ${outside ? "outside" : ""} ${selectedDateKey && dateKey === selectedDateKey ? "selected" : ""}${dayColHolidayDark ? " holiday-bg-dark" : ""}" data-date="${dateKey}"${dayColHolidayStyle}>
 <div class="mc-date">${cellDate.getDate()}${hasBirthday ? " \u{1F382}" : ""}${badgesHtml}</div>
 ${this._holidayBannersHtml(cellDate, true)}
+<div class="mc-span-lanes" style="height:${laneCount * 17}px"></div>
 <div class="mc-events">${pillsHtml}</div>
 </div>`;
 }
-return { dayNames, cellsHtml };
+return { dayNames, cellsHtml, spanSegs };
+}
+// Draws the Month bars _buildMonthCellsHtml laid out (spanSegs) over the cells of .month-cells: each row's lane slots are
+// lined up first (a holiday banner can push one cell's slots down), then every bar runs from its first to its last cell.
+_layoutMonthSpanBars(container, spanSegs) {
+(this._spanObservers || []).forEach((o) => o.disconnect());
+this._spanObservers = [];
+if (!container || !spanSegs || !spanSegs.length) return;
+const cells = Array.from(container.children).filter((c) => c.classList.contains("month-cell"));
+const lanes = cells.map((c) => c.querySelector(":scope > .mc-span-lanes"));
+if (cells.length !== 42 || lanes.some((l) => !l)) return;
+const layer = document.createElement("div");
+layer.className = "mc-span-layer";
+for (const seg of spanSegs) {
+const bar = document.createElement("div");
+bar.className = `mc-span-bar span-bar${seg.contPrev ? " span-cont-prev" : ""}${seg.contNext ? " span-cont-next" : ""}`;
+bar.setAttribute("style", seg.style);
+if (seg.id) bar.dataset.eventId = seg.id;
+bar.innerHTML = `<span class="span-bar-label">${seg.timeLabel ? `<span class="span-bar-time">${__fhEsc(seg.timeLabel)}</span> ` : ""}${__fhEsc(seg.summary)}</span>`;
+seg.el = bar;
+layer.appendChild(bar);
+}
+container.appendChild(layer);
+const position = () => {
+if (!container.isConnected) return;
+lanes.forEach((l) => { l.style.marginTop = ""; });
+for (let r = 0; r < 6; r++) {
+const rowLanes = lanes.slice(r * 7, r * 7 + 7);
+const tops = rowLanes.map((l) => l.getBoundingClientRect().top);
+const lowest = Math.max(...tops);
+rowLanes.forEach((l, k) => { const gap = Math.round(lowest - tops[k]); l.style.marginTop = gap > 0 ? `${gap}px` : ""; });
+}
+const box = container.getBoundingClientRect();
+for (const seg of spanSegs) {
+const r1 = lanes[seg.row * 7 + seg.a].getBoundingClientRect();
+const r2 = lanes[seg.row * 7 + seg.b].getBoundingClientRect();
+seg.el.style.left = `${r1.left - box.left}px`;
+seg.el.style.width = `${r2.right - r1.left}px`;
+seg.el.style.top = `${r1.top - box.top + seg.lane * 17}px`;
+}
+};
+position();
+setTimeout(position, 300);
+try { if (document.fonts && document.fonts.ready) document.fonts.ready.then(position); } catch (e) { /* older browsers */ }
+if (typeof ResizeObserver === "function") {
+const ro = new ResizeObserver(() => position());
+ro.observe(container);
+this._spanObservers.push(ro);
+}
 }
 // task: the "split" Month variant - classic month grid on one side (built via the shared _buildMonthCellsHtml, same as the plain Month view)
 _renderMonthSplitGrid() {
@@ -30041,10 +31274,11 @@ const todayInThisMonth = today.getFullYear() === anchor.getFullYear() && today.g
 this._monthSplitSelectedDate = this._dateKey(todayInThisMonth ? today : anchor);
 }
 this._monthSplitAnchorKey = anchorKey;
-const { dayNames, cellsHtml } = this._buildMonthCellsHtml(this._monthSplitSelectedDate);
+const { dayNames, cellsHtml, spanSegs } = this._buildMonthCellsHtml(this._monthSplitSelectedDate);
 const calHtml = `<div class="month-weekday-row">${[0, 1, 2, 3, 4, 5, 6].map((i) => `<div class="mwd">${dayNames[(i + this._firstWeekday()) % 7]}</div>`).join("")}</div><div class="month-cells">${cellsHtml}</div>`;
 const detailHtml = this._buildMonthSplitDetailHtml(this._monthSplitSelectedDate);
 gridEl.innerHTML = `<div class="month-split-cal">${calHtml}</div><div class="month-split-detail">${detailHtml}</div>`;
+this._layoutMonthSpanBars(gridEl.querySelector(".month-cells"), spanSegs);
 }
 // task: the split view's right/bottom pane - every event, reminder and meal for the selected day, uncapped
 _buildMonthSplitDetailHtml(dateKey) {
@@ -30164,7 +31398,7 @@ const itemsHtml = items.length
 (it) =>
 `<div class="msd-item event" data-event-id="${it.id}" style="${this._pillStyle(it)}">
 <span class="msd-item-time">${it.allDay ? __fhT("text.all_day", "All day", null, "h") : fmtTime(it.start)}</span>
-<span class="msd-item-summary">${it.isReminder ? (it.isChore ? "&#129529; " : "&#128276; ") : ""}${it.isBirthday ? "\u{1F382} " : ""}${it.summary}</span>
+<span class="msd-item-summary">${it.isReminder ? (it.isChore ? "&#129529; " : "&#128276; ") : ""}${it.isBirthday ? "\u{1F382} " : ""}${__fhEsc(it.summary)}</span>
 </div>`
 )
 .join("")
@@ -30179,7 +31413,7 @@ const m = this._getMealForDay(dateKey, cellDate, bi);
 if (!m || !m.name || !m.name.trim()) return "";
 const repeatIcon = m.recur === "weekly" ? "\u{1F501} " : "";
 const leftoverIcon = m.leftover ? "\u{267B}\u{FE0F} " : "";
-return `<div class="msd-item mc-meal-pill" style="background:${m.color || "#f0e6c4"}" data-date="${dateKey}" data-block-index="${bi}">\u{1F37D}\u{FE0F} ${repeatIcon}${leftoverIcon}${m.name}</div>`;
+return `<div class="msd-item mc-meal-pill" style="background:${m.color || "#f0e6c4"}" data-date="${dateKey}" data-block-index="${bi}">\u{1F37D}\u{FE0F} ${repeatIcon}${leftoverIcon}${__fhEsc(m.name)}</div>`;
 })
 .join("");
 }
@@ -30215,6 +31449,7 @@ rowsHtml.push(`<div class="week-row">${cols.slice(idx, idx + thisRowCount).join(
 idx += thisRowCount;
 }
 gridEl.innerHTML = rowsHtml.join("");
+this._layoutSpanBars(gridEl);
 const summaryEl = gridEl.querySelector(".week-summary");
 if (summaryEl) {
 summaryEl.addEventListener("click", () => this._setWeekOffset((this._weekOffset || 0) + 1));
@@ -30313,7 +31548,7 @@ return `<div class="event ws-event${it.isReminder ? " reminder-event" : ""}" sty
 ${it.isReminder ? `<span class="avatar" style="background:rgba(0,0,0,0.3)">&#128276;</span>` : this._avatarHtml("avatar", it.initial, it.picture, "background:rgba(0,0,0,0.3)")}
 <span class="time ws-day">${it.dayLabel}</span>
 </div>
-<span class="summary ws-title">${it.isReminder ? "&#128276; " : ""}${it.summary}</span>
+<span class="summary ws-title">${it.isReminder ? "&#128276; " : ""}${__fhEsc(it.summary)}</span>
 </div>`;
 })
 .join("");
@@ -30496,7 +31731,7 @@ uid: ev.uid || null,
 rrule: ev.rrule || null,
 recurrenceId: ev.recurrence_id || null,
 };
-dayEvents.push({
+const dayEv = {
 id: eventId,
 summary: this._displaySummary(ev, evStart),
 start: evStart,
@@ -30509,7 +31744,13 @@ picture: this._personPictureFor(person),
 faces: this._facesFor(peopleEntities, person, people),
 location: this._discreetText(ev.location || ""),
 isReminder: reminderInfo.isReminder,
-});
+};
+// an event over several days is drawn once as a bar across the days (see _layoutSpanBars); its pills stay as the fallback
+if (!dayEv.isReminder && this._isSpanEvent(evStart, evEnd, dayEv.allDay)) {
+dayEv.spanKey = `${person.entity}|${ev.uid || ev.summary || ""}|${ev.recurrence_id || ""}|${evStart.getTime()}`;
+this._registerSpanEvent(dayEv.spanKey, dateKey, dayEv);
+}
+dayEvents.push(dayEv);
 }
 }
 }
@@ -30569,7 +31810,7 @@ const allDay = dayEvents.filter((e) => e.allDay);
 const timed = dayEvents.filter((e) => !e.allDay);
 const allDayHtml = allDay.length
 ? `<div class="all-day-row">${allDay
-.map((ev) => `<span class="all-day-chip${isPastEvent(ev) ? " past" : ""}" style="${this._pillStyle(ev)}" data-event-id="${ev.id}">${ev.summary}</span>`)
+.map((ev) => `<span class="all-day-chip${isPastEvent(ev) ? " past" : ""}${this._spanAttrs(ev)}" style="${this._pillStyle(ev)}" data-event-id="${ev.id}">${__fhEsc(ev.summary)}</span>`)
 .join("")}</div>`
 : "";
 let hourRowsHtml = "";
@@ -30589,12 +31830,12 @@ const timeLabel = ev.allDay
 ? __fhT("text.all_day", "All day")
 : this._fmtTimeOfDay(ev.start);
 const nowInfo = ev.isReminder ? null : this._nowInfo(ev.start, ev.end, ev.allDay);
-return `<div class="event${ev.isReminder ? " reminder-event" : ""}${isPastEvent(ev) ? " past" : ""}${nowInfo ? " is-now" : ""}"${ev === nextEv ? ' data-next-event="1"' : ""} style="${this._pillStyle(ev)}" data-event-id="${ev.id}">
+return `<div class="event${ev.isReminder ? " reminder-event" : ""}${isPastEvent(ev) ? " past" : ""}${nowInfo ? " is-now" : ""}${this._spanAttrs(ev)}"${ev === nextEv ? ' data-next-event="1"' : ""} style="${this._pillStyle(ev)}" data-event-id="${ev.id}">
 <div class="event-top">
 ${ev.isReminder ? `<span class="avatar" style="background:rgba(0,0,0,0.3)">${ev.isChore ? "&#129529;" : "&#128276;"}</span>` : this._eventFacesHtml(ev, "avatar")}
 <span class="time">${this._nowTagHtml(nowInfo)}${timeLabel}</span>
 </div>
-<span class="summary">${ev.isReminder ? (ev.isChore ? "&#129529; " : "&#128276; ") : ""}${ev.summary}</span>
+<span class="summary">${ev.isReminder ? (ev.isChore ? "&#129529; " : "&#128276; ") : ""}${__fhEsc(ev.summary)}</span>
 ${this._nowBarHtml(nowInfo)}
 </div>`;
 })
@@ -30613,11 +31854,128 @@ ${wxIconHtml || wxTempHtml ? `<div class="dh-wx">${wxIconHtml}${wxTempHtml}</div
 .join("")}</div>` : (people.some((p) => (p.badges || []).length) ? `<div class="dh-badges dh-badges-empty" aria-hidden="true"><span class="custody-badge">&nbsp;</span></div>` : "")}</div>
 <div class="menu-blocks">${bannersHtml}</div>
 ${this._holidayBannersHtml(dayStart, false)}
+<div class="span-lanes" data-date="${dateKey}"></div>
 <div class="events"${isToday && !this._getShowTimeline() ? ` data-today-events="1"${dayEvents.some((e) => !e.allDay && (e.isReminder ? e.start.getTime() >= nowMs : e.end.getTime() > nowMs)) ? "" : ' data-all-past="1"'}` : ""}>${eventsHtml}</div>
 </div>
 `;
 }
 
+// Events over several days: an all-day event on 2+ days, or a timed one of 24 hours or more. Week shows them as one bar
+// across the days (_layoutSpanBars); a shorter overnight event stays in its days' timelines.
+_isSpanEvent(start, end, allDay) {
+if (!start || !end) return false;
+if (allDay) return this._eventDaySpan({ start, end, allDay: true }) >= 2;
+return end.getTime() - start.getTime() >= 86400000;
+}
+_registerSpanEvent(key, dateKey, dayEv) {
+const map = this._spanEvents || (this._spanEvents = {});
+let entry = map[key];
+if (!entry) {
+const last = new Date(dayEv.allDay ? dayEv.end.getTime() - 86400000 : dayEv.end.getTime() - 1);
+entry = map[key] = {
+ids: {},
+firstKey: this._dateKey(dayEv.start),
+lastKey: this._dateKey(last),
+allDay: dayEv.allDay,
+summary: dayEv.summary,
+timeLabel: dayEv.allDay ? "" : this._fmtTimeOfDay(dayEv.start),
+style: this._pillStyle(dayEv),
+};
+}
+entry.ids[dateKey] = dayEv.id;
+}
+_spanAttrs(ev) {
+return ev && ev.spanKey ? ` span-fallback" data-span-key="${__fhEsc(ev.spanKey)}` : "";
+}
+// Lays each Week row's multi-day events out as bars across its day columns: lanes are assigned per row (longest first),
+// every day column reserves the same lane height above its events (.span-lanes, lined up across the row) and the bars sit
+// on an overlay of the row. An event only drops its per-day pills once it has a bar; with more than SPAN_MAX_LANES at once,
+// or when the days are stacked (phones), the pills stay as they were.
+_layoutSpanBars(gridEl) {
+(this._spanObservers || []).forEach((o) => o.disconnect());
+this._spanObservers = [];
+const LANE_H = 24;
+const SPAN_MAX_LANES = 4;
+const spans = this._spanEvents || {};
+if (!Object.keys(spans).length || this._viewMode === "meals") return;
+gridEl.querySelectorAll(".week-row").forEach((row) => {
+const cols = Array.from(row.children).filter((c) => c.classList.contains("day-col"));
+const lanes = cols.map((c) => c.querySelector(":scope > .span-lanes"));
+if (cols.length < 2 || lanes.some((l) => !l)) return;
+if (getComputedStyle(row).flexDirection === "column") return;
+const keys = lanes.map((l) => l.dataset.date);
+const segs = [];
+for (const [spanKey, sp] of Object.entries(spans)) {
+const idx = [];
+keys.forEach((k, i) => { if (sp.ids[k]) idx.push(i); });
+if (!idx.length) continue;
+const a = idx[0];
+const b = idx[idx.length - 1];
+segs.push({ spanKey, sp, a, b, contPrev: sp.firstKey < keys[a], contNext: sp.lastKey > keys[b] });
+}
+segs.sort((x, y) => x.a - y.a || (y.b - y.a) - (x.b - x.a) || String(x.sp.summary).localeCompare(String(y.sp.summary)));
+const laneEnd = [];
+const placed = [];
+for (const seg of segs) {
+let lane = laneEnd.findIndex((end) => end < seg.a);
+if (lane < 0) {
+if (laneEnd.length >= SPAN_MAX_LANES) continue;
+lane = laneEnd.length;
+laneEnd.push(-1);
+}
+laneEnd[lane] = seg.b;
+seg.lane = lane;
+placed.push(seg);
+}
+if (!placed.length) return;
+lanes.forEach((l) => { l.style.height = `${laneEnd.length * LANE_H}px`; });
+const layer = document.createElement("div");
+layer.className = "span-layer";
+for (const seg of placed) {
+row.querySelectorAll(".span-fallback[data-span-key]").forEach((el) => { if (el.dataset.spanKey === seg.spanKey) el.classList.add("span-placed"); });
+const bar = document.createElement("div");
+bar.className = `all-day-chip span-bar${seg.contPrev ? " span-cont-prev" : ""}${seg.contNext ? " span-cont-next" : ""}`;
+bar.setAttribute("style", seg.sp.style);
+bar.dataset.eventId = seg.sp.ids[keys[seg.a]];
+bar.dataset.spanKey = seg.spanKey;
+bar.innerHTML = `<span class="span-bar-label">${!seg.contPrev && seg.sp.timeLabel ? `<span class="span-bar-time">${__fhEsc(seg.sp.timeLabel)}</span> ` : ""}${__fhEsc(seg.sp.summary)}</span>`;
+seg.el = bar;
+layer.appendChild(bar);
+}
+row.appendChild(layer);
+const position = () => {
+if (!row.isConnected) return;
+if (getComputedStyle(row).flexDirection === "column") {
+// the days got stacked (the screen was turned or narrowed): build the grid again without bars
+if (!this._spanRelayoutQueued) {
+this._spanRelayoutQueued = true;
+setTimeout(() => { this._spanRelayoutQueued = false; this._queueRenderGrid(); }, 0);
+}
+return;
+}
+lanes.forEach((l) => { l.style.marginTop = ""; });
+const tops = lanes.map((l) => l.getBoundingClientRect().top);
+const lowest = Math.max(...tops);
+lanes.forEach((l, i) => { const gap = Math.round(lowest - tops[i]); l.style.marginTop = gap > 0 ? `${gap}px` : ""; });
+const rowRect = row.getBoundingClientRect();
+for (const seg of placed) {
+const r1 = lanes[seg.a].getBoundingClientRect();
+const r2 = lanes[seg.b].getBoundingClientRect();
+seg.el.style.left = `${r1.left - rowRect.left}px`;
+seg.el.style.width = `${r2.right - r1.left}px`;
+seg.el.style.top = `${r1.top - rowRect.top + seg.lane * LANE_H}px`;
+}
+};
+position();
+setTimeout(position, 300);
+try { if (document.fonts && document.fonts.ready) document.fonts.ready.then(position); } catch (e) { /* older browsers */ }
+if (typeof ResizeObserver === "function") {
+const ro = new ResizeObserver(() => position());
+ro.observe(row);
+this._spanObservers.push(ro);
+}
+});
+}
 // The hour-by-hour view's event blocks (2026.11.1.2, "Show hours of the day"): placed and sized by their real times.
 // Events that start within half an hour of each other share the width side by side; one that starts later, inside a
 // longer event (a nap during "WFH 13:00-17:30"), is drawn on top of it, slightly indented, instead of halving both.
@@ -30643,9 +32001,9 @@ const nowInfo = ev.isReminder ? null : this._nowInfo(ev.start, ev.end, false);
 const endLabel = ev.end && ev.end > ev.start && !ev.isReminder ? ` – ${this._fmtTimeOfDay(ev.end)}` : "";
 const faces = ev.isReminder ? "" : this._eventFacesHtml(ev, "tl-avatar");
 const sizeClass = (height >= 58 ? " tl-tall" : height >= 34 ? " tl-mid" : " tl-short") + (totalCols > 1 ? " tl-narrow" : "");
-return `<div class="tl-event${sizeClass}${ev.isReminder ? " reminder-event" : ""}${isPastEvent(ev) ? " past" : ""}${nowInfo ? " is-now" : ""}${depth ? " tl-nested" : ""}" style="top:${top}px;height:${height}px;left:${left};width:${width};z-index:${1 + depth};${this._pillStyle(ev)}" data-event-id="${ev.id}">
+return `<div class="tl-event${sizeClass}${ev.isReminder ? " reminder-event" : ""}${isPastEvent(ev) ? " past" : ""}${nowInfo ? " is-now" : ""}${depth ? " tl-nested" : ""}${this._spanAttrs(ev)}" style="top:${top}px;height:${height}px;left:${left};width:${width};z-index:${1 + depth};${this._pillStyle(ev)}" data-event-id="${ev.id}">
 <span class="tl-time">${faces}${this._nowTagHtml(nowInfo)}<span class="tl-start">${this._fmtTimeOfDay(ev.start)}</span><span class="tl-end">${endLabel}</span></span>
-<span class="tl-summary">${ev.isReminder ? (ev.isChore ? "&#129529; " : "&#128276; ") : ""}${ev.summary}</span>
+<span class="tl-summary">${ev.isReminder ? (ev.isChore ? "&#129529; " : "&#128276; ") : ""}${__fhEsc(ev.summary)}</span>
 ${ev.location ? `<span class="tl-location">&#128205; ${ev.location}</span>` : ""}
 ${this._nowBarHtml(nowInfo)}
 </div>`;
@@ -30935,7 +32293,7 @@ dayEvents.sort((a, b) => (a.allDay === b.allDay ? a.start - b.start : a.allDay ?
 const cellHtml = dayEvents
 .map((ev) => {
 const timeLabel = ev.allDay ? this._t("event_info.series_all_day", "All day") : this._fmtTimeOfDay(ev.start);
-return `<div class="event planner-event${ev.isReminder ? " reminder-event" : ""}" style="${this._pillStyle(ev)}" data-event-id="${ev.id}"><span class="time">${ev.isReminder ? (ev.isChore ? "&#129529; " : "&#128276; ") : ""}${timeLabel}</span><span class="summary">${ev.summary}</span></div>`;
+return `<div class="event planner-event${ev.isReminder ? " reminder-event" : ""}" style="${this._pillStyle(ev)}" data-event-id="${ev.id}"><span class="time">${ev.isReminder ? (ev.isChore ? "&#129529; " : "&#128276; ") : ""}${timeLabel}</span><span class="summary">${__fhEsc(ev.summary)}</span></div>`;
 })
 .join("");
 rowsHtml += `<div class="planner-person-cell">${cellHtml}</div>`;
@@ -31113,7 +32471,7 @@ const allDay = laneEvents.filter((e) => e.allDay);
 const timed = laneEvents.filter((e) => !e.allDay);
 const allDayHtml = allDay.length
 ? `<div class="all-day-row">${allDay
-.map((ev) => `<span class="all-day-chip${isPastEvent(ev) ? " past" : ""}" style="${this._pillStyle(ev)}" data-event-id="${ev.id}">${ev.summary}</span>`)
+.map((ev) => `<span class="all-day-chip${isPastEvent(ev) ? " past" : ""}${this._spanAttrs(ev)}" style="${this._pillStyle(ev)}" data-event-id="${ev.id}">${__fhEsc(ev.summary)}</span>`)
 .join("")}</div>`
 : "";
 let hourRowsHtml = "";
@@ -31264,7 +32622,7 @@ const itemsHtml = items.length
 (it) =>
 `<div class="agenda-item event${it.end && !it.isReminder && this._nowInfo(it.start, it.end, it.allDay) ? " is-now" : ""}" data-event-id="${it.id}" style="${this._pillStyle(it)}">
 <span class="agenda-item-time">${it.allDay ? __fhT("text.all_day", "All day", null, "h") : `${this._nowTagHtml(it.end && !it.isReminder ? this._nowInfo(it.start, it.end, it.allDay) : null)}${fmtTime(it.start)}`}</span>
-<span class="agenda-item-summary">${it.isReminder ? (it.isChore ? "&#129529; " : "&#128276; ") : ""}${it.isBirthday ? "\u{1F382} " : ""}${it.summary}</span>
+<span class="agenda-item-summary">${it.isReminder ? (it.isChore ? "&#129529; " : "&#128276; ") : ""}${it.isBirthday ? "\u{1F382} " : ""}${__fhEsc(it.summary)}</span>
 </div>`
 )
 .join("")
@@ -31279,7 +32637,7 @@ const m = this._getMealForDay(dateKey, dayStart, bi);
 if (!m || !m.name || !m.name.trim()) return "";
 const repeatIcon = m.recur === "weekly" ? "\u{1F501} " : "";
 const leftoverIcon = m.leftover ? "\u{267B}\u{FE0F} " : "";
-return `<div class="agenda-item mc-meal-pill" style="background:${m.color || "#f0e6c4"}" data-date="${dateKey}" data-block-index="${bi}">\u{1F37D}\u{FE0F} ${repeatIcon}${leftoverIcon}${m.name}</div>`;
+return `<div class="agenda-item mc-meal-pill" style="background:${m.color || "#f0e6c4"}" data-date="${dateKey}" data-block-index="${bi}">\u{1F37D}\u{FE0F} ${repeatIcon}${leftoverIcon}${__fhEsc(m.name)}</div>`;
 })
 .join("");
 }
@@ -31373,23 +32731,34 @@ this._startMealDrag(e, pill);
 });
 }
 // events, reminders and chores
-root.querySelectorAll(".day-col .events .event[data-event-id], .day-col .tl-event[data-event-id], .day-col .all-day-chip[data-event-id], .month-cell .mc-pill[data-event-id]").forEach((el) => {
+root.querySelectorAll(".day-col .events .event[data-event-id], .day-col .tl-event[data-event-id], .day-col .all-day-chip[data-event-id], .month-cell .mc-pill[data-event-id], .week-row .span-layer .span-bar[data-event-id], .month-cells .mc-span-layer .mc-span-bar[data-event-id]").forEach((el) => {
 const eventId = el.dataset.eventId;
 const detail = this._eventDetails && this._eventDetails[eventId];
 const kind = this._editItemKind(detail);
 if (!kind || !this._editItemOk(detail, kind)) return;
 el.classList.add("event-draggable");
 // Month's pills are too small for buttons: drag there, and delete or duplicate from the pop-up
-if (!el.classList.contains("mc-pill")) this._addEditQuickButtons(el, { eventId, kind, detail });
+if (!el.classList.contains("mc-pill") && !el.classList.contains("mc-span-bar")) this._addEditQuickButtons(el, { eventId, kind, detail });
 if (el.classList.contains("tl-event") && !detail.allDay && kind === "event" && !el.querySelector(".tl-resize")) {
 const h = document.createElement("span");
 h.className = "tl-resize";
 h.title = this._t("edit_mode.resize", "Drag to change how long it is");
 el.appendChild(h);
 }
+const isBar = el.classList.contains("span-bar");
+// an all-day event, or a bar over several days: the handle on its right edge changes its last day
+if (kind === "event" && (isBar || detail.allDay) && !el.classList.contains("mc-pill") && !el.classList.contains("tl-event") && !el.querySelector(".span-resize")) {
+const h = document.createElement("span");
+h.className = "span-resize";
+h.title = this._t("edit_mode.resize_days", "Drag to change the last day");
+el.appendChild(h);
+el.classList.add("has-span-resize");
+}
 wire(el, (e) => {
 if (e.target.closest && e.target.closest(".eq-btns")) return;
 if (e.target.closest && e.target.closest(".tl-resize")) return this._startEventResize(e, el, eventId);
+if (e.target.closest && e.target.closest(".span-resize")) return this._startSpanDrag(e, el, eventId, "resize");
+if (isBar) return this._startSpanDrag(e, el, eventId, "move");
 this._startEventDrag(e, el, eventId);
 });
 });
@@ -31714,6 +33083,100 @@ if (toDateKey) this._dragMoveEvent(eventId, toDateKey, timed ? minutes : 0);
 window.addEventListener("pointermove", onMove);
 window.addEventListener("pointerup", onUp);
 window.addEventListener("pointercancel", onUp);
+}
+// The day column under a point, found by its box rather than elementFromPoint, so it also works under Week's bars
+_dayColAtPoint(x, y) {
+const cols = this._root ? this._root.querySelectorAll(".grid .day-col, .grid .month-cell[data-date]") : [];
+for (const col of cols) {
+const r = col.getBoundingClientRect();
+if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return col;
+}
+return null;
+}
+_colDateKey(col) {
+if (!col) return null;
+const header = col.querySelector(".day-header");
+return col.dataset.date || (header && header.dataset.date) || null;
+}
+// Edit mode on a bar over several days or an all-day event: "move" shifts the whole event by as many days as it was
+// dragged (grabbing its third day and dropping on the next day moves it by one), "resize" (the handle on the right edge)
+// makes the day it is dropped on the event's last day.
+_startSpanDrag(e, el, eventId, mode) {
+if (e.button !== undefined && e.button !== 0) return;
+const detail = this._eventDetails && this._eventDetails[eventId];
+if (!detail) return;
+e.preventDefault();
+e.stopPropagation();
+const grabKey = this._colDateKey(this._dayColAtPoint(e.clientX, e.clientY)) || this._dateKey(detail.start);
+const sx = e.clientX;
+const sy = e.clientY;
+let moved = false;
+let currentCol = null;
+let targetKey = null;
+const busyClass = mode === "resize" ? "resizing" : "dragging-source";
+el.classList.add(busyClass);
+const onMove = (ev) => {
+if (Math.abs(ev.clientX - sx) > 4 || Math.abs(ev.clientY - sy) > 4) moved = true;
+const col = this._dayColAtPoint(ev.clientX, ev.clientY);
+if (col !== currentCol) {
+if (currentCol) currentCol.classList.remove("drop-target");
+currentCol = col;
+if (currentCol) currentCol.classList.add("drop-target");
+}
+targetKey = this._colDateKey(col);
+};
+const onUp = () => {
+window.removeEventListener("pointermove", onMove);
+window.removeEventListener("pointerup", onUp);
+window.removeEventListener("pointercancel", onUp);
+el.classList.remove(busyClass);
+if (currentCol) currentCol.classList.remove("drop-target");
+if (!moved || !targetKey) return;
+if (mode === "resize") {
+this._resizeEventDays(eventId, targetKey);
+return;
+}
+const delta = Math.round((new Date(`${targetKey}T00:00:00`) - new Date(`${grabKey}T00:00:00`)) / 86400000);
+if (!delta) return;
+const newStart = new Date(detail.start);
+newStart.setHours(0, 0, 0, 0);
+newStart.setDate(newStart.getDate() + delta);
+this._dragMoveEvent(eventId, this._dateKey(newStart), 0);
+};
+window.addEventListener("pointermove", onMove);
+window.addEventListener("pointerup", onUp);
+window.addEventListener("pointercancel", onUp);
+}
+// Makes lastDayKey the event's last day, keeping its start (and, for a timed event, its end time of day)
+async _resizeEventDays(eventId, lastDayKey) {
+const detail = this._eventDetails && this._eventDetails[eventId];
+if (!detail || !detail.uid || this._editItemKind(detail) !== "event") return;
+const two = (n) => String(n).padStart(2, "0");
+const hms = (x) => `${two(x.getHours())}:${two(x.getMinutes())}:${two(x.getSeconds())}`;
+const startKey = this._dateKey(detail.start);
+if (lastDayKey < startKey) lastDayKey = startKey;
+const eventFields = { summary: detail.rawSummary || detail.summary };
+const loc = typeof detail.rawLocation === "string" ? detail.rawLocation : detail.location;
+if (loc) eventFields.location = loc;
+if (typeof detail.rawDescription === "string" && detail.rawDescription) eventFields.description = detail.rawDescription;
+if (detail.allDay) {
+const end = new Date(`${lastDayKey}T00:00:00`);
+end.setDate(end.getDate() + 1);
+if (end.getTime() === new Date(detail.end).getTime()) return;
+eventFields.start_date = startKey;
+eventFields.end_date = this._dateKey(end);
+} else {
+const end = new Date(`${lastDayKey}T${hms(detail.end)}`);
+if (end <= detail.start || end.getTime() === new Date(detail.end).getTime()) return;
+eventFields.start_date_time = `${startKey}T${hms(detail.start)}`;
+eventFields.end_date_time = `${lastDayKey}T${hms(detail.end)}`;
+}
+try {
+await this._hass.connection.sendMessagePromise({ type: "family_hub/calendar/update_event", entity_id: detail.calendarEntity, uid: detail.uid, event: eventFields });
+await this._fetchEvents();
+} catch (e) {
+this._showToast((e && e.message) || this._t("event_info.edit_failed", "Couldn't move this event - try again."), true);
+}
 }
 // the handle along a timeline event's bottom edge: drag it to change when it ends (15-minute steps, at least 15 minutes)
 _startEventResize(e, el, eventId) {

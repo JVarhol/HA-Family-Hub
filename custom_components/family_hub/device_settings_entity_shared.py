@@ -179,3 +179,155 @@ def safe_write_ha_state(entity: Any) -> None:
     write = getattr(entity, "async_write_ha_state", None)
     if hass is not None and callable(write):
         write()
+
+
+# --- 2026.12.3 (#56): forgetting devices ----------------------------------------------------------------------------
+# Each browser that opens a Family Hub card reports in with its own device id and gets about a dozen settings entities.
+# A browser that loses its storage (private browsing, cleared site data) comes back as a new device, so old ones piled
+# up with no way to remove them. Now a device can be forgotten (Settings > Devices, or Delete on the device's page in
+# Home Assistant), and devices (and dashboard placements) not seen for FORGET_AFTER_DAYS are forgotten on their own.
+FORGET_AFTER_DAYS = 30
+
+_DEVICE_ENTITY_MAPS = (
+    "device_settings_select_entities", "device_settings_select_instance_entities",
+    "device_settings_number_entities", "device_settings_number_instance_entities",
+    "device_settings_text_entities", "device_settings_text_instance_entities",
+    "device_settings_sync_entities", "device_settings_sync_instance_entities",
+    "device_settings_screensaver_switch_entities", "device_settings_privacy_participates_switch_entities",
+)
+_INSTANCE_ENTITY_MAPS = (
+    "device_settings_select_instance_entities", "device_settings_number_instance_entities",
+    "device_settings_text_instance_entities", "device_settings_sync_instance_entities",
+)
+
+
+def device_id_from_identifiers(identifiers: Any) -> Optional[str]:
+    """The Family Hub device id a Home Assistant device stands for, or None (the Family Hub hub device itself, say)."""
+    for ident in identifiers or ():
+        try:
+            domain, value = ident[0], ident[1]
+        except (TypeError, IndexError):
+            continue
+        if domain == DOMAIN and isinstance(value, str) and value.startswith("dev-"):
+            return value
+    return None
+
+
+def _remove_from_registries(hass: HomeAssistant, device_ids: list[str], instance_ids: Optional[dict[str, list[str]]] = None) -> None:
+    if device_ids:
+        try:
+            from homeassistant.helpers import device_registry as dr
+            dev_reg = dr.async_get(hass)
+            for device_id in device_ids:
+                device = dev_reg.async_get_device(identifiers={(DOMAIN, device_id)})
+                if device is not None:
+                    # removing the device removes its entities with it
+                    dev_reg.async_remove_device(device.id)
+        except Exception:  # noqa: BLE001 - best effort, the records are already gone
+            pass
+    if instance_ids:
+        try:
+            from homeassistant.helpers import entity_registry as er
+            ent_reg = er.async_get(hass)
+            prefixes = []
+            for device_id, ids in instance_ids.items():
+                for instance_id in ids:
+                    prefixes.append(f"family_hub_device_setting_{device_id}_{instance_id}_")
+                    prefixes.append(f"family_hub_device_sync_{device_id}_{instance_id}")
+            for entry in list(ent_reg.entities.values()):
+                if entry.platform == DOMAIN and any(str(entry.unique_id).startswith(p) for p in prefixes):
+                    ent_reg.async_remove(entry.entity_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def async_forget_devices(hass: HomeAssistant, entry_data: dict[str, Any], device_ids: list[str], *, from_registry: bool = True) -> list[str]:
+    """Forgets these devices: their saved settings, their entities and their Home Assistant device. Returns the ids forgotten."""
+    blob = entry_data.get("device_settings") or {}
+    devices = blob.get("devices")
+    if not isinstance(devices, dict):
+        return []
+    gone = [d for d in dict.fromkeys(device_ids) if d in devices]
+    for device_id in gone:
+        devices.pop(device_id, None)
+        for key in _DEVICE_ENTITY_MAPS:
+            mapping = entry_data.get(key)
+            if isinstance(mapping, dict):
+                mapping.pop(device_id, None)
+    if gone:
+        store = entry_data.get("device_settings_store")
+        if store is not None:
+            await store.async_save(blob)
+        if from_registry:
+            _remove_from_registries(hass, gone)
+    return gone
+
+
+def _older_than(stamp: Any, cutoff: Any) -> bool:
+    from homeassistant.util import dt as dt_util
+    if not stamp:
+        return True
+    parsed = dt_util.parse_datetime(str(stamp)) if hasattr(dt_util, "parse_datetime") else None
+    if parsed is None:
+        return False
+    return parsed < cutoff
+
+
+async def async_forget_stale(hass: HomeAssistant, entry_data: dict[str, Any], *, days: int = FORGET_AFTER_DAYS, keep: Optional[list[str]] = None) -> dict[str, Any]:
+    """Forgets devices, and dashboard placements of a device, not seen for `days` days."""
+    from datetime import timedelta
+    from homeassistant.util import dt as dt_util
+    blob = entry_data.get("device_settings") or {}
+    devices = blob.get("devices")
+    if not isinstance(devices, dict) or days <= 0:
+        return {"devices": [], "instances": {}}
+    cutoff = dt_util.utcnow() - timedelta(days=days)
+    keep_set = set(keep or [])
+    stale = [d for d, rec in devices.items() if d not in keep_set and isinstance(rec, dict) and _older_than(rec.get("last_seen"), cutoff)]
+    forgotten = await async_forget_devices(hass, entry_data, stale)
+    old_instances: dict[str, list[str]] = {}
+    for device_id, rec in devices.items():
+        instances = rec.get("instances") if isinstance(rec, dict) else None
+        if not isinstance(instances, dict):
+            continue
+        ids = [i for i, irec in instances.items() if isinstance(irec, dict) and _older_than(irec.get("last_seen"), cutoff)]
+        if not ids:
+            continue
+        for instance_id in ids:
+            instances.pop(instance_id, None)
+            for key in _INSTANCE_ENTITY_MAPS:
+                mapping = entry_data.get(key)
+                per_device = mapping.get(device_id) if isinstance(mapping, dict) else None
+                if isinstance(per_device, dict):
+                    per_device.pop(instance_id, None)
+        old_instances[device_id] = ids
+    if old_instances:
+        store = entry_data.get("device_settings_store")
+        if store is not None:
+            await store.async_save(blob)
+        _remove_from_registries(hass, [], old_instances)
+    return {"devices": forgotten, "instances": old_instances}
+
+
+def device_for_login(devices: dict[str, Any], refresh_token_id: Optional[str]) -> Optional[str]:
+    """2026.12.3 (#56): the device last seen with this Home Assistant login (a refresh token belongs to one browser), if any."""
+    if not refresh_token_id or not isinstance(devices, dict):
+        return None
+    best, best_seen = None, ""
+    for device_id, record in devices.items():
+        if isinstance(record, dict) and record.get("refresh_token_id") == refresh_token_id:
+            seen = str(record.get("last_seen") or "")
+            if best is None or seen > best_seen:
+                best, best_seen = device_id, seen
+    return best
+
+
+def instance_for_path(device_record: dict[str, Any], path: str) -> Optional[str]:
+    """2026.12.3 (#56): the placement this device already has on the same dashboard page, if any."""
+    instances = device_record.get("instances") if isinstance(device_record, dict) else None
+    if not path or not isinstance(instances, dict):
+        return None
+    for instance_id, record in instances.items():
+        if isinstance(record, dict) and record.get("path") == path:
+            return instance_id
+    return None

@@ -328,6 +328,13 @@ isn't offered).
 
 ## Adding and editing events
 
+- **Multi-day events as one bar** (2026.12.4): in Week and Month, an all-day event over two or more days, or a timed
+  event of 24 hours or more, is drawn as one bar across its days instead of a separate pill on each day. A bar that
+  carries on into the next week has a square end. Tap it to open the event. In **Edit** mode, drag a bar to move the
+  event, or drag the handle at its end to change the last day. Editing an event has a start and an end (date, and time
+  for a timed event) and a **Timed / All day** switch, so a multi-day event keeps its length when you change its title.
+- **Dictate an event** (2026.12.4): the **🎤** next to the title fills the form from one spoken line. See
+  [Quick Add](/docs/features/quick-add#say-it-instead-of-typing-2026124).
 - **Add-event button**: a floating **+** button with two tabs, **Calendar
   Event** (calendar, title, all-day or timed, date, optional end date for
   multi-day events, repeat, location, notes, optional reminder lead time)

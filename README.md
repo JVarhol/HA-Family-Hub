@@ -131,6 +131,8 @@ Ten built-in themes, plus every theme you have installed in Home Assistant. Each
 - Add, edit, duplicate and delete events, including repeating events, on calendars that support it.
 - Event reminders, checklists, countdowns, multi-person events, weather on each day, and an option to grey out past events.
 - Edit mode: drag events, reminders, chores and meals to another day, drag an event to a new time or length, duplicate and delete in place, and copy last week's meals. Move an event to another calendar.
+- Trips, visits and other events over several days are one bar across their days in Week and Month. Drag the end of the bar to change the last day.
+- Say it instead of typing it: a 🎤 in Quick Add and Add event turns "Dentist Tuesday at 3 for Emma" into a filled-in event, using Home Assistant's own speech-to-text.
 - Holiday, Birthday and Special days calendars as banners (with ages and years), your own holidays, breaks and vacations, and No school / No work days for everyone or just some people.
 - Holiday Backgrounds: your own photos (up to 5, a different one each day) and a theme for a holiday's day, week or whole month.
 - Tap an event's location for directions in Apple Maps, Google Maps or Waze, and tap links in an event's description.
@@ -139,6 +141,7 @@ Ten built-in themes, plus every theme you have installed in Home Assistant. Each
 
 **Meals and recipes**
 - One to three meal blocks a day, recurring meals, whole-week templates, and suggestions from dishes you've made before.
+- Leftovers on other days, even in a different meal: Monday's dinner can be Tuesday's lunch.
 - A Meals card for a kitchen screen: the calendar's Meals view on its own, with the same editor, drag and drop and + button.
 - Wish lists that pull in GoWish and Amazon lists, each folded into its own section, with claiming so gifts stay a surprise.
 
@@ -146,10 +149,12 @@ Ten built-in themes, plus every theme you have installed in Home Assistant. Each
 - Any Home Assistant to-do list (Local To-do, Bring!, OurGroceries and more), marked as Shopping, Wish list, Event or Other, with a search box to find them.
 - Shopping lists get − and + for how many, saved lists you buy again and again (shop from one together, with ticks shared live), Clear ticked and Clear list.
 - Descriptions under items, Grocy notes, and Woolworths prices in Australia.
-- A searchable Recipe Box with ratings, and optional [Grocy](https://grocy.info) integration: a recipe viewer with servings scaling, recipe import from a link or pasted text, shopping lists and pantry tracking.
+- A searchable Recipe Box with ratings (search by ingredient too), and optional [Grocy](https://grocy.info) integration: a recipe viewer with servings scaling, recipe import from a link or pasted text, shopping lists and pantry tracking.
+- [Mealie](https://mealie.io) (Beta, off until you turn it on): your Mealie recipes in the Recipe Box, ingredients onto a Mealie shopping list, recipe import straight into Mealie, and the meal plan synced both ways.
 
 **Chores, rewards, goals and routines**
 - Assigned, rotating or first-come chores that earn stars, a rewards catalog to spend them on, goals, and morning/afternoon/night routines.
+- Nothing slips away unapproved: a chore or routine step nobody checked on the day waits for a grown-up (or approves itself, if you'd rather).
 - Daily chores: each person is dealt a few chores a day (a number, or a number of minutes) from their own bin and the shared Chore Bin, with gentle nudges that change every time so they don't get tuned out.
 - Rewards that only some people can get, rewards saved for later, kids asking for new rewards or for stars, and grown-ups claiming a reward for a child.
 - Medicines for anyone: each dose in their routine to tick off, reminders, a notification when one is missed, and refill counts.

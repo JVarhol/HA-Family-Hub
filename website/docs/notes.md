@@ -15,3 +15,7 @@ sidebar_position: 6
 - HA silently skips (rather than errors on) a service call targeting a
   `todo`/`calendar` entity that doesn't exist — the card checks entities
   exist up front and surfaces a visible error instead of failing silently.
+- Family Hub doesn't do budgeting or money tracking, on purpose. There are
+  many good budgeting apps already; use the one you like. In Australia a
+  shopping list can show Woolworths prices and an estimated total for the
+  trip, but Family Hub doesn't keep track of what you spend.

@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -63,6 +64,9 @@ from . import routine_engine
 from . import store as chores_store
 from . import chores_websocket_api as chores_ws_api
 from . import device_settings_websocket_api as device_settings_ws_api
+from . import device_settings_entity_shared as device_settings_shared
+from . import approvals
+from . import mealie_ws
 from . import quick_add_ha
 
 from .const import (
@@ -77,6 +81,7 @@ from .const import (
     CONF_GROCY_EXPIRING_ENABLED,
     CONF_GROCY_LOW_STOCK_ENABLED,
     CONF_GROCY_URL,
+    CONF_GROCY_VERIFY_SSL,
     CONF_INITIAL_GOALS_IN_CHORES,
     CONF_INITIAL_CALENDARS,
     CONF_INITIAL_GOALS_IN_REWARDS,
@@ -135,7 +140,6 @@ from .const import (
     CHORE_BIN_SENTINEL,
     CHORE_KEY_REMINDER_MINUTES,
     CHORE_KEY_REMINDERS_FIRED,
-    CHORE_STATUS_APPROVED,
     CHORE_STATUS_OPEN,
     CHORES_CARD_JS_URL,
     MY_CHORES_CARD_JS_URL,
@@ -1516,6 +1520,42 @@ async def _manual_backup_settings_history(hass: HomeAssistant, entry_data: dict[
     history["snapshots"] = snapshots
     await history_store.async_save(history)
     return candidate
+
+
+_DEVICE_ID_RE = re.compile(r"^dev-[a-z0-9]{6,40}$")
+
+
+class FamilyHubDeviceIdView(HomeAssistantView):
+    """2026.12.3 (#56): a browser's Family Hub device id, kept in a cookie Home Assistant itself sets.
+
+    Safari, and the iPhone/iPad/Mac apps built on it, wipe what a page saves for itself (local storage, and cookies made
+    by the page's own script) after about a week without a visit - so a screen came back as a new device with a new set
+    of settings entities. A cookie sent by the server isn't wiped that way. The card asks here first: an id in the cookie
+    wins (unless prefer=1, when Home Assistant has just matched this browser to a device it already knew by its login);
+    otherwise the id the card already has (?id=) is kept in the cookie, or a new one is made. The id is anonymous
+    and says nothing about who is signed in, so this needs no sign-in (the card can ask before it has a connection)."""
+
+    url = "/api/family_hub/device_id"
+    name = "api:family_hub:device_id"
+    requires_auth = False
+
+    async def get(self, request: "web.Request") -> "web.Response":
+        cookie = request.cookies.get("fh_device_id") or ""
+        asked = request.query.get("id") or ""
+        prefer = request.query.get("prefer") == "1"
+        if _DEVICE_ID_RE.match(cookie) and not (prefer and _DEVICE_ID_RE.match(asked)):
+            device_id = cookie
+        elif _DEVICE_ID_RE.match(asked):
+            device_id = asked
+        else:
+            device_id = "dev-" + secrets.token_hex(6)
+        resp = web.json_response({"device_id": device_id})
+        resp.set_cookie(
+            "fh_device_id", device_id, max_age=10 * 365 * 24 * 3600, path="/api/family_hub/",
+            httponly=True, samesite="Lax", secure=request.secure,
+        )
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
 
 class FamilyHubSettingsHistoryExportView(HomeAssistantView):
@@ -3774,6 +3814,16 @@ async def _ws_set_recipes(
                 continue
             recipes.append(r)
             sent_ids.add(gid)
+        # 2026.12.4: the same for a Mealie recipe the Mealie (Beta) sync just added
+        sent_slugs = {r.get("mealieSlug") for r in recipes if isinstance(r, dict) and r.get("mealieSlug")}
+        for r in stored.get("recipes", []) or []:
+            if not isinstance(r, dict) or not r.get("mealieSlug") or r.get("mealieSlug") in sent_slugs:
+                continue
+            synced = dt_util.parse_datetime(str(r.get("syncedAt") or ""))
+            if synced is None or synced < cutoff:
+                continue
+            recipes.append(r)
+            sent_slugs.add(r.get("mealieSlug"))
     except Exception:  # noqa: BLE001 - saving what was sent is still right
         pass
     await store.async_save({"recipes": recipes, "migrated": True})
@@ -3837,6 +3887,14 @@ async def _grocy_http_error(resp, path: str) -> RuntimeError:
     if detail:
         message += f": {detail}"
     return RuntimeError(message)
+
+
+def _grocy_session(hass: HomeAssistant, entry: Any):
+    """The web session for talking to Grocy. 2026.12.3 (#11): with Configure > Grocy's "Check Grocy's certificate" off, a
+    Grocy on HTTPS with its own self-signed certificate works too (every request failed before, so its lists never showed)."""
+    options = getattr(entry, "options", None) or {}
+    verify = options.get(CONF_GROCY_VERIFY_SSL, True) is not False
+    return async_get_clientsession(hass) if verify else async_get_clientsession(hass, verify_ssl=False)
 
 
 async def _grocy_api_get(session, url: str, api_key: str, path: str):
@@ -3992,7 +4050,7 @@ async def _ws_get_grocy_recipes(
         connection.send_result(msg["id"], {"configured": False, "recipes": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         async with session.get(
             f"{url}/api/objects/recipes",
@@ -4073,7 +4131,7 @@ async def _sync_grocy_recipes_to_recipe_box(hass: HomeAssistant, entry: ConfigEn
     # 2026.11.1.10: remembered so opening the Recipe Box can sync right away when it's been a while (see _ws_get_recipes)
     entry_data["grocy_recipe_sync_at"] = dt_util.utcnow()
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         async with session.get(
             f"{url}/api/objects/recipes",
@@ -4405,7 +4463,7 @@ async def _ws_get_grocy_recipe_detail(
         connection.send_result(msg["id"], {"configured": False, "recipe": None})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     detail, error = await _fetch_one_grocy_recipe_detail(
         session, url, api_key, msg["recipe_id"], _make_grocy_products_units_loader(session, url, api_key)
     )
@@ -4440,7 +4498,7 @@ async def _ws_get_grocy_recipe_details(
         if rid not in recipe_ids:
             recipe_ids.append(rid)
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     # One shared, lazily-fetched-once loader for every recipe in this batch (see `_make_grocy_products_units_loader`'s own docstring)
     get_products_units = _make_grocy_products_units_loader(session, url, api_key)
     results = await asyncio.gather(
@@ -4461,6 +4519,44 @@ async def _ws_get_grocy_recipe_details(
     connection.send_result(msg["id"], {"configured": True, "recipes": recipes, "errors": errors})
 
 
+@websocket_api.websocket_command({vol.Required("type"): "family_hub/get_grocy_recipe_ingredient_index"})
+@websocket_api.async_response
+async def _ws_get_grocy_recipe_ingredient_index(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    """2026.12.4 (#61): {recipe id: [ingredient words]} for every Grocy recipe, so the Recipe Box (and Pick a Recipe) can
+    search by ingredient - "capsicum" finds every recipe that uses it. Three Grocy calls for the whole box: the
+    recipes' ingredient rows, the products they point at, and Family Hub's own unlinked ingredient lines."""
+    entry = _get_family_hub_entry(hass)
+    url = (entry.options.get(CONF_GROCY_URL) if entry else "") or ""
+    api_key = (entry.options.get(CONF_GROCY_API_KEY) if entry else "") or ""
+    if not url or not api_key:
+        connection.send_result(msg["id"], {"configured": False, "recipes": {}})
+        return
+    session = _grocy_session(hass, entry)
+    try:
+        positions = await _grocy_api_get(session, url, api_key, "/api/objects/recipes_pos")
+        products = await _grocy_api_get(session, url, api_key, "/api/objects/products")
+    except Exception as err:  # noqa: BLE001
+        connection.send_result(msg["id"], {"configured": True, "recipes": {}, "error": str(err)})
+        return
+    names = {p.get("id"): str(p.get("name") or "").strip() for p in (products if isinstance(products, list) else []) if isinstance(p, dict)}
+    index: dict[str, list[str]] = {}
+    for pos in positions if isinstance(positions, list) else []:
+        if not isinstance(pos, dict) or pos.get("recipe_id") is None:
+            continue
+        words = [names.get(pos.get("product_id")) or "", str(pos.get("note") or "").strip(), str(pos.get("ingredient_group") or "").strip()]
+        bucket = index.setdefault(str(pos["recipe_id"]), [])
+        bucket.extend(w for w in words if w and w not in bucket)
+    for rid, lines in (await _plain_ingredients_all(_plain_entry_data(hass))).items():
+        bucket = index.setdefault(str(rid), [])
+        for line in lines or []:
+            item = _plain_item(line)
+            if item and item["text"] not in bucket:
+                bucket.append(item["text"])
+    connection.send_result(msg["id"], {"configured": True, "recipes": index})
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "family_hub/delete_grocy_recipe",
@@ -4479,7 +4575,7 @@ async def _ws_delete_grocy_recipe(
         connection.send_result(msg["id"], {"configured": False, "success": False})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     await _plain_ingredients_set(_plain_entry_data(hass), msg["recipe_id"], None)
     try:
         await _grocy_api_delete(session, url, api_key, f"/api/objects/recipes/{msg['recipe_id']}")
@@ -4560,7 +4656,7 @@ async def _ws_push_grocery_list(
         set() if entry_data is None else await _load_grocery_pushed_week(entry_data, week_start)
     )
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     results = []
     newly_pushed = []
     # Sequential on purpose - see the docstring above for why.
@@ -4648,7 +4744,7 @@ async def _ws_consume_grocy_recipe(
 
     recipe_id = msg["recipe_id"]
     servings = msg.get("servings")
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         if servings:
             await _grocy_api_put(
@@ -4694,7 +4790,7 @@ async def _ws_get_grocy_shopping_list(
         return
 
     list_id = msg.get("list_id", 1)
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         rows = await _grocy_api_get(
             session, url, api_key, f"/api/objects/shopping_list?query[]=shopping_list_id={list_id}"
@@ -4820,7 +4916,7 @@ async def _ws_add_grocy_shopping_list_item(
     amount = msg["amount"] or 1
     list_id = msg.get("list_id", 1)
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         products = await _grocy_api_get(session, url, api_key, "/api/objects/products")
         matched_id = None
@@ -4870,7 +4966,7 @@ async def _ws_remove_grocy_shopping_list_item(
         connection.send_result(msg["id"], {"configured": False, "success": False})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_delete(session, url, api_key, f"/api/objects/shopping_list/{msg['item_id']}")
     except Exception as err:  # noqa: BLE001
@@ -4902,7 +4998,7 @@ async def _ws_toggle_grocy_shopping_list_item(
         connection.send_result(msg["id"], {"configured": False, "success": False})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_put(
             session,
@@ -4949,7 +5045,7 @@ async def _ws_update_grocy_shopping_list_item(
         connection.send_result(msg["id"], {"configured": True, "success": True})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_put(session, url, api_key, f"/api/objects/shopping_list/{msg['item_id']}", body)
     except Exception as err:  # noqa: BLE001
@@ -4975,7 +5071,7 @@ async def _ws_get_grocy_shopping_lists(
         connection.send_result(msg["id"], {"configured": False, "lists": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         rows = await _grocy_api_get(session, url, api_key, "/api/objects/shopping_lists")
     except Exception as err:  # noqa: BLE001
@@ -5018,7 +5114,7 @@ async def _ws_create_grocy_shopping_list(
         connection.send_result(msg["id"], {"configured": True, "success": False, "error": "Give the list a name first"})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         result = await _grocy_api_post(session, url, api_key, "/api/objects/shopping_lists", {"name": name})
     except Exception as err:  # noqa: BLE001
@@ -5055,7 +5151,7 @@ async def _ws_move_grocy_shopping_list_item(
         connection.send_result(msg["id"], {"configured": False, "success": False})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_put(
             session,
@@ -5085,7 +5181,7 @@ async def _ws_get_grocy_locations(
         connection.send_result(msg["id"], {"configured": False, "locations": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         rows = await _grocy_api_get(session, url, api_key, "/api/objects/locations")
     except Exception as err:  # noqa: BLE001
@@ -5124,7 +5220,7 @@ async def _ws_create_grocy_location(
         connection.send_result(msg["id"], {"configured": True, "success": False, "error": "Give the location a name first"})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         result = await _grocy_api_post(session, url, api_key, "/api/objects/locations", {"name": name})
     except Exception as err:  # noqa: BLE001
@@ -5171,7 +5267,7 @@ async def _ws_create_grocy_quantity_unit(
     if name_plural:
         body["name_plural"] = name_plural
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         result = await _grocy_api_post(session, url, api_key, "/api/objects/quantity_units", body)
     except Exception as err:  # noqa: BLE001
@@ -5260,7 +5356,7 @@ async def _ws_put_away_grocy_shopping_list_item(
     if msg.get("price") is not None:
         body["price"] = msg["price"]
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_post(session, url, api_key, f"/api/stock/products/{msg['product_id']}/add", body)
         if msg.get("unlink_by_row_id"):
@@ -5324,7 +5420,7 @@ async def _ws_match_grocy_product(
         connection.send_result(msg["id"], {"configured": False, "matches": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         products = await _grocy_api_get(session, url, api_key, "/api/objects/products")
     except Exception as err:  # noqa: BLE001
@@ -5394,7 +5490,7 @@ async def _ws_get_grocy_expiring_soon(
         connection.send_result(msg["id"], {"configured": True, "enabled": False, "items": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         items = await _fetch_grocy_expiring_stock(session, url, api_key, days=30)
     except Exception as err:  # noqa: BLE001
@@ -5514,7 +5610,7 @@ async def _ws_get_grocy_low_stock(
         connection.send_result(msg["id"], {"configured": True, "enabled": False, "items": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         items = await _fetch_grocy_low_stock(session, url, api_key)
     except Exception as err:  # noqa: BLE001
@@ -5575,7 +5671,7 @@ async def _ws_add_missing_grocy_products_to_shopping_list(
         connection.send_result(msg["id"], {"configured": False, "success": False})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_post(
             session,
@@ -6862,7 +6958,7 @@ async def _maybe_sync_standard_unit_conversions(
     state = await store.async_load() or {}
     if state.get("generation") == GROCY_CONVERSIONS_SYNC_GENERATION:
         return
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     summary = await _sync_standard_unit_conversions(session, url, api_key)
     if summary["errors"]:
         _LOGGER.warning(
@@ -7210,7 +7306,7 @@ async def _ws_match_recipe_ingredients(
         )
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         products = await _grocy_api_get(session, url, api_key, "/api/objects/products")
         units = await _grocy_api_get(session, url, api_key, "/api/objects/quantity_units")
@@ -7450,7 +7546,7 @@ async def _ws_create_grocy_product(
         )
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         created = await _grocy_api_post(
             session,
@@ -7537,7 +7633,7 @@ async def _ws_get_grocy_categories(
         connection.send_result(msg["id"], {"configured": False, "categories": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         rows = await _grocy_api_get(session, url, api_key, "/api/objects/product_groups")
     except Exception as err:  # noqa: BLE001
@@ -7579,7 +7675,7 @@ async def _ws_create_grocy_category(
         connection.send_result(msg["id"], {"configured": True, "success": False, "error": "Give the category a name first"})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         result = await _grocy_api_post(session, url, api_key, "/api/objects/product_groups", {"name": name})
     except Exception as err:  # noqa: BLE001
@@ -7621,7 +7717,7 @@ async def _ws_get_grocy_product_details(
         connection.send_result(msg["id"], {"configured": False, "product": None})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         product = await _grocy_api_get(session, url, api_key, f"/api/objects/products/{msg['product_id']}")
     except Exception as err:  # noqa: BLE001
@@ -7706,7 +7802,7 @@ async def _ws_update_grocy_product(
         "description": msg["description"],
     }
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_put(session, url, api_key, f"/api/objects/products/{msg['product_id']}", body)
     except Exception as err:  # noqa: BLE001
@@ -7740,7 +7836,7 @@ async def _ws_delete_grocy_product(
         connection.send_result(msg["id"], {"configured": False, "success": False})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_delete(session, url, api_key, f"/api/objects/products/{msg['product_id']}")
     except Exception as err:  # noqa: BLE001
@@ -7829,7 +7925,7 @@ async def _ws_get_pantry_stock(
         connection.send_result(msg["id"], {"configured": False, "stock": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         items = await _fetch_pantry_stock(session, url, api_key)
     except Exception as err:  # noqa: BLE001
@@ -7859,7 +7955,7 @@ async def _ws_get_grocy_stock_entries(
         connection.send_result(msg["id"], {"configured": False, "entries": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         rows = await _grocy_api_get(session, url, api_key, f"/api/stock/products/{msg['product_id']}/entries")
     except Exception as err:  # noqa: BLE001
@@ -7907,7 +8003,7 @@ async def _ws_get_pantry_picker_data(
         connection.send_result(msg["id"], {"configured": False, "products": [], "units": []})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         products = await _grocy_api_get(session, url, api_key, "/api/objects/products")
         units = await _grocy_api_get(session, url, api_key, "/api/objects/quantity_units")
@@ -7972,7 +8068,7 @@ async def _ws_pantry_add_stock(
     if best_before_date:
         body["best_before_date"] = best_before_date
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_post(session, url, api_key, f"/api/stock/products/{msg['product_id']}/add", body)
     except Exception as err:  # noqa: BLE001
@@ -8007,7 +8103,7 @@ async def _ws_pantry_consume_stock(
         connection.send_result(msg["id"], {"configured": True, "success": False, "error": "Amount must be greater than 0."})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_post(
             session,
@@ -8063,7 +8159,7 @@ async def _ws_update_grocy_stock_entry(
     if msg.get("location_id") is not None:
         body["location_id"] = msg["location_id"]
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         await _grocy_api_put(session, url, api_key, f"/api/stock/entry/{msg['entry_id']}", body)
     except Exception as err:  # noqa: BLE001
@@ -8227,7 +8323,7 @@ async def _ws_create_grocy_recipe(
         connection.send_result(msg["id"], {"configured": False})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     try:
         units = await _grocy_api_get(session, url, api_key, "/api/objects/quantity_units")
     except Exception as err:  # noqa: BLE001
@@ -8409,7 +8505,7 @@ async def _ws_update_grocy_recipe(
         connection.send_result(msg["id"], {"configured": False})
         return
 
-    session = async_get_clientsession(hass)
+    session = _grocy_session(hass, entry)
     recipe_id = msg["recipe_id"]
 
     try:
@@ -9993,7 +10089,7 @@ async def _build_daily_digest_sections(
         grocy_api_key = options.get(CONF_GROCY_API_KEY) or ""
         if grocy_url and grocy_api_key:
             try:
-                session = async_get_clientsession(hass)
+                session = _grocy_session(hass, entry)
                 expiring = await _fetch_grocy_expiring_stock(session, grocy_url, grocy_api_key, days=30)
                 count_7 = sum(1 for it in expiring if it["days_until"] <= 7)
                 count_30 = len(expiring)
@@ -10019,7 +10115,7 @@ async def _build_daily_digest_sections(
         grocy_api_key = options.get(CONF_GROCY_API_KEY) or ""
         if grocy_url and grocy_api_key:
             try:
-                session = async_get_clientsession(hass)
+                session = _grocy_session(hass, entry)
                 low_stock = await _fetch_grocy_low_stock(session, grocy_url, grocy_api_key)
                 if low_stock:
                     count = len(low_stock)
@@ -10555,7 +10651,7 @@ async def _async_handle_chore_sensor_trigger(
             chore.get("auto_complete_trigger"), entity_id, old_state, new_state
         ):
             try:
-                completed = chore_engine.complete_chore(
+                chore_engine.complete_chore(
                     chores, entry_data["rewards"], hass, chore_id, chore.get("assigned_to"),
                     permissions=entry_data.get("permissions"),
                 )
@@ -10728,7 +10824,7 @@ async def _async_register_chore_services(hass: HomeAssistant) -> None:
         await chores_ws_api.async_update_chore_schedule(hass, entry_data)
         chore = entry_data["chores"].get(call.data.get("chore_id"))
         try:
-            completed = chore_engine.complete_chore(
+            chore_engine.complete_chore(
                 entry_data["chores"], entry_data["rewards"], hass, call.data["chore_id"],
                 chore.get("assigned_to") if chore else None,
                 permissions=entry_data.get("permissions"),
@@ -11153,6 +11249,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     websocket_api.async_register_command(hass, _ws_get_grocy_recipes)
     websocket_api.async_register_command(hass, _ws_get_grocy_recipe_detail)
     websocket_api.async_register_command(hass, _ws_get_grocy_recipe_details)
+    websocket_api.async_register_command(hass, _ws_get_grocy_recipe_ingredient_index)
     websocket_api.async_register_command(hass, _ws_delete_grocy_recipe)
     websocket_api.async_register_command(hass, _ws_get_grocery_list_status)
     websocket_api.async_register_command(hass, _ws_push_grocery_list)
@@ -11263,6 +11360,8 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     chores_ws_api.async_register_all(hass)
     # Device Settings admin dashboard - same batch-registration idiom as chores_ws_api just above, see device_settings_websocket_api.
     device_settings_ws_api.async_register_all(hass)
+    # 2026.12.4: Mealie (Beta) - every command answers {"enabled": False} until it's switched on (see mealie.py)
+    mealie_ws.async_register_all(hass)
 
     return True
 
@@ -11403,6 +11502,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     themes = await _load_themes(hass)
     _register_ha_themes(hass, themes)
 
+    # 2026.12.4 (from matthai5's fork): frontend.reload_themes rebuilds
+    # hass.data["frontend_themes"] from the /config/themes YAML files only, so
+    # every Family Hub theme vanished until Family Hub reloaded or HA
+    # restarted. HA fires "themes_updated" afterwards - put ours back when any
+    # are missing. _register_ha_themes fires the same event again, but by then
+    # nothing is missing, so the second pass does nothing (no loop).
+    async def _on_themes_updated(_event) -> None:
+        # unload pops our entry before it removes our themes (which fires this
+        # event) - don't bring them back while tearing down
+        if entry.entry_id not in hass.data.get(DOMAIN, {}).get("entries", {}):
+            return
+        frontend_themes = hass.data.get("frontend_themes")
+        if frontend_themes is None:
+            return
+        try:
+            current = await _load_themes(hass)
+        except Exception:  # noqa: BLE001 - never break HA's own theme reload
+            _LOGGER.debug("Could not reload Family Hub themes after a theme reload", exc_info=True)
+            return
+        expected = {f"{HA_THEME_PREFIX}{t.get('name') or t.get('id')}" for t in current}
+        if expected - set(frontend_themes):
+            _register_ha_themes(hass, current)
+
+    entry.async_on_unload(hass.bus.async_listen("themes_updated", _on_themes_updated))
+
     reminders_store: Store = Store(
         hass, REMINDERS_STORAGE_VERSION, f"{REMINDERS_STORAGE_KEY_PREFIX}_{entry.entry_id}"
     )
@@ -11524,9 +11648,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Settings history - see const.py's SETTINGS_HISTORY_STORAGE_KEY_PREFIX docstring.
     settings_history_store_obj = chores_store.create_settings_history_store(hass, entry)
     # Catches the "Home Assistant was off/restarted overnight" case
-    if routine_engine.maybe_reset_daily(routines):
+    if routine_engine.maybe_reset_daily(
+        routines, rewards=rewards, keep_waiting=approvals.wait_enabled(await settings_store.async_load())
+    ):
         await routines_store_obj.async_save(routines)
         await chores_store.backup_routines(hass, routines)
+        await rewards_store_obj.async_save(rewards)
+        await chores_store.backup_rewards(hass, rewards)
 
     # Must run before _maybe_migrate_member_user_ids just below
     await _maybe_seed_settings_from_setup_wizard(hass, entry, settings_store)
@@ -11559,11 +11687,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 await event_checklists_store.async_save(event_checklists)
         await _maybe_send_daily_digest(hass, entry, digest_store, digest_state, settings_store)
         await _sync_grocy_recipes_to_recipe_box(hass, entry)
+        # 2026.12.4: Mealie (Beta) - recipes into the Recipe Box every 30 minutes, the meal plan every poll; never fails the poll
+        mealie_data = hass.data.get(DOMAIN, {}).get("entries", {}).get(entry.entry_id)
+        if mealie_data is not None and mealie_ws._client(hass) is not None:
+            try:
+                if time.monotonic() - mealie_data.get("mealie_recipes_synced", -1e9) > 1800:
+                    mealie_data["mealie_recipes_synced"] = time.monotonic()
+                    await mealie_ws.sync_recipes_to_recipe_box(hass)
+                await mealie_ws.sync_mealplan(hass)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Family Hub: Mealie sync failed: %s", err)
         poll_presence_data = hass.data.get(DOMAIN, {}).get("entries", {}).get(entry.entry_id)
         if poll_presence_data is not None:
             await _refresh_presence(hass, poll_presence_data, sweep=False)
             await _refresh_days_off(hass, poll_presence_data)
-        recurred = chore_engine.sweep_due_recurrences(chores, hass, rewards=rewards)
+        _approval_settings = await settings_store.async_load() or {}
+        recurred = chore_engine.sweep_due_recurrences(chores, hass, rewards=rewards, keep_waiting=approvals.wait_enabled(_approval_settings))
         # who's home: a chore whose person is away today goes to the next person who's home, the Chore Bin, or is skipped
         away_changed = chore_engine.sweep_away(chores, hass)
         penalized = chore_engine.sweep_overdue_chores(chores, rewards, hass)
@@ -11580,9 +11719,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if penalized or recurred:
             await rewards_store_obj.async_save(rewards)
             await chores_store.backup_rewards(hass, rewards)
-        if routine_engine.maybe_reset_daily(routines):
+        if routine_engine.maybe_reset_daily(routines, rewards=rewards, keep_waiting=approvals.wait_enabled(_approval_settings)):
             await routines_store_obj.async_save(routines)
             await chores_store.backup_routines(hass, routines)
+            await rewards_store_obj.async_save(rewards)
+            await chores_store.backup_rewards(hass, rewards)
 
     poll_minutes = entry.options.get(CONF_POLL_MINUTES, DEFAULT_POLL_MINUTES)
     cancel = async_track_time_interval(hass, _poll, timedelta(minutes=poll_minutes))
@@ -11748,6 +11889,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Registered once per Home Assistant run, not once per config entry - register_view adds a route to the shared aiohttp app
     if not hass.data[DOMAIN].get("_settings_history_export_view_registered"):
         hass.http.register_view(FamilyHubSettingsHistoryExportView())
+        hass.http.register_view(FamilyHubDeviceIdView())
         hass.data[DOMAIN]["_settings_history_export_view_registered"] = True
 
     # Root cause: v186 added the family_hub_routine_event bus event
@@ -11766,6 +11908,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN]["entries"][entry.entry_id]["cancel_chore_sensor_listener"] = cancel_chore_sensor_listener
     await _async_register_chore_services(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # 2026.12.3 (#56): devices (browsers) and dashboard placements not seen for 30 days are forgotten, with their
+    # settings entities - once a day, the first time a day after Home Assistant starts so every screen can check in.
+    _dc_entry_data = hass.data[DOMAIN]["entries"][entry.entry_id]
+
+    async def _device_cleanup(_now=None) -> None:
+        try:
+            result = await device_settings_shared.async_forget_stale(hass, _dc_entry_data)
+            if result["devices"] or result["instances"]:
+                _LOGGER.info("Family Hub: forgot %d device(s) and %d dashboard placement(s) not seen for %d days",
+                             len(result["devices"]), sum(len(v) for v in result["instances"].values()), device_settings_shared.FORGET_AFTER_DAYS)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Family Hub: device clean-up failed")
+
+    _dc_entry_data["cancel_device_cleanup"] = async_track_time_interval(hass, _device_cleanup, timedelta(days=1))
 
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
@@ -11809,6 +11966,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 PLATFORMS = ["todo", "sensor", "button", "select", "number", "text", "switch", "binary_sensor"]
 
 
+async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEntry, device_entry: dr.DeviceEntry) -> bool:
+    """2026.12.3 (#56): Delete on a Family Hub screen's device page forgets that screen. The Family Hub device itself stays."""
+    device_id = device_settings_shared.device_id_from_identifiers(getattr(device_entry, "identifiers", None))
+    if not device_id:
+        return False
+    entry_data = hass.data.get(DOMAIN, {}).get("entries", {}).get(entry.entry_id)
+    if entry_data is not None:
+        await device_settings_shared.async_forget_devices(hass, entry_data, [device_id], from_registry=False)
+    return True
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Cancel polling and remove the sidebar panel + any native themes we registered."""
     # every platform set up above (it used to unload only three, so reloading Family Hub left select/number/text/switch
@@ -11828,7 +11996,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_data["cancel_settings_history"]()
     # the two native timer.* bus listeners need their own
     # unsubscribes, or they keep firing against a torn-down entry.
-    for key in ("cancel_timer_finished", "cancel_timer_cancelled", "cancel_alarm_phone_action", "cancel_wishlist_links", "cancel_wishlist_links_first", "cancel_companion_tick", "cancel_meds_tick", "cancel_screen_time_tick", "cancel_daily_chores_tick"):
+    for key in ("cancel_timer_finished", "cancel_timer_cancelled", "cancel_alarm_phone_action", "cancel_wishlist_links", "cancel_wishlist_links_first", "cancel_companion_tick", "cancel_meds_tick", "cancel_screen_time_tick", "cancel_daily_chores_tick", "cancel_device_cleanup"):
         if entry_data and entry_data.get(key):
             entry_data[key]()
     for unsub in list((entry_data or {}).get("screen_time_unsubs") or []) + list((entry_data or {}).get("nudge_unsubs") or []):

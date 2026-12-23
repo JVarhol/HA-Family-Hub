@@ -274,13 +274,20 @@ def is_routine_complete(
     return all(item.get("done") for item in todays_items)
 
 
-def maybe_reset_daily(routines: dict[str, Any], today: Optional[date] = None) -> bool:
+def maybe_reset_daily(routines: dict[str, Any], today: Optional[date] = None, *, rewards: Optional[dict[str, Any]] = None, keep_waiting: bool = False) -> bool:
     """The daily-rollover check - called once during async_setup_entry (right after the routines store loads"""
     today = today or dt_util.now().date()
     today_str = today.isoformat()
     if routines.get("last_reset_date") == today_str:
         return False
     items = routines.setdefault("items", {})
+    if keep_waiting and rewards is not None:
+        # 2026.12.4 (#54): items ticked but not approved yesterday keep their stars waiting for a grown-up (approvals.py)
+        from . import approvals
+        day = routines.get("last_reset_date") or None
+        for item in items.values():
+            if item.get("pending_approval") and not item.get("stars_disbursed_today"):
+                approvals.add_waiting(rewards, "routine", item.get("id") or "", item.get("user_id") or "", item.get("title") or "", int(item.get("star_value") or 0), day)
     for item in items.values():
         item["done"] = False
         # Star bookkeeping is scoped to "today" (see create_item's own docstring) - a new day means a fresh shot at earning/approving the star again

@@ -497,11 +497,16 @@ class Layer {
     const hass = this.ctx.hass;
     item.state.forecast = null;
     if (!c.entity || !hass || !hass.connection || typeof hass.connection.subscribeMessage !== "function") return;
+    // #59: only a forecast type the entity offers (NWS has no daily one)
+    const fx = window.__fhForecast;
+    const ftype = fx ? fx.type(hass.states && hass.states[c.entity]) : "daily";
+    if (!ftype) return;
     try {
       const p = hass.connection.subscribeMessage((msg) => {
-        item.state.forecast = (msg && msg.forecast) || null;
+        const list = (msg && msg.forecast) || null;
+        item.state.forecast = list && fx ? fx.toDaily(list, ftype) : list;
         this._refresh(item, this.ctx.hass);
-      }, { type: "weather/subscribe_forecast", forecast_type: "daily", entity_id: c.entity });
+      }, { type: "weather/subscribe_forecast", forecast_type: ftype, entity_id: c.entity });
       item.state.unsub = p;
       if (p && typeof p.catch === "function") p.catch(() => {});
     } catch (e) { /* older HA: attributes.forecast is used instead */ }
@@ -1248,6 +1253,58 @@ window.FamilyHubScreensaver = {
   createEditor: (host, opts) => new Editor(host, opts),
 };
 })();
+// 2026.12.3 (#59): ask a weather entity only for a forecast it offers. supported_features: 1 daily, 2 hourly,
+// 4 twice daily. Daily if offered, else twice daily (the daytime part, the night's low), else hourly made into days.
+if (!window.__fhForecast) {
+  window.__fhForecast = (function () {
+    const pad = (n) => String(n).padStart(2, "0");
+    const dayKey = (s) => { const d = new Date(s); return isNaN(d.getTime()) ? String(s || "").slice(0, 10) : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+    const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+    function type(st) {
+      const a = (st && st.attributes) || {};
+      const f = a.supported_features;
+      // no number: an older or unusual entity - keep asking for daily as before
+      if (typeof f !== "number") return "daily";
+      if (f & 1) return "daily";
+      if (f & 4) return "twice_daily";
+      if (f & 2) return "hourly";
+      return null;
+    }
+    function toDaily(list, t) {
+      if (!Array.isArray(list) || !list.length || !t || t === "daily") return Array.isArray(list) ? list : [];
+      const days = new Map();
+      list.forEach((f) => {
+        if (!f || !f.datetime) return;
+        const k = dayKey(f.datetime);
+        if (!days.has(k)) days.set(k, []);
+        days.get(k).push(f);
+      });
+      const out = [];
+      days.forEach((items, k) => {
+        let pick;
+        if (t === "twice_daily") pick = items.find((f) => f.is_daytime === true) || items[0];
+        else pick = items.reduce((best, f) => (Math.abs(new Date(f.datetime).getHours() - 13) < Math.abs(new Date(best.datetime).getHours() - 13) ? f : best), items[0]);
+        const temps = items.map((f) => num(f.temperature)).filter((v) => v !== null);
+        const lows = items.map((f) => (num(f.templow) !== null ? f.templow : (t === "twice_daily" && f.is_daytime === true ? null : num(f.temperature)))).filter((v) => v !== null);
+        const probs = items.map((f) => num(f.precipitation_probability)).filter((v) => v !== null);
+        const rain = items.map((f) => num(f.precipitation)).filter((v) => v !== null);
+        // twice daily with only the night left (an evening forecast): no daytime high for that day, just the low
+        const nightOnly = t === "twice_daily" && !items.some((f) => f.is_daytime === true);
+        const day = Object.assign({}, pick, {
+          datetime: `${k}T${pad(new Date(pick.datetime).getHours())}:00:00`,
+          temperature: nightOnly ? null : t === "twice_daily" && num(pick.temperature) !== null && pick.is_daytime === true ? pick.temperature : (temps.length ? Math.max.apply(null, temps) : pick.temperature),
+          templow: lows.length ? Math.min.apply(null, lows) : pick.templow,
+        });
+        if (probs.length) day.precipitation_probability = Math.max.apply(null, probs);
+        if (rain.length && t === "hourly") day.precipitation = Math.round(rain.reduce((a, b) => a + b, 0) * 10) / 10;
+        delete day.is_daytime;
+        out.push(day);
+      });
+      return out.sort((a, b) => (a.datetime < b.datetime ? -1 : 1));
+    }
+    return { type, toDaily, dayKey };
+  })();
+}
 /* FH-SS-ENGINE END */
 // Holiday themes, shared by every Family Hub card: a holiday background can switch the theme
 // while it's showing. The backend works out the dates (family_hub/holiday_themes/get); this

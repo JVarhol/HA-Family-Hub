@@ -45,7 +45,8 @@
         "description": "Verbinde eine selbst gehostete Grocy-Instanz für Grocy-Rezepte im Speiseplan, die Rezeptansicht und den Rezeptimport, eine Einkaufsliste aus den Gerichten der Woche, deine Grocy-Einkaufsliste, den Vorrat auf der Karte Mein Vorrat sowie die Listen Läuft bald ab und Niedriger Bestand. Lass beide Felder leer, wenn du Grocy nicht nutzt; das kann später über Konfigurieren ergänzt werden.",
         "data": {
           "grocy_url": "Grocy-URL (z. B. http://homeassistant.local:9192)",
-          "grocy_api_key": "Grocy-API-Schlüssel"
+          "grocy_api_key": "Grocy-API-Schlüssel",
+          "grocy_verify_ssl": "Sicherheitszertifikat von Grocy prüfen (ausschalten für ein Grocy über HTTPS mit eigenem, selbst signiertem Zertifikat)"
         }
       },
       "notifications": {
@@ -81,6 +82,7 @@
           "settings": "Family-Hub-Einstellungen",
           "reminders": "Kalendererinnerungen",
           "grocy": "Grocy",
+          "mealie": "Mealie (Beta)",
           "test_notify": "Benachrichtigung testen",
           "upcoming": "Anstehende Benachrichtigungen",
           "restore_backup": "Backup wiederherstellen",
@@ -96,7 +98,8 @@
         "description": "Optional: Verbinde eine selbst gehostete Grocy-Instanz für Grocy-Rezepte im Speiseplan, die Rezeptansicht und den Rezeptimport, eine Einkaufsliste aus den Gerichten der Woche, deine Grocy-Einkaufsliste, den Vorrat auf der Karte Mein Vorrat sowie die Listen Läuft bald ab und Niedriger Bestand. Lass beide Felder leer, wenn du Grocy nicht nutzt. Der API-Schlüssel wird hier in den Einstellungen der Family-Hub-Integration gespeichert - nicht in den Einstellungen der Karte.",
         "data": {
           "grocy_url": "Grocy-URL (z. B. http://homeassistant.local:9192)",
-          "grocy_api_key": "Grocy-API-Schlüssel"
+          "grocy_api_key": "Grocy-API-Schlüssel",
+          "grocy_verify_ssl": "Sicherheitszertifikat von Grocy prüfen (ausschalten für ein Grocy über HTTPS mit eigenem, selbst signiertem Zertifikat)"
         }
       },
       "reminders": {
@@ -171,6 +174,17 @@
           "update_restart_now": "Home Assistant jetzt neu starten",
           "update_restart_later": "Später (Einstellungen > System > Neustart)"
         }
+      },
+      "mealie": {
+        "title": "Mealie (Beta)",
+        "description": "⚠️ BETA: Die Mealie-Anbindung ist neu und wird noch getestet. Sie kann sich ändern, und der Essensplan-Abgleich kann Mahlzeiten in Family Hub und Mealie ändern oder entfernen. Lege vorher eine Sicherung an (Konfigurieren → Sicherung wiederherstellen zeigt den Verlauf) und melde Probleme auf GitHub.\n\nWenn eingeschaltet: Deine Mealie-Rezepte erscheinen in der Rezeptbox (und ihrer Suche), die Zutaten eines Rezepts können auf eine Mealie-Einkaufsliste, und „Rezept importieren“ kann einen Link direkt in Mealie speichern. Ein API-Token legst du in Mealie unter deinem Profil → API-Tokens an.",
+        "data": {
+          "mealie_enabled": "Mealie einschalten (Beta)",
+          "mealie_url": "Mealie-URL (z. B. http://homeassistant.local:9925)",
+          "mealie_token": "Mealie-API-Token (leer lassen, um das gespeicherte zu behalten)",
+          "mealie_verify_ssl": "Sicherheitszertifikat von Mealie prüfen (ausschalten für HTTPS mit selbst signiertem Zertifikat)",
+          "mealie_sync_mealplan": "Essensplan in beide Richtungen abgleichen (Beta)"
+        }
       }
     },
     "abort": {
@@ -186,7 +200,9 @@
       "update_failed": "Update konnte nicht installiert werden: {error}",
       "invalid_target": "\"{target}\" ist kein gültiges Benachrichtigungsziel - es sollte wie notify.mobile_app_irgendwas aussehen.",
       "test_failed": "Testbenachrichtigung konnte nicht gesendet werden: {error}",
-      "invalid_backup_file": "Diese Datei sieht nicht nach einem Family-Hub-Backup-Export aus: {error}. Achte darauf, eine .json-Datei hochzuladen, die mit dem Schritt Backup exportieren von Family Hub erstellt wurde."
+      "invalid_backup_file": "Diese Datei sieht nicht nach einem Family-Hub-Backup-Export aus: {error}. Achte darauf, eine .json-Datei hochzuladen, die mit dem Schritt Backup exportieren von Family Hub erstellt wurde.",
+      "mealie_missing": "Trage Mealie-URL und API-Token ein, um Mealie einzuschalten.",
+      "mealie_failed": "Keine Verbindung zu Mealie: {detail}"
     }
   },
   "device_automation": {
@@ -197,6 +213,17 @@
     }
   },
   "fh_ui": {
+    "dictation": {
+      "button": "Diktieren",
+      "listening": "Ich höre zu… tippe auf das Mikrofon, wenn du fertig bist.",
+      "thinking": "Ich werte aus, was du gesagt hast…",
+      "insecure": "Das Mikrofon funktioniert nur, wenn Home Assistant über https oder in der Home-Assistant-App geöffnet ist.",
+      "no_stt": "Richte in Home Assistant eine Spracherkennung ein (Einstellungen > Sprachassistenten), um das Mikrofon zu nutzen.",
+      "no_assist": "Assist von Home Assistant ist nicht verfügbar, daher kann das Mikrofon nicht genutzt werden.",
+      "mic_denied": "Family Hub darf das Mikrofon nicht benutzen. Erlaube es in den Browser- oder App-Einstellungen.",
+      "nothing_heard": "Das habe ich nicht verstanden. Tippe auf das Mikrofon und versuche es noch einmal.",
+      "failed": "Das Diktieren hat nicht geklappt. Versuche es noch einmal."
+    },
     "nav": {
       "legend_events": "Termine",
       "legend_reminders": "Erinnerungen",
@@ -430,7 +457,10 @@
       "delete_scope_title": "Welche Termine löschen?",
       "saved_untick": "Alle Haken entfernen",
       "saved_rule": "Bei jedem Termin namens „%name%“",
-      "saved_stop": "Beenden"
+      "saved_stop": "Beenden",
+      "start_label": "Beginn",
+      "end_label": "Ende",
+      "end_before_start": "Das Ende darf nicht vor dem Beginn liegen."
     },
     "more_menu_tpl": {
       "blank_name": "Leer",
@@ -638,6 +668,10 @@
       "goals_show_on_hint": "Aufgabenseite fügt die Ziele jeder Person in ihre eigene Spalte des Aufgabenboards ein, mit den Aktionen Fortschritt eintragen/Genehmigen/Zurückschicken direkt dort. Belohnungsseite fügt der Belohnungsseite neben dem Sternekatalog einen Bereich Ziele hinzu.",
       "confetti_label": "Konfetti, wenn eine Aufgabe erledigt wird",
       "confetti_hint": "Zeigt eine kurze Konfetti-Animation auf dem Bildschirm, sobald jemand eine Aufgabe auf dem Aufgabenboard als erledigt markiert.",
+      "approvals_wait_label": "Freigaben von früheren Tagen",
+      "approvals_wait_wait": "Auf einen Erwachsenen warten",
+      "approvals_wait_auto": "Von selbst freigeben",
+      "approvals_wait_hint": "Wenn eine wiederkehrende Aufgabe oder ein Routinepunkt am nächsten Tag noch auf Freigabe wartet. Warten: Die Sterne warten unter „Warten von früheren Tagen“ auf dem Aufgabenboard, bis jemand freigibt oder ablehnt. Von selbst freigeben: Die Sterne werden ohne Prüfung vergeben.",
       "danger_zone_label": "Gefahrenzone (nur Admin)",
       "clear_all_chores": "Alle Aufgaben löschen",
       "clear_all_goals": "Alle Ziele löschen",
@@ -839,6 +873,13 @@
       "devices_identify_sent": "Gesendet - Bildschirm dieses Geräts prüfen",
       "devices_identify_all_sent": "Gesendet - Bildschirm jedes Geräts prüfen",
       "devices_identify_failed": "Identifizieren fehlgeschlagen",
+      "devices_forget": "Vergessen",
+      "devices_forget_hint": "Entfernt die Einstellungen dieses Geräts und seine Entitäten aus Home Assistant. Es kommt zurück, wenn es Family Hub wieder öffnet.",
+      "devices_forget_confirm": "Zum Vergessen erneut tippen",
+      "devices_forget_old": "Geräte vergessen, die 30 Tage nicht gesehen wurden",
+      "devices_forgotten": "Vergessen",
+      "devices_forget_none": "Nichts zu vergessen",
+      "devices_forget_failed": "Gerät konnte nicht vergessen werden",
       "devices_apply": "Anwenden",
       "section_holiday_backgrounds": "Feiertags-Hintergründe",
       "holiday_backgrounds_hint": "Zeige an einem Feiertag oder besonderen Tag ein Foto - normalerweise nur hinter der Spalte dieses Tages, oder aktiviere \"Auf Vollbild erweitern\", damit es nur diesen Tag, die ganze Woche oder den ganzen Monat die gesamte Karte einnimmt. Wollen zwei aktivierte Feiertage am selben Tag den Bildschirm, gewinnt der spezifischere (ein Tag schlägt eine Woche, eine Woche schlägt einen Monat); bei weiterem Gleichstand gewinnt, wessen eigenes Datum heute am nächsten liegt. Schalte unten einen der Feiertage ein oder füge ein eigenes Datum hinzu.",
@@ -1617,7 +1658,12 @@
       "try_this_one": "Probier diese",
       "nudge_hint": "Stupser nennen jeweils eine Aufgabe, die schnellste, und sehen nie zweimal gleich aus. Sanft: bis zu 2 am Tag. Mehr: bis zu 3. Sie kommen aufs Handy (oder abwechselnd auf den Companion-Bildschirm), mit 5-Minuten-Timer starten, Andere nehmen und Heute nicht. Werden zwei ignoriert, ist für den Tag Schluss. Nach einer erledigten Aufgabe kann ein \"Noch eine?\" kommen.",
       "daily_time_weekdays": "Verteilzeit, Montag bis Freitag",
-      "daily_time_weekends": "Verteilzeit, Samstag und Sonntag"
+      "daily_time_weekends": "Verteilzeit, Samstag und Sonntag",
+      "waiting_approvals": "%n% warten noch von früheren Tagen",
+      "waiting_kind_routine": "Routine",
+      "waiting_kind_chore": "Aufgabe",
+      "waiting_decline": "Ablehnen",
+      "waiting_failed": "Das hat nicht geklappt - bitte noch einmal."
     },
     "daily_digest": {
       "title": "Tägliche Zusammenfassung",
@@ -2076,6 +2122,7 @@
         "layout_heading": "Layout",
         "loading": "Wird geladen…",
         "no_grocy_lists": "Noch keine Grocy-Einkaufslisten gefunden.",
+        "grocy_error": "Family Hub hat Grocy nicht erreicht ({error}). Nutzt Grocy HTTPS mit eigenem Zertifikat, schalte „Sicherheitszertifikat von Grocy prüfen“ unter Einstellungen → Geräte & Dienste → Family Hub → Konfigurieren → Grocy aus.",
         "no_todo_lists": "Noch keine To-Do-Listen auf dieser Home-Assistant-Instanz gefunden.",
         "todo_lists_heading": "To-Do-Listen",
         "wishlist_check_title": "Diese Liste als Wunschliste anzeigen - Bild, Link und Beschreibung pro Eintrag, mit Reservierung.",
@@ -2601,7 +2648,7 @@
       "divider": "+ Trennlinie",
       "photo": "+ Foto",
       "add_recipe": "Rezept hinzufügen",
-      "search_recipes": "🔍 Rezepte suchen...",
+      "search_recipes": "🔍 Rezepte oder Zutaten suchen...",
       "fewer_servings": "Weniger Portionen",
       "more_servings": "Mehr Portionen",
       "e_g_dinner": "z. B. Abendessen",
@@ -2672,6 +2719,11 @@
       "card_color": "Kartenfarbe",
       "repeat_weekly_until_turned_off_or": "🔁 Wöchentlich wiederholen (bis ausgeschaltet oder für eine Woche überschrieben)",
       "leftovers": "♻️ Reste",
+      "leftovers_which_meal": "Welche Mahlzeit",
+      "leftovers_add_to_day": "Zu diesem Tag hinzufügen",
+      "leftovers_another_meal": "+ Andere Mahlzeit…",
+      "leftovers_new_meal_placeholder": "Name der Mahlzeit, z. B. Mittagessen",
+      "leftovers_type_meal_name": "Gib einen Namen für die neue Mahlzeit am %0% ein.",
       "also_show_this_meal_on": "Diese Mahlzeit auch anzeigen am:",
       "pick_any_day_s_they_don_t_need_to_be_in": "Wähle beliebige Tage - sie müssen nicht aufeinanderfolgen.",
       "move_to_another_week": "📅 In eine andere Woche verschieben",
@@ -3173,7 +3225,22 @@
       "chore_due_help": "Leer lassen, wenn sie nie zu spät ist.",
       "chore_start_later": "Später starten",
       "chore_start_help": "Vorher kann sie niemand erledigen. Leer: sofort.",
-      "chore_due_after_start": "Fällig muss nach dem Start liegen."
+      "chore_due_after_start": "Fällig muss nach dem Start liegen.",
+      "loading_recipe_from_mealie": "Rezept wird aus Mealie (Beta) geladen…",
+      "mealie_is_off": "Mealie (Beta) ist ausgeschaltet - schalte es unter Einstellungen > Geräte & Dienste > Family Hub > Konfigurieren > Mealie (Beta) ein.",
+      "couldn_t_load_this_recipe_from_mealie": "Rezept konnte nicht aus Mealie geladen werden: %0%",
+      "couldn_t_reach_mealie": "Mealie ist nicht erreichbar.",
+      "open_in_mealie": "🔗 In Mealie öffnen",
+      "no_mealie_shopping_lists": "Noch keine Einkaufslisten in Mealie.",
+      "adding_to_mealie": "Wird zu Mealie hinzugefügt…",
+      "added_to_the_mealie_list": "Zu %0% in Mealie hinzugefügt.",
+      "couldn_t_add_to_mealie": "Konnte nicht zu Mealie hinzufügen: %0%",
+      "add_to_mealie_list": "🛒 Zutaten auf diese Mealie-Liste",
+      "save_straight_to_mealie": "🥕 Direkt in Mealie speichern",
+      "paste_a_recipe_link_first": "Füge zuerst einen Rezeptlink ein.",
+      "saving_to_mealie": "Mealie liest das Rezept…",
+      "saved_to_mealie": "„%0%“ in Mealie gespeichert - es ist jetzt in deiner Rezeptbox.",
+      "couldn_t_save_to_mealie": "Mealie konnte den Link nicht importieren: %0%"
     },
     "privacy": {
       "locked_label": "Privatsphäre-Modus ist an - zum Entsperren tippen",
@@ -3614,7 +3681,8 @@
       "copied_week": "%n% Essen aus der letzten Woche kopiert%skip%.",
       "copied_week_skip": " (%n% Plätze waren schon belegt)",
       "copied_none": "Nichts zu kopieren - letzte Woche gab es für die freien Plätze kein Essen.",
-      "spot_taken": "Dort steht schon ein Essen - verschiebe oder lösche es zuerst."
+      "spot_taken": "Dort steht schon ein Essen - verschiebe oder lösche es zuerst.",
+      "resize_days": "Ziehen, um den letzten Tag zu ändern"
     },
     "breaks": {
       "title": "🏖️ Ferien & freie Tage",

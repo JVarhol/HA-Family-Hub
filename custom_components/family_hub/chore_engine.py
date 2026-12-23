@@ -9,7 +9,6 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 from homeassistant.core import HomeAssistant
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.util import dt as dt_util
 
 from . import timer_engine
@@ -979,7 +978,7 @@ def chore_skips_verification(chore: dict[str, Any], permissions: Optional[dict[s
     return bool((permissions.get(assignee) or {}).get(PERMISSION_AUTO_APPROVE))
 
 
-def _apply_approval(chore: dict[str, Any], rewards: dict[str, Any], approver: Optional[str]) -> int:
+def _apply_approval(chore: dict[str, Any], rewards: dict[str, Any], approver: Optional[str], *, pay: bool = True) -> int:
     """The state-changing core shared by approve_chore (the normal, human- in-the-loop path) and complete_chore's auto-approve shortcut (chore_skips_verification)"""
     due = _parse_dt(chore.get("due_date"))
     completed = _parse_dt(chore.get(CHORE_KEY_COMPLETED_AT))
@@ -997,7 +996,7 @@ def _apply_approval(chore: dict[str, Any], rewards: dict[str, Any], approver: Op
     assignee = chore.get("assigned_to")
     star_value = int(chore.get("star_value") or 0)
     disbursed = 0
-    if assignee and assignee != CHORE_BIN_SENTINEL and star_value:
+    if assignee and assignee != CHORE_BIN_SENTINEL and star_value and pay:
         add_stars(rewards, assignee, star_value, reason=f"Chore approved: {chore.get('title')}", source="chore_approved")
         disbursed = star_value
 
@@ -1169,7 +1168,7 @@ def reset_recurring_chore(
 
 def sweep_due_recurrences(
     chores: dict[str, dict[str, Any]], hass: HomeAssistant, now: Optional[datetime] = None,
-    *, rewards: Optional[dict[str, Any]] = None,
+    *, rewards: Optional[dict[str, Any]] = None, keep_waiting: bool = False,
 ) -> list[dict[str, Any]]:
     """Finalize the offered occurrence, then select only the relevant calendar occurrence.
 
@@ -1204,9 +1203,21 @@ def sweep_due_recurrences(
             if chore["status"] == CHORE_STATUS_PENDING_VERIFICATION:
                 if rewards is None:
                     raise ChoreError("rewards_required", "Calendar rollover needs the shared rewards ledger.")
-                disbursed = _apply_approval(chore, rewards, None)
-                _fire_chore_event(hass, chore, previous_status=CHORE_STATUS_PENDING_VERIFICATION,
-                                  extra={"auto_approved": True, "stars_disbursed": disbursed})
+                if keep_waiting:
+                    # 2026.12.4 (#54): the chore moves on to its next day, its stars wait for a grown-up (approvals.py)
+                    from . import approvals
+                    done_at = _parse_dt(chore.get(CHORE_KEY_COMPLETED_AT))
+                    day = dt_util.as_local(done_at).date().isoformat() if done_at else None
+                    assignee = chore.get("assigned_to")
+                    if assignee and assignee != CHORE_BIN_SENTINEL:
+                        approvals.add_waiting(rewards, "chore", chore["id"], assignee, chore.get("title") or "", int(chore.get("star_value") or 0), day)
+                    _apply_approval(chore, rewards, None, pay=False)
+                    _fire_chore_event(hass, chore, previous_status=CHORE_STATUS_PENDING_VERIFICATION,
+                                      extra={"auto_approved": False, "stars_waiting": True, "stars_disbursed": 0})
+                else:
+                    disbursed = _apply_approval(chore, rewards, None)
+                    _fire_chore_event(hass, chore, previous_status=CHORE_STATUS_PENDING_VERIFICATION,
+                                      extra={"auto_approved": True, "stars_disbursed": disbursed})
             current = _calendar_occurrence(chore, now, previous=True)
             if current is None:
                 continue

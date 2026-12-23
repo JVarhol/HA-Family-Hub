@@ -26,6 +26,12 @@ A few things are set up in Home Assistant's own integration screen instead of th
 
 **Grocy URL** (for example `http://homeassistant.local:9192`) and **Grocy API key** (create one in Grocy under the 🔧 menu → Manage API keys). Leave both blank if you don't use Grocy. The key is stored in the integration, never in the card's Settings. What it adds: [Grocy Integration](/docs/features/grocy-integration).
 
+**Check Grocy's security certificate** (2026.12.4+): leave it on, unless your Grocy uses HTTPS with a self-signed certificate.
+
+## Mealie (Beta)
+
+**Enable Mealie (Beta)**, **Mealie URL**, **Mealie API token**, **Check Mealie's security certificate** and **Sync the meal plan both ways**. Off until you switch it on, and the page warns that it's a Beta. What it adds: [Mealie](/docs/features/mealie).
+
 ## Test a notification
 
 Pick any notify target (like `notify.mobile_app_pixel_9`) and Family Hub sends it a test message right away. Use it to check a phone gets notifications before relying on reminders, or to rule delivery in or out when reminders don't arrive.

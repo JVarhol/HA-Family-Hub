@@ -144,6 +144,7 @@ Reserves extra space (px) at the bottom of the card, e.g. for a dock, taskbar, o
 - **Routines**: one household-wide switch: once on, everyone gets Morning/Afternoon/Night checklist accordions on their own column of the Chores board.
 - **Show Goals on**: None, Chores page, Rewards page, or Both: where each person's goals appear. Chores page adds goals to each person's own column with Log Progress/Approve/Send Back actions right there; Rewards page adds a Goals section alongside the star catalog.
 - **Confetti when a chore is completed**: a quick on-screen confetti animation whenever someone marks a chore done.
+- **Approvals from earlier days** (2026.12.4+): **Wait for a grown-up** (default) keeps a chore or routine step nobody approved on the day in **Waiting from earlier days** on the Chores board; **Approve on their own** pays it at the next day without a check, as before.
 - **Danger Zone (admin only)**: **Clear all chores** / **Clear all goals**: permanently deletes everything regardless of status, with no undo. Only visible to real Home Assistant admin accounts.
 
 ### Countdown
@@ -394,6 +395,9 @@ Then:
 - **Push** sends the changed values to that screen. An open screen updates instantly; a closed one picks it up next time it opens.
 - **Identify all** flashes a name on every screen at once, to match the list to the physical tablets. (**Identify** in General → This device does the same for just the screen you're on.)
 - **Presets**: save a screen's values as a named preset, then apply it to any other screen.
+- **Forget** (2026.12.4+) removes a device, its entities and its saved settings. If that screen opens Family Hub again it comes back as a new device. **Forget devices not seen for 30 days** clears out old ones in one go, and that also happens on its own once a day. Deleting the device in Home Assistant does the same as Forget.
+
+A screen is remembered by its own long-lasting cookie and by the Home Assistant login on it, so one that's been away for a week or a month (Safari and Apple's apps wipe a page's saved data after about a week) comes back as the same device. Screens that are on check in every 6 hours.
 
 Every value here is also a Home Assistant entity, so automations can change them. See [Automations & Entities](/docs/features/automations-and-entities#per-screen-entities).
 

@@ -504,6 +504,7 @@ else if (!st.opts.a11yOnly) loadHousehold(host._hass || host.hass);
 });
 });
 st.obs.observe(host.shadowRoot, { childList: true, subtree: true });
+if (window.__fhModalLift) window.__fhModalLift.watch(host);
 apply(host);
 }
 function detach(host) {
@@ -511,6 +512,7 @@ const st = attached.get(host);
 if (!st) return;
 if (st.obs) st.obs.disconnect();
 clearTimeout(st.timer);
+if (window.__fhModalLift) window.__fhModalLift.unwatch(host);
 attached.delete(host);
 }
 const refreshAll = () => attached.forEach((st, host) => apply(host));
@@ -955,6 +957,387 @@ window.__fhText = {
   },
 };
 })();
+// 2026.12.3 (#59): ask a weather entity only for a forecast it offers. supported_features: 1 daily, 2 hourly,
+// 4 twice daily. Daily if offered, else twice daily (the daytime part, the night's low), else hourly made into days.
+if (!window.__fhForecast) {
+  window.__fhForecast = (function () {
+    const pad = (n) => String(n).padStart(2, "0");
+    const dayKey = (s) => { const d = new Date(s); return isNaN(d.getTime()) ? String(s || "").slice(0, 10) : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+    const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+    function type(st) {
+      const a = (st && st.attributes) || {};
+      const f = a.supported_features;
+      // no number: an older or unusual entity - keep asking for daily as before
+      if (typeof f !== "number") return "daily";
+      if (f & 1) return "daily";
+      if (f & 4) return "twice_daily";
+      if (f & 2) return "hourly";
+      return null;
+    }
+    function toDaily(list, t) {
+      if (!Array.isArray(list) || !list.length || !t || t === "daily") return Array.isArray(list) ? list : [];
+      const days = new Map();
+      list.forEach((f) => {
+        if (!f || !f.datetime) return;
+        const k = dayKey(f.datetime);
+        if (!days.has(k)) days.set(k, []);
+        days.get(k).push(f);
+      });
+      const out = [];
+      days.forEach((items, k) => {
+        let pick;
+        if (t === "twice_daily") pick = items.find((f) => f.is_daytime === true) || items[0];
+        else pick = items.reduce((best, f) => (Math.abs(new Date(f.datetime).getHours() - 13) < Math.abs(new Date(best.datetime).getHours() - 13) ? f : best), items[0]);
+        const temps = items.map((f) => num(f.temperature)).filter((v) => v !== null);
+        const lows = items.map((f) => (num(f.templow) !== null ? f.templow : (t === "twice_daily" && f.is_daytime === true ? null : num(f.temperature)))).filter((v) => v !== null);
+        const probs = items.map((f) => num(f.precipitation_probability)).filter((v) => v !== null);
+        const rain = items.map((f) => num(f.precipitation)).filter((v) => v !== null);
+        // twice daily with only the night left (an evening forecast): no daytime high for that day, just the low
+        const nightOnly = t === "twice_daily" && !items.some((f) => f.is_daytime === true);
+        const day = Object.assign({}, pick, {
+          datetime: `${k}T${pad(new Date(pick.datetime).getHours())}:00:00`,
+          temperature: nightOnly ? null : t === "twice_daily" && num(pick.temperature) !== null && pick.is_daytime === true ? pick.temperature : (temps.length ? Math.max.apply(null, temps) : pick.temperature),
+          templow: lows.length ? Math.min.apply(null, lows) : pick.templow,
+        });
+        if (probs.length) day.precipitation_probability = Math.max.apply(null, probs);
+        if (rain.length && t === "hourly") day.precipitation = Math.round(rain.reduce((a, b) => a + b, 0) * 10) / 10;
+        delete day.is_daytime;
+        out.push(day);
+      });
+      return out.sort((a, b) => (a.datetime < b.datetime ? -1 : 1));
+    }
+    return { type, toDaily, dayKey };
+  })();
+}
+// 2026.12.3 (#55, #60): a card's pop-up shows over the whole dashboard.
+//  - #55: on a Sections dashboard each card sits in its own layer, so a card further down the page was drawn over
+//    another card's pop-up. While a pop-up is open, the card and the boxes around it (up to the view) are lifted
+//    above their neighbours, and put back when it closes.
+//  - #60: on a phone the pop-up starts below Home Assistant's top bar (--fh-modal-top), so its X is never under it.
+if (!window.__fhModalLift) {
+  window.__fhModalLift = (function () {
+    const lifted = new Map();
+    const STOP = /^(hui-view|hui-view-container|hui-[a-z-]*-view|ha-panel-lovelace|home-assistant-main|home-assistant)$/;
+    function chain(host) {
+      const out = [host];
+      let n = host;
+      for (let i = 0; i < 40 && n; i++) {
+        const pn = n.parentNode;
+        const p = pn && pn.nodeType === 11 && pn.host ? pn.host : n.parentElement;
+        if (!p || p === document.body || p === document.documentElement || STOP.test(p.localName || "")) break;
+        out.push(p);
+        n = p;
+      }
+      return out;
+    }
+    // the bottom of Home Assistant's top bar, when one shows (none in kiosk mode or a full-screen panel)
+    function headerBottom() {
+      try {
+        const main = document.querySelector("home-assistant");
+        const q = (el, sel) => (el && el.shadowRoot ? el.shadowRoot.querySelector(sel) : null);
+        const hm = q(main, "home-assistant-main");
+        const panel = hm && hm.shadowRoot && hm.shadowRoot.querySelector("ha-panel-lovelace, partial-panel-resolver ha-panel-lovelace");
+        const root = q(panel, "hui-root");
+        const head = root && root.shadowRoot && root.shadowRoot.querySelector(".header, app-header, .toolbar");
+        if (!head) return 0;
+        const cs = getComputedStyle(head);
+        if (cs.display === "none" || cs.visibility === "hidden") return 0;
+        const r = head.getBoundingClientRect();
+        return r.height > 0 && r.bottom > 0 && r.top < 80 ? Math.round(r.bottom) : 0;
+      } catch (e) {
+        return 0;
+      }
+    }
+    function anyOpen(host) {
+      const root = host.shadowRoot;
+      if (!root) return false;
+      const els = root.querySelectorAll(".modal-overlay");
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        if (el.classList.contains("open") || (el.style.display && el.style.display !== "none")) return true;
+      }
+      return false;
+    }
+    function set(host, on) {
+      if (on) {
+        host.style.setProperty("--fh-modal-top", headerBottom() + "px");
+        if (lifted.has(host)) return;
+        const saved = chain(host).map((el) => [el, el.style.getPropertyValue("z-index"), el.style.getPropertyPriority("z-index")]);
+        saved.forEach(([el]) => el.style.setProperty("z-index", "9", "important"));
+        lifted.set(host, saved);
+      } else {
+        const saved = lifted.get(host);
+        if (!saved) return;
+        lifted.delete(host);
+        saved.forEach(([el, v, pr]) => { if (v) el.style.setProperty("z-index", v, pr); else el.style.removeProperty("z-index"); });
+      }
+    }
+    const watched = new WeakMap();
+    function watch(host) {
+      if (!host.shadowRoot || watched.has(host) || !window.MutationObserver) return;
+      let queued = false;
+      const check = () => {
+        queued = false;
+        set(host, host.isConnected && anyOpen(host));
+      };
+      const obs = new MutationObserver(() => {
+        if (queued) return;
+        queued = true;
+        Promise.resolve().then(check);
+      });
+      obs.observe(host.shadowRoot, { attributes: true, attributeFilter: ["class", "style"], subtree: true, childList: true });
+      watched.set(host, obs);
+      check();
+    }
+    function unwatch(host) {
+      const obs = watched.get(host);
+      if (obs) obs.disconnect();
+      watched.delete(host);
+      set(host, false);
+    }
+    return { watch, unwatch, set, headerBottom, anyOpen };
+  })();
+}
+// 2026.12.4 (#61): what's in each Grocy recipe, for searching the Recipe Box by ingredient. One fetch for the whole
+// box, shared by every card on the page and kept 10 minutes; onReady runs when a fetch this call started has finished.
+if (!window.__fhRecipeIngredients) {
+  window.__fhRecipeIngredients = (function () {
+    let data = null;
+    let at = 0;
+    let pending = null;
+    function get(hass, onReady) {
+      if ((!data || Date.now() - at > 600000) && !pending && hass && hass.connection) {
+        pending = hass.connection.sendMessagePromise({ type: "family_hub/get_grocy_recipe_ingredient_index" })
+          .then((r) => { data = (r && r.recipes) || {}; at = Date.now(); })
+          .catch(() => { data = data || {}; at = Date.now(); })
+          .then(() => { pending = null; if (onReady) onReady(); });
+      }
+      return data;
+    }
+    // does this Recipe Box entry's Grocy recipe use something matching term (already lower case)?
+    function matches(recipe, term, index) {
+      if (!index || !recipe || !recipe.grocyRecipeId || !term) return false;
+      const words = index[String(recipe.grocyRecipeId)];
+      return Array.isArray(words) && words.some((w) => String(w).toLowerCase().includes(term));
+    }
+    function reset() { data = null; at = 0; }
+    return { get, matches, reset };
+  })();
+}
+// 2026.12.4: Mealie (Beta) for the Recipe Box, the Recipe Viewer and the meal editor. status() is null until Mealie
+// has answered (and stays {enabled:false} while it's switched off), so nothing Mealie shows until it's on.
+if (!window.__fhMealie) {
+  window.__fhMealie = (function () {
+    let status = null;
+    let at = 0;
+    let pending = null;
+    const searches = new Map();
+    const waiting = new Set();
+    function load(hass, onReady) {
+      if ((status && Date.now() - at < 600000) || !hass || !hass.connection) return;
+      if (onReady) waiting.add(onReady);
+      if (pending) return;
+      pending = hass.connection.sendMessagePromise({ type: "family_hub/mealie/status" })
+        .then((r) => { status = r || { enabled: false }; })
+        .catch(() => { status = { enabled: false }; })
+        .then(() => {
+          at = Date.now();
+          pending = null;
+          const fns = Array.from(waiting);
+          waiting.clear();
+          fns.forEach((fn) => { try { fn(status); } catch (e) { /* a card went away */ } });
+        });
+    }
+    function get(hass, onReady) {
+      load(hass, onReady);
+      return status;
+    }
+    function on() {
+      return !!(status && status.enabled);
+    }
+    // the Mealie slug of a Recipe Box entry or a meal: its mealieSlug, or its link when that's a Mealie recipe page
+    function slugOf(item) {
+      if (!item) return null;
+      if (item.mealieSlug) return item.mealieSlug;
+      return slugOfLink(item.link);
+    }
+    function slugOfLink(link) {
+      if (!on() || !status.url || !link) return null;
+      const base = String(status.url).replace(/\/+$/, "") + "/";
+      const l = String(link).trim();
+      if (l.indexOf(base) !== 0) return null;
+      const m = /^(?:g\/[^/]+\/r|recipe)\/([^/?#]+)/.exec(l.slice(base.length));
+      return m ? decodeURIComponent(m[1]) : null;
+    }
+    // Mealie's own search (it looks at ingredients too); null until it answers, then a Set of slugs
+    function search(hass, term, onReady) {
+      if (!on() || !term || term.length < 2 || !hass || !hass.connection) return null;
+      const hit = searches.get(term);
+      if (hit && Date.now() - hit.at < 120000) return hit.slugs;
+      if (hit && hit.pending) return null;
+      searches.set(term, { pending: true, at: Date.now(), slugs: null });
+      hass.connection.sendMessagePromise({ type: "family_hub/mealie/search", query: term })
+        .then((r) => searches.set(term, { at: Date.now(), slugs: new Set((r && r.slugs) || []) }))
+        .catch(() => searches.set(term, { at: Date.now(), slugs: new Set() }))
+        .then(() => { if (onReady) onReady(); });
+      return null;
+    }
+    // ask the server to sync the meal plan a moment after a change (several quick edits make one sync)
+    let syncTimer = null;
+    function syncSoon(hass, onDone) {
+      if (!on() || !status.sync_mealplan || !hass || !hass.connection) return;
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        hass.connection.sendMessagePromise({ type: "family_hub/mealie/sync_mealplan" })
+          .then((r) => { if (onDone) onDone(r || {}); })
+          .catch(() => {});
+      }, 2500);
+    }
+    function reset() { status = null; at = 0; searches.clear(); }
+    return { get, on, slugOf, slugOfLink, search, syncSoon, reset };
+  })();
+}
+// 2026.12.4: dictation through Home Assistant's own Assist speech-to-text (the household's voice pipeline), so it
+// works with whatever speech engine is set up there. start() records from the microphone, streams 16 kHz audio to
+// assist_pipeline/run (stt stage only) and hands back the words; nothing is sent anywhere else. The microphone
+// needs a secure page (https, or the Home Assistant app).
+if (!window.__fhDictate) {
+  window.__fhDictate = (function () {
+    const RATE = 16000;
+    function micPossible() {
+      return !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia &&
+        (window.AudioContext || window.webkitAudioContext));
+    }
+    let cached = null;
+    async function check(hass) {
+      if (!micPossible()) return { ok: false, reason: "insecure" };
+      if (!hass || !hass.connection) return { ok: false, reason: "no_assist" };
+      if (cached && Date.now() - cached.at < 300000) return cached.res;
+      let res;
+      try {
+        const r = await hass.connection.sendMessagePromise({ type: "assist_pipeline/pipeline/list" });
+        const list = (r && r.pipelines) || [];
+        const p = list.find((x) => x.id === r.preferred_pipeline) || list.find((x) => x.stt_engine) || list[0];
+        res = p && p.stt_engine ? { ok: true, pipeline: p.id } : { ok: false, reason: "no_stt" };
+      } catch (e) {
+        res = { ok: false, reason: "no_assist" };
+      }
+      cached = { at: Date.now(), res };
+      return res;
+    }
+    // float samples at the microphone's rate -> 16 kHz 16-bit PCM (averaging each output sample's span)
+    function toPcm16(input, rate) {
+      const ratio = rate / RATE;
+      const n = Math.floor(input.length / ratio);
+      const out = new Int16Array(n);
+      for (let i = 0; i < n; i++) {
+        const a = Math.floor(i * ratio);
+        const b = Math.max(a + 1, Math.min(input.length, Math.floor((i + 1) * ratio)));
+        let sum = 0;
+        for (let j = a; j < b; j++) sum += input[j];
+        const v = Math.max(-1, Math.min(1, sum / (b - a)));
+        out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+      }
+      return out;
+    }
+    // opts: onState("listening"|"thinking"|"idle"), onText(text), onError(reason), maxSeconds
+    function start(hass, opts) {
+      const o = opts || {};
+      const cb = (name, a) => { try { if (o[name]) o[name](a); } catch (e) { /* the card went away */ } };
+      let stopped = false, finished = false, handler = null, gotText = false;
+      let stream = null, ctx = null, node = null, src = null, unsub = null, timer = null;
+      const pending = [];
+      const sock = () => hass && hass.connection && hass.connection.socket;
+      function sendPcm(pcm) {
+        const s = sock();
+        if (!s || handler == null) return;
+        const data = new Uint8Array(1 + pcm.length * 2);
+        data[0] = handler;
+        data.set(new Uint8Array(pcm.buffer), 1);
+        s.send(data);
+      }
+      function stopAudio() {
+        clearTimeout(timer);
+        if (node) { try { node.disconnect(); } catch (e) { /* gone */ } node.onaudioprocess = null; }
+        if (src) { try { src.disconnect(); } catch (e) { /* gone */ } }
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        if (ctx && ctx.state !== "closed") ctx.close().catch(() => {});
+        node = src = stream = ctx = null;
+      }
+      function endRun() {
+        if (finished) return;
+        finished = true;
+        stopped = true;
+        stopAudio();
+        if (unsub) { const u = unsub; unsub = null; Promise.resolve(u).then((f) => { try { f(); } catch (e) { /* already closed */ } }); }
+        cb("onState", "idle");
+      }
+      const ctl = {
+        // stop listening and let Home Assistant finish the words it has
+        stop() {
+          if (stopped) return;
+          stopped = true;
+          stopAudio();
+          const s = sock();
+          if (s && handler != null) s.send(new Uint8Array([handler]));
+          cb("onState", "thinking");
+          if (handler == null) endRun();
+        },
+        // give up: no words come back
+        cancel() { gotText = true; endRun(); },
+      };
+      (async () => {
+        const ready = await check(hass);
+        if (!ready.ok) { cb("onError", ready.reason); return endRun(); }
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+        } catch (e) {
+          cb("onError", "mic_denied");
+          return endRun();
+        }
+        if (stopped) return endRun();
+        const AC = window.AudioContext || window.webkitAudioContext;
+        ctx = new AC();
+        const rate = ctx.sampleRate;
+        src = ctx.createMediaStreamSource(stream);
+        node = ctx.createScriptProcessor(4096, 1, 1);
+        node.onaudioprocess = (ev) => {
+          if (stopped) return;
+          const pcm = toPcm16(ev.inputBuffer.getChannelData(0), rate);
+          if (handler == null) pending.push(pcm); else sendPcm(pcm);
+        };
+        src.connect(node);
+        node.connect(ctx.destination);
+        cb("onState", "listening");
+        timer = setTimeout(() => ctl.stop(), Math.max(3, o.maxSeconds || 20) * 1000);
+        unsub = hass.connection.subscribeMessage((ev) => {
+          const d = (ev && ev.data) || {};
+          if (ev.type === "run-start") {
+            handler = d.runner_data && d.runner_data.stt_binary_handler_id;
+            if (handler == null) { cb("onError", "failed"); return endRun(); }
+            pending.splice(0).forEach(sendPcm);
+            if (stopped) { const s = sock(); if (s) s.send(new Uint8Array([handler])); }
+          } else if (ev.type === "stt-vad-end") {
+            ctl.stop();
+          } else if (ev.type === "stt-end") {
+            const text = String((d.stt_output && d.stt_output.text) || "").trim();
+            if (text) { gotText = true; cb("onText", text); }
+          } else if (ev.type === "error") {
+            if (!gotText) cb("onError", d.code === "stt-no-text-recognized" ? "nothing_heard" : "failed");
+            gotText = true;
+            endRun();
+          } else if (ev.type === "run-end") {
+            if (!gotText) cb("onError", "nothing_heard");
+            endRun();
+          }
+        }, { type: "assist_pipeline/run", start_stage: "stt", end_stage: "stt", pipeline: ready.pipeline, input: { sample_rate: RATE } });
+        Promise.resolve(unsub).catch(() => { cb("onError", "failed"); endRun(); });
+      })().catch(() => { cb("onError", "failed"); endRun(); });
+      return ctl;
+    }
+    return { start, check, micPossible, toPcm16, _reset: () => { cached = null; } };
+  })();
+}
 // FH-EINK END
 /* Family Hub Companion (2026.11.1) - a child's own bedside screen.
  *
@@ -1221,7 +1604,7 @@ if (!window.__fhHolidayTheme) {
     const vars = {
       "--c-bg": c.bg, "--c-card": rgba(c.card, op), "--c-border": c.border, "--c-text": c.text, "--c-sub": c.textSecondary,
       "--c-accent": c.accent, "--c-accent-text": c.accentText, "--c-soft": rgba(c.surfaceAlt, Math.min(1, op + 0.1)),
-      "--c-blur": blur + "px", "--c-img": "none", "--c-img-size": "cover", "--c-img-pos": "center",
+      "--c-blur": blur + "px", "--c-blur-filter": blur > 0 ? "blur(" + blur + "px)" : "none", "--c-img": "none", "--c-img-size": "cover", "--c-img-pos": "center",
     };
     const bg = t.background;
     if (bg && typeof bg.image === "string" && bg.image) {
@@ -1596,9 +1979,14 @@ if (!window.__fhHolidayTheme) {
       if (!this._hass || !this._hass.states || !this._hass.states[ent]) { this._forecast = null; return; }
       if (this._forecastAt && Date.now() - this._forecastAt < 30 * 60000) return;
       this._forecastAt = Date.now();
+      // #59: only a forecast type the entity offers (NWS has no daily one)
+      const fx = window.__fhForecast;
+      const ftype = fx ? fx.type(this._hass.states[ent]) : "daily";
+      if (!ftype) { this._forecast = null; return; }
       try {
-        const r = await this._ws({ type: "call_service", domain: "weather", service: "get_forecasts", service_data: { type: "daily" }, target: { entity_id: ent }, return_response: true });
-        const f = r && r.response && r.response[ent] && r.response[ent].forecast;
+        const r = await this._ws({ type: "call_service", domain: "weather", service: "get_forecasts", service_data: { type: ftype }, target: { entity_id: ent }, return_response: true });
+        const raw = r && r.response && r.response[ent] && r.response[ent].forecast;
+        const f = fx && Array.isArray(raw) ? fx.toDaily(raw, ftype) : raw;
         this._forecast = Array.isArray(f) && f.length ? f[0] : null;
       } catch (e) {
         this._forecast = null;
@@ -1751,8 +2139,9 @@ if (!window.__fhHolidayTheme) {
       const unit = String(a.temperature_unit || "").indexOf("F") >= 0 ? "F" : "C";
       const toC = (v) => (unit === "F" ? (v - 32) * 5 / 9 : v);
       const now = Number(a.temperature);
-      const low = Number(f.templow);
-      const high = Number(f.temperature);
+      // (a missing value stays missing - Number(null) would read as 0 degrees)
+      const low = f.templow == null ? NaN : Number(f.templow);
+      const high = f.temperature == null ? NaN : Number(f.temperature);
       const cold = toC(isFinite(low) ? Math.min(low, isFinite(now) ? now : low) : now);
       const warm = toC(isFinite(high) ? high : now);
       const cond = String(f.condition || st.state || "");
@@ -1956,7 +2345,7 @@ if (!window.__fhHolidayTheme) {
         try { vars = JSON.parse(localStorage.getItem(key) || "null"); } catch (e) { vars = null; }
         if (!vars || typeof vars !== "object") vars = null;
       }
-      const names = ["--c-bg", "--c-card", "--c-border", "--c-text", "--c-sub", "--c-accent", "--c-accent-text", "--c-soft", "--c-blur", "--c-img", "--c-img-size", "--c-img-pos", "--c-font"];
+      const names = ["--c-bg", "--c-card", "--c-border", "--c-text", "--c-sub", "--c-accent", "--c-accent-text", "--c-soft", "--c-blur", "--c-blur-filter", "--c-img", "--c-img-size", "--c-img-pos", "--c-font"];
       names.forEach((n) => { if (vars && vars[n]) wrap.style.setProperty(n, vars[n]); else wrap.style.removeProperty(n); });
       const themed = !!vars;
       const font = !!(vars && vars["--c-font"]);
@@ -3790,7 +4179,7 @@ if (!window.__fhHolidayTheme) {
         // keep their own colours
         ".themed.m-day{background-color:var(--c-bg);background-image:var(--c-img);background-size:var(--c-img-size);background-position:var(--c-img-pos);color:var(--c-text)}",
         ".themed-font.m-day{font-family:var(--c-font)}",
-        ".themed.m-day .tm-own,.themed.m-day .card,.themed.m-day .md-row,.themed.m-day .wt,.themed.m-day .rw,.themed.m-day .tm,.themed.m-day .rm,.themed.m-day .ask-n{background:var(--c-card);color:var(--c-text);box-shadow:0 0 0 1px var(--c-border);-webkit-backdrop-filter:blur(var(--c-blur));backdrop-filter:blur(var(--c-blur))}",
+        ".themed.m-day .tm-own,.themed.m-day .card,.themed.m-day .md-row,.themed.m-day .wt,.themed.m-day .rw,.themed.m-day .tm,.themed.m-day .rm,.themed.m-day .ask-n{background:var(--c-card);color:var(--c-text);box-shadow:0 0 0 1px var(--c-border);-webkit-backdrop-filter:var(--c-blur-filter, none);backdrop-filter:var(--c-blur-filter, none)}",
         ".themed.m-day .info,.themed.m-day .inf,.themed.m-day .tm-q,.themed.m-day .goal,.themed.m-day .wk,.themed.m-day .md-chip,.themed.m-day .trophy,.themed.m-day .wsec-h,.themed.m-day .ask-btn{background:var(--c-soft);color:var(--c-text)}",
         ".themed.m-day .wt-pic{background-color:var(--c-soft)}.themed.m-day .vt-bg{fill:var(--c-card);stroke:var(--c-border)}",
         ".themed.m-day .c-txt span,.themed.m-day .clock-date,.themed.m-day .goal-txt span,.themed.m-day .md-time,.themed.m-day .wk-d,.themed.m-day .tm-min,.themed.m-day .rm-st,.themed.m-day .rw-cost,.themed.m-day .wsec-n,.themed.m-day .p-note{color:var(--c-sub);opacity:1}",

@@ -45,7 +45,8 @@
         "description": "Koppel een zelf gehoste Grocy-installatie voor Grocy-recepten bij je maaltijden, de receptweergave en receptimport, een boodschappenlijst uit de maaltijden van de week, je Grocy-boodschappenlijst, de voorraad op de kaart Mijn voorraad en de lijsten Bijna over de datum en Lage voorraad. Laat beide velden leeg als je Grocy niet gebruikt; je kunt het later toevoegen via Configureren.",
         "data": {
           "grocy_url": "Grocy-URL (bijv. http://homeassistant.local:9192)",
-          "grocy_api_key": "Grocy API-sleutel"
+          "grocy_api_key": "Grocy API-sleutel",
+          "grocy_verify_ssl": "Beveiligingscertificaat van Grocy controleren (uitzetten voor een Grocy via HTTPS met een eigen, zelfondertekend certificaat)"
         }
       },
       "notifications": {
@@ -81,6 +82,7 @@
           "settings": "Family Hub-instellingen",
           "reminders": "Agendaherinneringen",
           "grocy": "Grocy",
+          "mealie": "Mealie (bèta)",
           "test_notify": "Een melding testen",
           "upcoming": "Komende meldingen",
           "restore_backup": "Een back-up terugzetten",
@@ -96,7 +98,8 @@
         "description": "Optioneel: koppel een zelf gehoste Grocy-installatie voor Grocy-recepten bij je maaltijden, de receptweergave en receptimport, een boodschappenlijst uit de maaltijden van de week, je Grocy-boodschappenlijst, de voorraad op de kaart Mijn voorraad en de lijsten Bijna over de datum en Lage voorraad. Laat beide velden leeg als je Grocy niet gebruikt. De API-sleutel wordt hier opgeslagen, in de instellingen van de Family Hub-integratie - niet in de instellingen van de kaart.",
         "data": {
           "grocy_url": "Grocy-URL (bijv. http://homeassistant.local:9192)",
-          "grocy_api_key": "Grocy API-sleutel"
+          "grocy_api_key": "Grocy API-sleutel",
+          "grocy_verify_ssl": "Beveiligingscertificaat van Grocy controleren (uitzetten voor een Grocy via HTTPS met een eigen, zelfondertekend certificaat)"
         }
       },
       "reminders": {
@@ -171,6 +174,17 @@
           "update_restart_now": "Home Assistant nu herstarten",
           "update_restart_later": "Later (Instellingen > Systeem > Herstarten)"
         }
+      },
+      "mealie": {
+        "title": "Mealie (bèta)",
+        "description": "⚠️ BÈTA: Mealie-ondersteuning is nieuw en wordt nog getest. Het kan veranderen, en het synchroniseren van het maaltijdplan kan maaltijden in Family Hub en Mealie wijzigen of verwijderen. Maak eerst een back-up (Configureren → Back-up herstellen toont de geschiedenis) en meld problemen op GitHub.\n\nAls het aan staat: je Mealie-recepten staan in de Receptendoos (en in de zoekfunctie), de ingrediënten van een recept kunnen op een Mealie-boodschappenlijst, en Recept importeren kan een link direct in Mealie opslaan. Maak in Mealie een API-token aan via je profiel → API Tokens.",
+        "data": {
+          "mealie_enabled": "Mealie inschakelen (bèta)",
+          "mealie_url": "Mealie-URL (bijv. http://homeassistant.local:9925)",
+          "mealie_token": "Mealie API-token (leeg laten om het opgeslagen token te houden)",
+          "mealie_verify_ssl": "Beveiligingscertificaat van Mealie controleren (uitzetten voor HTTPS met een zelfondertekend certificaat)",
+          "mealie_sync_mealplan": "Maaltijdplan in beide richtingen synchroniseren (bèta)"
+        }
       }
     },
     "abort": {
@@ -186,7 +200,9 @@
       "update_failed": "Kon de update niet installeren: {error}",
       "invalid_target": "\"{target}\" is geen geldig meldingsdoel - het moet eruitzien als notify.mobile_app_iets.",
       "test_failed": "Kon de testmelding niet versturen: {error}",
-      "invalid_backup_file": "Dat bestand lijkt geen Family Hub-back-upexport te zijn: {error}. Zorg dat je een .json-bestand uploadt dat met de stap Een back-up exporteren van Family Hub is gemaakt."
+      "invalid_backup_file": "Dat bestand lijkt geen Family Hub-back-upexport te zijn: {error}. Zorg dat je een .json-bestand uploadt dat met de stap Een back-up exporteren van Family Hub is gemaakt.",
+      "mealie_missing": "Vul de Mealie-URL en het API-token in om Mealie aan te zetten.",
+      "mealie_failed": "Kon geen verbinding maken met Mealie: {detail}"
     }
   },
   "device_automation": {
@@ -197,6 +213,17 @@
     }
   },
   "fh_ui": {
+    "dictation": {
+      "button": "Dicteren",
+      "listening": "Ik luister… tik op de microfoon als je klaar bent.",
+      "thinking": "Ik zoek uit wat je zei…",
+      "insecure": "De microfoon werkt alleen als Home Assistant via https of in de Home Assistant-app is geopend.",
+      "no_stt": "Stel spraak-naar-tekst in bij Home Assistant (Instellingen > Spraakassistenten) om de microfoon te gebruiken.",
+      "no_assist": "Assist van Home Assistant is niet beschikbaar, dus de microfoon kan niet worden gebruikt.",
+      "mic_denied": "Family Hub mag de microfoon niet gebruiken. Sta het toe in de browser- of app-instellingen.",
+      "nothing_heard": "Dat verstond ik niet. Tik op de microfoon en probeer het opnieuw.",
+      "failed": "Dicteren werkte niet. Probeer het opnieuw."
+    },
     "nav": {
       "legend_events": "Afspraken",
       "legend_reminders": "Herinneringen",
@@ -430,7 +457,10 @@
       "delete_scope_title": "Welke afspraken verwijderen?",
       "saved_untick": "Alles uitvinken",
       "saved_rule": "Bij elke afspraak met de naam ‘%name%’",
-      "saved_stop": "Stoppen"
+      "saved_stop": "Stoppen",
+      "start_label": "Begin",
+      "end_label": "Einde",
+      "end_before_start": "Het einde kan niet vóór het begin liggen."
     },
     "more_menu_tpl": {
       "blank_name": "Leeg",
@@ -638,6 +668,10 @@
       "goals_show_on_hint": "Klusjespagina zet de doelen van elke persoon in diens eigen kolom van het Klusjesbord, met de acties Voortgang loggen/Goedkeuren/Terugsturen direct erbij. Beloningenpagina voegt een sectie Doelen toe aan de Beloningenpagina naast de sterrencatalogus.",
       "confetti_label": "Confetti als een klusje af is",
       "confetti_hint": "Laat een korte confetti-animatie over het scherm knallen zodra iemand een klusje afvinkt op het Klusjesbord.",
+      "approvals_wait_label": "Goedkeuringen van eerdere dagen",
+      "approvals_wait_wait": "Wachten op een volwassene",
+      "approvals_wait_auto": "Vanzelf goedkeuren",
+      "approvals_wait_hint": "Als een terugkerend klusje of een routine-onderdeel de volgende dag nog op goedkeuring wacht. Wachten: de sterren wachten in \"Wachten nog van eerdere dagen\" op het klusjesbord tot iemand goedkeurt of afwijst. Vanzelf goedkeuren: de sterren worden zonder controle gegeven.",
       "danger_zone_label": "Gevarenzone (alleen beheerders)",
       "clear_all_chores": "Alle klusjes wissen",
       "clear_all_goals": "Alle doelen wissen",
@@ -839,6 +873,13 @@
       "devices_identify_sent": "Verstuurd - kijk op het scherm van dat apparaat",
       "devices_identify_all_sent": "Verstuurd - kijk op het scherm van elk apparaat",
       "devices_identify_failed": "Identificeren mislukt",
+      "devices_forget": "Vergeten",
+      "devices_forget_hint": "Verwijdert de instellingen van dit apparaat en zijn entiteiten uit Home Assistant. Het komt terug als het Family Hub weer opent.",
+      "devices_forget_confirm": "Tik nogmaals om te vergeten",
+      "devices_forget_old": "Apparaten vergeten die 30 dagen niet gezien zijn",
+      "devices_forgotten": "Vergeten",
+      "devices_forget_none": "Niets te vergeten",
+      "devices_forget_failed": "Kon het apparaat niet vergeten",
       "devices_apply": "Toepassen",
       "section_holiday_backgrounds": "Feestdagachtergronden",
       "holiday_backgrounds_hint": "Toon een foto op een feestdag of speciale dag - normaal alleen achter de kolom van die dag, of vink \"Schermvullend\" aan om de hele kaart over te nemen voor alleen die dag, de hele week of de hele maand. Als twee ingeschakelde feestdagen op dezelfde dag het scherm willen, wint de meest specifieke (een dag gaat voor een week, een week voor een maand), en bij gelijkspel wint degene waarvan de datum het dichtst bij vandaag ligt. Zet hieronder een van de feestdagen aan, of voeg een eigen datum toe.",
@@ -1617,7 +1658,12 @@
       "try_this_one": "Probeer deze",
       "nudge_hint": "Duwtjes noemen één klusje tegelijk, het snelste, en zien er nooit twee keer achter elkaar hetzelfde uit. Zacht: tot 2 per dag. Meer: tot 3. Ze komen op hun telefoon (of om de beurt op hun Companion-scherm), met Start een timer van 5 minuten, Ruil voor een ander en Vandaag niet. Worden er twee genegeerd, dan stoppen ze voor die dag. Eén afmaken kan een \"nog één?\" opleveren.",
       "daily_time_weekdays": "Uitdeeltijd, maandag tot vrijdag",
-      "daily_time_weekends": "Uitdeeltijd, zaterdag en zondag"
+      "daily_time_weekends": "Uitdeeltijd, zaterdag en zondag",
+      "waiting_approvals": "%n% wachten nog van eerdere dagen",
+      "waiting_kind_routine": "Routine",
+      "waiting_kind_chore": "Klusje",
+      "waiting_decline": "Afwijzen",
+      "waiting_failed": "Dat lukte niet - probeer het opnieuw."
     },
     "daily_digest": {
       "title": "Dagelijks overzicht",
@@ -2076,6 +2122,7 @@
         "layout_heading": "Indeling",
         "loading": "Laden…",
         "no_grocy_lists": "Nog geen Grocy-boodschappenlijsten gevonden.",
+        "grocy_error": "Family Hub kon Grocy niet bereiken ({error}). Gebruikt Grocy HTTPS met een eigen certificaat, zet dan \"Beveiligingscertificaat van Grocy controleren\" uit onder Instellingen → Apparaten & diensten → Family Hub → Configureren → Grocy.",
         "no_todo_lists": "Nog geen takenlijsten gevonden op deze Home Assistant-installatie.",
         "todo_lists_heading": "Takenlijsten",
         "wishlist_check_title": "Toon deze lijst als verlanglijst - afbeelding, link en beschrijving per item, met claimen.",
@@ -2601,7 +2648,7 @@
       "divider": "+ Scheidingslijn",
       "photo": "+ Foto",
       "add_recipe": "Recept toevoegen",
-      "search_recipes": "🔍 Recepten zoeken...",
+      "search_recipes": "🔍 Recepten of ingrediënten zoeken...",
       "fewer_servings": "Minder porties",
       "more_servings": "Meer porties",
       "e_g_dinner": "bijv. Avondeten",
@@ -2672,6 +2719,11 @@
       "card_color": "Kaartkleur",
       "repeat_weekly_until_turned_off_or": "🔁 Wekelijks herhalen (tot uitgezet of voor één week overschreven)",
       "leftovers": "♻️ Restjes",
+      "leftovers_which_meal": "Welke maaltijd",
+      "leftovers_add_to_day": "Aan deze dag toevoegen",
+      "leftovers_another_meal": "+ Andere maaltijd…",
+      "leftovers_new_meal_placeholder": "Naam van de maaltijd, bijv. Lunch",
+      "leftovers_type_meal_name": "Typ een naam voor de nieuwe maaltijd op %0%.",
       "also_show_this_meal_on": "Deze maaltijd ook tonen op:",
       "pick_any_day_s_they_don_t_need_to_be_in": "Kies willekeurige dag(en) - ze hoeven niet achter elkaar te liggen.",
       "move_to_another_week": "📅 Naar een andere week verplaatsen",
@@ -3173,7 +3225,22 @@
       "chore_due_help": "Laat leeg als het nooit te laat is.",
       "chore_start_later": "Later beginnen",
       "chore_start_help": "Niemand kan het eerder doen. Leeg: meteen.",
-      "chore_due_after_start": "De deadline moet na de start liggen."
+      "chore_due_after_start": "De deadline moet na de start liggen.",
+      "loading_recipe_from_mealie": "Recept laden uit Mealie (bèta)…",
+      "mealie_is_off": "Mealie (bèta) staat uit - zet het aan via Instellingen > Apparaten & diensten > Family Hub > Configureren > Mealie (bèta).",
+      "couldn_t_load_this_recipe_from_mealie": "Kon dit recept niet laden uit Mealie: %0%",
+      "couldn_t_reach_mealie": "Kon Mealie niet bereiken.",
+      "open_in_mealie": "🔗 Openen in Mealie",
+      "no_mealie_shopping_lists": "Nog geen boodschappenlijsten in Mealie.",
+      "adding_to_mealie": "Toevoegen aan Mealie…",
+      "added_to_the_mealie_list": "Toegevoegd aan %0% in Mealie.",
+      "couldn_t_add_to_mealie": "Kon niet toevoegen aan Mealie: %0%",
+      "add_to_mealie_list": "🛒 Ingrediënten op deze Mealie-lijst zetten",
+      "save_straight_to_mealie": "🥕 Direct in Mealie opslaan",
+      "paste_a_recipe_link_first": "Plak eerst een receptlink.",
+      "saving_to_mealie": "Mealie leest het recept…",
+      "saved_to_mealie": "\"%0%\" opgeslagen in Mealie - het staat nu in je Receptendoos.",
+      "couldn_t_save_to_mealie": "Mealie kon die link niet importeren: %0%"
     },
     "privacy": {
       "locked_label": "Privacymodus staat aan - tik om te ontgrendelen",
@@ -3614,7 +3681,8 @@
       "copied_week": "%n% maaltijden van vorige week gekopieerd%skip%.",
       "copied_week_skip": " (%n% plekken hadden er al een)",
       "copied_none": "Niets te kopiëren - vorige week had geen maaltijden op de lege plekken.",
-      "spot_taken": "Daar staat al een maaltijd - verplaats of wis die eerst."
+      "spot_taken": "Daar staat al een maaltijd - verplaats of wis die eerst.",
+      "resize_days": "Sleep om de laatste dag te wijzigen"
     },
     "breaks": {
       "title": "🏖️ Vakanties & vrije dagen",

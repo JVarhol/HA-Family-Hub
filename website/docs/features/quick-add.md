@@ -39,6 +39,16 @@ Open the calendar's **⋮ More** menu and pick **⚡ Quick Add**.
 - **Add** (or Enter) saves it, shows what was added, and clears the box for the next one.
 - Admins can move or hide it like any other More menu item (Settings → More menu). It starts at the top of the menu.
 
+## Say it instead of typing (2026.12.4+)
+
+Tap the **🎤** next to the box and say the line. When you stop talking (or tap the 🎤 again), the words go in the box and get the same preview. Nothing is added until you tap **Add**.
+
+**Add event** has a 🎤 next to its title too. Say "Dentist Tuesday at 3 for Emma" and it fills in the title, the date, the start and end times (an hour, unless you say otherwise) and ticks Emma. Check it and tap **Save**. Words it can't place stay in the title.
+
+- It uses the speech-to-text you've set up in Home Assistant (**Settings → Voice assistants**), such as Home Assistant Cloud, Whisper or another speech engine, through your preferred assistant. Family Hub doesn't send your voice anywhere else.
+- The microphone only works when Home Assistant is opened over **https**, or in the Home Assistant app. On a plain `http://` address the 🎤 says so.
+- The first time, the browser or app asks to use the microphone. If you said no, the 🎤 tells you where to allow it.
+
 ## With Assist (chat and voice)
 
 Quick Add also works in Home Assistant's **Assist**: the chat in the app, and any voice assistant using Home Assistant's own agent. Start with one of these:
