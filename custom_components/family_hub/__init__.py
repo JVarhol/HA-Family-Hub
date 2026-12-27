@@ -3814,16 +3814,26 @@ async def _ws_set_recipes(
                 continue
             recipes.append(r)
             sent_ids.add(gid)
-        # 2026.12.4: the same for a Mealie recipe the Mealie (Beta) sync just added
-        sent_slugs = {r.get("mealieSlug") for r in recipes if isinstance(r, dict) and r.get("mealieSlug")}
+        # A card loaded before a Mealie rename or id backfill can still send the old slug or no id.
+        sent_by_uid = {r["uid"]: r for r in recipes if isinstance(r, dict) and r.get("uid")}
+        sent_by_id = {r["mealieId"]: r for r in recipes if isinstance(r, dict) and r.get("mealieId")}
+        sent_by_slug = {r["mealieSlug"]: r for r in recipes if isinstance(r, dict) and r.get("mealieSlug")}
         for r in stored.get("recipes", []) or []:
-            if not isinstance(r, dict) or not r.get("mealieSlug") or r.get("mealieSlug") in sent_slugs:
+            if not isinstance(r, dict) or not r.get("mealieSlug"):
+                continue
+            mid = r.get("mealieId")
+            sent = sent_by_id.get(mid) or sent_by_uid.get(r.get("uid")) or sent_by_slug.get(r["mealieSlug"])
+            if sent and (not mid or not sent.get("mealieId") or sent["mealieId"] == mid):
+                if mid:
+                    sent["mealieId"] = mid
+                    if sent.get("mealieSlug") != r["mealieSlug"]:
+                        sent.update(mealieSlug=r["mealieSlug"], name=r["name"], link=r["link"])
                 continue
             synced = dt_util.parse_datetime(str(r.get("syncedAt") or ""))
             if synced is None or synced < cutoff:
                 continue
             recipes.append(r)
-            sent_slugs.add(r.get("mealieSlug"))
+            sent_by_slug[r["mealieSlug"]] = r
     except Exception:  # noqa: BLE001 - saving what was sent is still right
         pass
     await store.async_save({"recipes": recipes, "migrated": True})

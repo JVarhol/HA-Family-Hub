@@ -187,7 +187,7 @@ def async_register_all(hass: HomeAssistant) -> None:
 # --- Recipe Box ---------------------------------------------------------------------------------------------------------
 
 async def sync_recipes_to_recipe_box(hass: HomeAssistant) -> bool:
-    """Every Mealie recipe in the Recipe Box, matched by mealieSlug - adds and renames only, like Grocy's sync: the
+    """Every Mealie recipe in the Recipe Box, matched by Mealie id - adds and renames only, like Grocy's sync: the
     household's own rating, category, picture and notes are never touched, and nothing is deleted."""
     client = _client(hass)
     data = _entry_data(hass)
@@ -204,26 +204,50 @@ async def sync_recipes_to_recipe_box(hass: HomeAssistant) -> bool:
     if not stored.get("migrated"):
         return False
     recipes = list(stored.get("recipes", []))
-    by_slug = {r.get("mealieSlug"): r for r in recipes if isinstance(r, dict) and r.get("mealieSlug")}
+    by_id = {}
+    by_slug = {}
+    for r in recipes:
+        if not isinstance(r, dict):
+            continue
+        if r.get("mealieId"):
+            by_id[r["mealieId"]] = r
+        if r.get("mealieSlug"):
+            by_slug[r["mealieSlug"]] = r
+        elif slug := slug_from_link(client.url, str(r.get("link") or "")):
+            by_slug.setdefault(slug, r)
     changed = False
     for it in items:
         slug, name = it.get("slug"), str(it.get("name") or "").strip()
         if not slug or not name:
             continue
         link = client.recipe_link(slug, about.get("group_slug") or "home", about.get("major") or 2)
-        existing = by_slug.get(slug)
+        # Mealie changes the slug on rename. Only use it to adopt older entries or when the API omits the id.
+        recipe_id = it.get("id")
+        existing = by_id.get(recipe_id)
+        if existing is None:
+            candidate = by_slug.get(slug)
+            if candidate and (not recipe_id or not candidate.get("mealieId")):
+                existing = candidate
         if existing is None:
             cats = it.get("recipeCategory") or []
-            recipes.append({
-                "uid": f"rcp_{uuid.uuid4().hex[:12]}", "name": name, "description": str(it.get("description") or "")[:500],
-                "link": link, "rating": None, "grocyRecipeId": None, "mealieSlug": slug,
+            existing = {
+                "uid": f"rcp_{uuid.uuid4().hex[:12]}", "description": str(it.get("description") or "")[:500],
+                "rating": None, "grocyRecipeId": None,
                 "category": (cats[0].get("name") if cats and isinstance(cats[0], dict) else "") or "",
                 "image": client.image_url(str(it.get("id") or "")) if it.get("image") else "",
                 "syncedAt": dt_util.utcnow().isoformat(),
-            })
-            changed = True
-        elif existing.get("name") != name or existing.get("link") != link:
-            existing["name"], existing["link"] = name, link
+            }
+            recipes.append(existing)
+        fields = {"name": name, "link": link, "mealieSlug": slug}
+        if recipe_id:
+            fields["mealieId"] = recipe_id
+            by_id[recipe_id] = existing
+        old_slug = existing.get("mealieSlug")
+        if old_slug != slug and by_slug.get(old_slug) is existing:
+            del by_slug[old_slug]
+        by_slug[slug] = existing
+        if any(existing.get(key) != value for key, value in fields.items()):
+            existing.update(fields)
             changed = True
     if changed:
         await store.async_save({"recipes": recipes, "migrated": True})
