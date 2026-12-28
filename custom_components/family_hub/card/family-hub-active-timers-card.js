@@ -1025,7 +1025,11 @@ class FamilyHubActiveTimersCard extends HTMLElement {
   _formatTimerLength(minutes) {
     const m = Number(minutes) || 0;
     if (m >= 60 && m % 60 === 0) return `${m / 60}h`;
-    if (m > 60) return `${Math.floor(m / 60)}h${Math.round(m % 60)}m`;
+    if (m > 60) {
+      // round the whole length first: 119.98 minutes must read 2h, not 1h60m
+      const totalMinutes = Math.round(m);
+      return totalMinutes % 60 === 0 ? `${totalMinutes / 60}h` : `${Math.floor(totalMinutes / 60)}h${totalMinutes % 60}m`;
+    }
     const totalSeconds = Math.round(m * 60);
     if (totalSeconds < 60) return `${totalSeconds}s`;
     const wholeMinutes = Math.floor(totalSeconds / 60);
