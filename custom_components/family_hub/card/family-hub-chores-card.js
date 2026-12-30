@@ -1670,7 +1670,8 @@ if (!window.__familyHubScreenSaver) {
     // this used to call resetIdleTimer() unconditionally on every single poll tick (startPolling, every 60s)
     function maybeResetIdleTimer() {
       const key = JSON.stringify(getSettings().screenSaver || null);
-      if (key === settingsSnapshot) return;
+      // unchanged settings only count as handled while a countdown exists - see the calendar card's _maybeResetScreenSaverIdleTimer
+      if (key === settingsSnapshot && (idleTimer || !applicable())) return;
       settingsSnapshot = key;
       resetIdleTimer();
     }

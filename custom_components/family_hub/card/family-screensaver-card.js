@@ -2177,7 +2177,8 @@ class FamilyScreensaverCard extends HTMLElement {
   // same fix as the full calendar card's own _maybeResetScreenSaverIdleTimer - this card's 60s settings poll
   _maybeResetScreenSaverIdleTimer() {
     const key = JSON.stringify(this._getSettings().screenSaver || null);
-    if (key === this._screenSaverSettingsSnapshot) return;
+    // unchanged settings only count as handled while a countdown exists - it may not have been startable last time (user not known yet, card off the page)
+    if (key === this._screenSaverSettingsSnapshot && (this._screenSaverTimer || !this._screenSaverApplicable())) return;
     this._screenSaverSettingsSnapshot = key;
     this._resetScreenSaverIdleTimer();
   }

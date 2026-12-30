@@ -22824,7 +22824,8 @@ return false;
 // the settings poll (_startPolling, every 60s) used to call _resetScreenSaverIdleTimer() unconditionally on every single tick
 _maybeResetScreenSaverIdleTimer() {
 const key = JSON.stringify(this._getSettings().screenSaver || null);
-if (key === this._screenSaverSettingsSnapshot) return;
+// unchanged settings only count as handled while a countdown exists - it may not have been startable last time (user not known yet, card off the page)
+if (key === this._screenSaverSettingsSnapshot && (this._screenSaverTimer || !this._screenSaverApplicable())) return;
 this._screenSaverSettingsSnapshot = key;
 this._resetScreenSaverIdleTimer();
 }
