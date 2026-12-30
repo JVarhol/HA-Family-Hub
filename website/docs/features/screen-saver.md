@@ -41,7 +41,7 @@ Open Settings → General → Screen Saver → **Widgets on the screensaver**. *
 
 | Widget | Shows |
 |---|---|
-| **Clock** | **Big digits**, **Stacked** (weekday, time, date, like a smart display), **Minimal** (time · weekday) or a **Clock face**. Seconds and the date are optional. 12 or 24 hours follows Home Assistant unless you pick one. |
+| **Clock** | **Big digits**, **Stacked** (weekday, time, date, like a smart display), **Minimal** (time · weekday) or a **Clock face**. Seconds, the date and the blinking colon are optional. 12 or 24 hours follows Home Assistant unless you pick one. |
 | **Weather** | The icon, temperature and condition. Optionally today's high and low, or the next 3 days. |
 | **Clock & weather** | The time with "☀️ 64° · Tuesday, October 27" under it, as one piece. |
 | **Next up** | The next 1 to 3 events from everyone's calendars (or the ones you list), with each person's picture, and "Now" for one that's on. Hidden in Discreet Mode. |

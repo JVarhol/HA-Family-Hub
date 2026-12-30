@@ -3396,6 +3396,7 @@
       "clock_analog": "Cadran",
       "show_seconds": "Afficher les secondes",
       "show_date": "Afficher la date",
+      "blink_colon": "Deux-points clignotants",
       "weather_entity": "Entité météo",
       "weather_show": "Afficher",
       "weather_now": "Maintenant",

@@ -3396,6 +3396,7 @@
       "clock_analog": "Esfera",
       "show_seconds": "Mostrar segundos",
       "show_date": "Mostrar la fecha",
+      "blink_colon": "Dos puntos parpadeantes",
       "weather_entity": "Entidad del tiempo",
       "weather_show": "Mostrar",
       "weather_now": "Ahora",

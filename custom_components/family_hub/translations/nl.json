@@ -3396,6 +3396,7 @@
       "clock_analog": "Wijzerplaat",
       "show_seconds": "Seconden tonen",
       "show_date": "De datum tonen",
+      "blink_colon": "Knipperende dubbele punt",
       "weather_entity": "Weer-entiteit",
       "weather_show": "Tonen",
       "weather_now": "Nu",

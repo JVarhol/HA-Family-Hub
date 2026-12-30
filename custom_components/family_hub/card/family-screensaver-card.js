@@ -102,9 +102,9 @@ function normalizeOptions(ss) {
 }
 function defaultConfig(kind) {
   switch (kind) {
-    case "clock": return { type: "fh-clock", style: "digits", seconds: false, date: true, format: "auto" };
+    case "clock": return { type: "fh-clock", style: "digits", seconds: false, date: true, blink: true, format: "auto" };
     case "weather": return { type: "fh-weather", entity: "", show: "hilo" };
-    case "clockweather": return { type: "fh-clockweather", entity: "", format: "auto" };
+    case "clockweather": return { type: "fh-clockweather", entity: "", blink: true, format: "auto" };
     case "nextup": return { type: "fh-nextup", count: 2, calendars: [] };
     case "entity": return { type: "fh-entity", entity: "", name: "", tap: false };
     case "camera": return { type: "fh-camera", entity: "", trigger: "", hold: 30 };
@@ -227,6 +227,7 @@ const CSS = `
 .fh-ss-time .colon { display: inline-block; animation: fhSsBlink 2s ease-in-out infinite; margin: 0 -0.02em; position: relative; top: -0.06em; }
 .fh-ss-time .ap { font-size: 0.28em; font-weight: 400; letter-spacing: 0.02em; margin-left: 0.18em; vertical-align: 0.12em; opacity: 0.85; }
 .fh-ss-time .sec { font-size: 0.36em; font-weight: 300; margin-left: 0.12em; opacity: 0.75; }
+.fh-ss-time .colon.steady { animation: none; }
 @keyframes fhSsBlink { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .fh-ss-date { font-size: calc(var(--u) * 3.6 * var(--k)); font-weight: 400; opacity: 0.92; margin-top: calc(var(--u) * 1.2 * var(--k)); letter-spacing: 0.01em; white-space: nowrap; }
 .fh-ss-clock.st-stacked .fh-ss-time { font-size: calc(var(--u) * 14 * var(--k)); }
@@ -477,7 +478,7 @@ class Layer {
       item.state.minimal.innerHTML = `${esc(p.h)}:${esc(p.m)}${p.ap ? ` <span style="font-size:0.6em;opacity:0.8">${esc(p.ap)}</span>` : ""}<span class="dot">·</span>${esc(fmtDate(hass, now, { weekday: "long" }))}`;
       return;
     }
-    timeEl.innerHTML = `${esc(p.h)}<span class="colon">:</span>${esc(p.m)}${p.s ? `<span class="sec">${esc(p.s)}</span>` : ""}${p.ap ? `<span class="ap">${esc(p.ap)}</span>` : ""}`;
+    timeEl.innerHTML = `${esc(p.h)}<span class="colon${c.blink === false ? " steady" : ""}">:</span>${esc(p.m)}${p.s ? `<span class="sec">${esc(p.s)}</span>` : ""}${p.ap ? `<span class="ap">${esc(p.ap)}</span>` : ""}`;
     wdEl.textContent = style === "stacked" ? fmtDate(hass, now, { weekday: "long" }) : "";
     wdEl.style.display = style === "stacked" ? "" : "none";
     const showDate = w.kind === "clockweather" ? false : c.date !== false;
@@ -1132,17 +1133,18 @@ class Editor {
     const uid = Math.random().toString(36).slice(2, 7);
     const entityField = (key, label, domains, help) => `<div class="fh-sse-f"><label>${esc(label)}</label><input type="text" data-c="${key}" value="${esc(c[key] || "")}" list="fh-sse-dl-${key}-${uid}" placeholder="${esc(domains ? domains[0] + "." : "")}…"><datalist id="fh-sse-dl-${key}-${uid}">${this._entityOptions(domains)}</datalist>${help ? `<div class="fh-sse-hint">${esc(help)}</div>` : ""}</div>`;
     const select = (key, label, opts) => `<div class="fh-sse-f"><label>${esc(label)}</label><select data-c="${key}">${opts.map(([v, n]) => `<option value="${v}"${String(c[key]) === String(v) ? " selected" : ""}>${esc(n)}</option>`).join("")}</select></div>`;
-    const check = (key, label) => `<label class="fh-sse-check"><input type="checkbox" data-c="${key}"${c[key] ? " checked" : ""}> <span>${esc(label)}</span></label>`;
+    const check = (key, label) => `<label class="fh-sse-check"><input type="checkbox" data-c="${key}"${(c[key] ?? defaultConfig(d.kind)[key]) ? " checked" : ""}> <span>${esc(label)}</span></label>`;
     const fmt = select("format", t("ss.time_format", "Time format"), [["auto", t("ss.format_auto", "Like Home Assistant")], ["12", "12-hour"], ["24", "24-hour"]]);
+    const blink = check("blink", t("ss.blink_colon", "Blinking colon"));
     let fields = "";
     if (d.kind === "clock") {
       fields = select("style", t("ss.clock_style", "Style"), [["digits", t("ss.clock_digits", "Big digits")], ["stacked", t("ss.clock_stacked", "Stacked: weekday, time, date")], ["minimal", t("ss.clock_minimal", "Minimal: time · weekday")], ["analog", t("ss.clock_analog", "Clock face")]])
-        + fmt + check("seconds", t("ss.show_seconds", "Show seconds")) + check("date", t("ss.show_date", "Show the date"));
+        + fmt + check("seconds", t("ss.show_seconds", "Show seconds")) + check("date", t("ss.show_date", "Show the date")) + blink;
     } else if (d.kind === "weather") {
       fields = entityField("entity", t("ss.weather_entity", "Weather entity"), ["weather"])
         + select("show", t("ss.weather_show", "Show"), [["now", t("ss.weather_now", "Now")], ["hilo", t("ss.weather_hilo", "Now, with today's high and low")], ["days3", t("ss.weather_days3", "Now and the next 3 days")]]);
     } else if (d.kind === "clockweather") {
-      fields = entityField("entity", t("ss.weather_entity", "Weather entity"), ["weather"]) + fmt;
+      fields = entityField("entity", t("ss.weather_entity", "Weather entity"), ["weather"]) + fmt + blink;
     } else if (d.kind === "nextup") {
       fields = select("count", t("ss.next_count", "How many"), [["1", "1"], ["2", "2"], ["3", "3"]])
         + `<div class="fh-sse-f"><label>${esc(t("ss.next_calendars", "Calendars"))}</label><input type="text" data-c="calendars" value="${esc((c.calendars || []).join(", "))}" placeholder="${esc(t("ss.next_calendars_all", "Everyone's (leave empty)"))}"><div class="fh-sse-hint">${esc(t("ss.next_calendars_hint", "Leave empty for everyone's calendars, or list calendar entities separated by commas."))}</div></div>`;
