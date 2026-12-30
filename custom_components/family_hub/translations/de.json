@@ -3412,6 +3412,8 @@
       "camera_trigger": "Nur zeigen, wenn (optional)",
       "camera_trigger_hint": "Eine Türklingel, ein Bewegungsmelder oder eine Ereignis-Entität. Leer lassen, um die Kamera immer zu zeigen.",
       "camera_hold": "Anzeigen für (Sekunden)",
+      "camera_position": "Sichtbarer Bildausschnitt",
+      "camera_position_hint": "Wähle die Form des Zielbildschirms und zieh dann den Rahmen auf den Teil, den du sehen möchtest.",
       "text": "Text",
       "card_json": "Kartenkonfiguration (JSON)",
       "card_json_hint": "Die Konfiguration einer beliebigen Lovelace-Karte als JSON, mit denselben Feldern wie auf einem Dashboard.",

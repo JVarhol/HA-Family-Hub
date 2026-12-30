@@ -3412,6 +3412,8 @@
       "camera_trigger": "Pokazuj tylko, gdy (opcjonalnie)",
       "camera_trigger_hint": "Dzwonek, czujnik ruchu lub encja zdarzenia. Zostaw puste, aby zawsze pokazywać kamerę.",
       "camera_hold": "Pokazuj przez (sekundy)",
+      "camera_position": "Widoczna część obrazu",
+      "camera_position_hint": "Wybierz kształt docelowego ekranu, a potem przeciągnij ramkę na część, którą chcesz widzieć.",
       "text": "Tekst",
       "card_json": "Konfiguracja karty (JSON)",
       "card_json_hint": "Konfiguracja dowolnej karty Lovelace jako JSON, z tym samym type i kluczami co na pulpicie.",

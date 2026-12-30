@@ -3412,6 +3412,8 @@
       "camera_trigger": "Mostrar solo cuando (opcional)",
       "camera_trigger_hint": "Un timbre, un sensor de movimiento o una entidad de evento. Déjalo vacío para mostrar siempre la cámara.",
       "camera_hold": "Mantenerla (segundos)",
+      "camera_position": "Parte de la imagen que se muestra",
+      "camera_position_hint": "Elige la forma de la pantalla de destino y arrastra el marco a la parte que quieres ver.",
       "text": "Texto",
       "card_json": "Configuración de la tarjeta (JSON)",
       "card_json_hint": "La configuración de cualquier tarjeta de Lovelace en JSON, con el mismo type y claves que en un panel.",
