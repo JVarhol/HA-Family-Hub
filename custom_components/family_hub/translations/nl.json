@@ -3423,6 +3423,7 @@
       "color_auto": "Automatisch",
       "color_light": "Licht",
       "color_dark": "Donker",
+      "color_theme": "Themakleur",
       "position": "Waar",
       "size": "Grootte",
       "text_color": "Tekstkleur",

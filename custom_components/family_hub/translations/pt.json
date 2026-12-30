@@ -3423,6 +3423,7 @@
       "color_auto": "Automático",
       "color_light": "Claro",
       "color_dark": "Escuro",
+      "color_theme": "Cor do tema",
       "position": "Onde",
       "size": "Tamanho",
       "text_color": "Cor do texto",

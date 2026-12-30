@@ -3423,6 +3423,7 @@
       "color_auto": "Automatisch",
       "color_light": "Hell",
       "color_dark": "Dunkel",
+      "color_theme": "Theme-Farbe",
       "position": "Wo",
       "size": "Größe",
       "text_color": "Textfarbe",
