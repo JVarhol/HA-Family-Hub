@@ -4872,12 +4872,11 @@ class FamilyHubChoresCard extends HTMLElement {
   _routineItemCardHtml(item) {
     const overdue = this._isRoutineItemOverdue(item);
     const dueBadge = item.due_time ? `<span class="routine-item-due ${overdue ? "overdue" : ""}">${overdue ? "&#9888; " : ""}${this._esc(this._formatDueTime(item.due_time))}</span>` : "";
-    const daysBadge = item.days_of_week && item.days_of_week.length ? `<span class="routine-item-days">${item.days_of_week.map((d) => this._weekdayLabel(d)).join(" ")}</span>` : "";
     // stars for completing a routine item (routine_engine.py's star_value/no_approval_required) - most items still show nothing here
     const starsBadge = item.star_value
-      ? `<span class="routine-item-stars">&#11088; ${item.star_value}${item.pending_approval ? ` - ${this._t("chores.awaiting_approval", "awaiting approval")}` : ""}</span>`
+      ? ` <span class="routine-item-stars">&#11088; ${item.star_value}${item.pending_approval ? ` - ${this._t("chores.awaiting_approval", "awaiting approval")}` : ""}</span>`
       : "";
-    const meta = dueBadge || daysBadge || starsBadge ? `<div class="routine-item-meta">${dueBadge}${daysBadge}${starsBadge}</div>` : "";
+    const meta = dueBadge ? `<div class="routine-item-meta">${dueBadge}</div>` : "";
     // Editing/removing an item is an admin/assign-permission action
     const approveBtn = item.pending_approval && this._canVerify()
       ? `<button type="button" class="routine-item-approve" data-id="${item.id}" title="${this._t("chores.approve_stars_title", "Approve stars")}">${this._t("chores.approve", "Approve")}</button>`
@@ -4895,7 +4894,7 @@ class FamilyHubChoresCard extends HTMLElement {
       <div class="routine-item-card ${item.done ? "done" : ""}${isMed ? " routine-item-med" : ""}" data-id="${item.id}">
         <input type="checkbox" class="routine-item-check" data-id="${item.id}" ${item.done ? "checked" : ""}>
         <div class="routine-item-body">
-          <div class="routine-item-title">${isMed ? `<span class="routine-item-icon" aria-hidden="true">${this._esc(item.icon || "\u{1F48A}")}</span> ` : ""}${this._esc(item.title)}${isMed && item.skipped ? ` <span class="routine-item-days">${this._t("chores.med_skipped", "skipped")}</span>` : ""}</div>
+          <div class="routine-item-title">${isMed ? `<span class="routine-item-icon" aria-hidden="true">${this._esc(item.icon || "\u{1F48A}")}</span> ` : ""}${this._esc(item.title)}${isMed && item.skipped ? ` <span class="routine-item-days">${this._t("chores.med_skipped", "skipped")}</span>` : ""}${starsBadge}</div>
           ${meta}
         </div>
         <div class="routine-item-actions">${actions}</div>
@@ -7754,6 +7753,7 @@ class FamilyHubChoresCard extends HTMLElement {
       .routine-item-check { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; accent-color: var(--fc-accent); cursor: pointer; }
       .routine-item-body { flex: 1; min-width: 0; }
       .routine-item-title { font-size: 12px; font-weight: 700; word-break: break-word; }
+      .routine-item-stars { display: inline-block; margin-left: 4px; }
       .routine-item-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
       .routine-item-due, .routine-item-days { font-size: 10px; font-weight: 700; color: var(--fc-text-secondary); background: var(--fc-surface2); border-radius: 6px; padding: 1px 6px; }
       .routine-item-due.overdue { color: var(--fc-accent3); }
