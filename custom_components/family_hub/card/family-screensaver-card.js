@@ -66,7 +66,7 @@ function normalizeWidget(w) {
     kind,
     anchor: ANCHORS.includes(anchor) ? anchor : "bl",
     size: SIZES[size] ? size : "m",
-    color: color === "light" || color === "dark" ? color : "auto",
+    color: ["light", "dark", "theme"].includes(color) ? color : "auto",
     config,
     transparent: !!w.transparent,
     ...(normalizeBox(w.box) ? { box: normalizeBox(w.box) } : {}),
@@ -220,6 +220,7 @@ const CSS = `
 .fh-ss-w { --k: 1; position: relative; line-height: 1.1; color: var(--fh-ss-fg, #fff);
   text-shadow: 0 1px 2px var(--fh-ss-sh1, rgba(0,0,0,0.35)), 0 0 calc(var(--u) * 2.4) var(--fh-ss-sh2, rgba(0,0,0,0.28)); transition: color 1.5s ease, opacity 0.8s ease; }
 .fh-ss-w.c-dark { --fh-ss-fg: #15171a; --fh-ss-sh1: rgba(255,255,255,0.45); --fh-ss-sh2: rgba(255,255,255,0.35); }
+.fh-ss-w.c-theme { --fh-ss-fg: var(--fh-ss-theme); }
 .fh-ss-layer.night .fh-ss-w.night-red { --fh-ss-fg: #ff4a3d; --fh-ss-sh1: rgba(0,0,0,0.5); --fh-ss-sh2: rgba(0,0,0,0); opacity: 0.85; }
 .fh-ss-w ha-icon { --mdc-icon-size: 100%; width: 1em; height: 1em; display: inline-flex; filter: drop-shadow(0 1px 2px var(--fh-ss-sh1, rgba(0,0,0,0.35))); }
 .fh-ss-emoji { font-size: 0.9em; line-height: 1; }
@@ -765,14 +766,29 @@ class Layer {
       return tot / 64 < 150;
     } catch (e) { return null; }
   }
+  // The overlay sits on document.body, outside the card, so the card's theme variables don't reach it by themselves
+  _themeColor() {
+    const host = this.ctx.contextHost || this.opts.contextHost;
+    const color = host ? getComputedStyle(host).getPropertyValue("--fc-accent").trim() : "";
+    if (!color) return null;
+    const g = document.createElement("canvas").getContext("2d");
+    g.fillStyle = color;
+    g.fillRect(0, 0, 1, 1);
+    const [r, gr, b] = g.getImageData(0, 0, 1, 1).data;
+    return { color, dark: 0.299 * r + 0.587 * gr + 0.114 * b < 150 };
+  }
   applyColors() {
     const o = normalizeOptions(this.ctx.options);
     const used = {};
+    const theme = Object.values(this.items).some((i) => i.w.color === "theme") ? this._themeColor() : null;
+    if (theme) this.el.style.setProperty("--fh-ss-theme", theme.color);
     Object.keys(this.items).forEach((id) => {
       const item = this.items[id];
       const a = item.boxEl ? `box:${id}` : item.w.anchor;
       if (!(a in used)) used[a] = item.boxEl ? this._zoneIsDark(null, item.boxEl) : this._zoneIsDark(a);
-      const dark = item.w.color === "dark" || (item.w.color === "auto" && used[a] === false);
+      const themed = !!theme && item.w.color === "theme";
+      const dark = themed ? theme.dark : item.w.color === "dark" || (item.w.color !== "light" && used[a] === false);
+      item.el.classList.toggle("c-theme", themed);
       item.el.classList.toggle("c-dark", dark);
       item.dark = dark;
     });
@@ -1163,7 +1179,7 @@ class Editor {
     const sizes = [["s", t("ss.size_s", "Small")], ["m", t("ss.size_m", "Medium")], ["l", t("ss.size_l", "Large")], ["xl", t("ss.size_xl", "Extra large")]];
     const placeMode = !d.box ? "spot" : isFullBox(d.box) ? "full" : "custom";
     const boxNow = d.box || { x: 25, y: 25, w: 50, h: 50 };
-    const colors = [["auto", t("ss.color_auto", "Automatic")], ["light", t("ss.color_light", "Light")], ["dark", t("ss.color_dark", "Dark")]];
+    const colors = [["auto", t("ss.color_auto", "Automatic")], ["light", t("ss.color_light", "Light")], ["dark", t("ss.color_dark", "Dark")], ["theme", t("ss.color_theme", "Theme color")]];
     body.innerHTML = `<div class="fh-sse-form">
 <h4>${KIND_ICON[d.kind]} ${esc(kindName(t, d.kind))}</h4>
 ${fields}

@@ -68,7 +68,7 @@ The editor shows a live preview. **This screen** uses the shape of the screen yo
 
 ### Readable on any picture
 
-- **Text color**: **Automatic** looks at the picture behind each spot and uses light text on a dark picture and dark text on a light one. You can also fix it to **Light** or **Dark**.
+- **Text color**: **Automatic** looks at the picture behind each spot and uses light text on a dark picture and dark text on a light one. You can also fix it to **Light** or **Dark**, or use **Theme color**, your theme's accent color.
 - **Soft shade**: a faint shadow behind the spots that have widgets keeps them readable on busy pictures, without a box. It can be turned off under **On the screen**.
 
 ![Dark text on a light picture](/img/screenshots/screensaver-light-picture.webp)
