@@ -1586,7 +1586,8 @@ if (!window.__familyHubScreenSaver) {
     let activityBound = false;
     let boundActivity = null;
     let settingsSnapshot = null;
-    let widgetEls = {};
+    let widgetLayer = null;
+    let rawSettings = {};
 
     function defaultSettings() {
       return { screenSaver: { sourceType: "video", videoUrl: "", iframeUrl: "", cameraEntity: "", idleSeconds: 180, usersEnabled: {}, returnDashboardPath: "" }, screenSaverWidgets: [] };
@@ -1605,25 +1606,6 @@ if (!window.__familyHubScreenSaver) {
       } catch (e) {
         return [];
       }
-    }
-    // Same clamped-percentage, drop-malformed-entries normalization as the
-    // main calendar card's own screenSaverWidgets handling.
-    function normalizeScreenSaverWidgets(parsed) {
-      if (!Array.isArray(parsed)) return [];
-      const clampPct = (v, fallback) => {
-        const n = typeof v === "number" ? v : parseFloat(v);
-        return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : fallback;
-      };
-      return parsed
-        .filter((w) => w && typeof w === "object" && w.config && typeof w.config === "object" && typeof w.config.type === "string" && w.config.type)
-        .map((w) => ({
-          id: typeof w.id === "string" && w.id ? w.id : `sw-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
-          config: w.config,
-          x: clampPct(w.x, 5),
-          y: clampPct(w.y, 5),
-          w: clampPct(w.w, 30),
-          h: clampPct(w.h, 20),
-        }));
     }
     // same helper as the calendar card's/standalone screensaver card's own _normalizeDashboardPath
     function normalizeDashboardPath(raw) {
@@ -1651,8 +1633,8 @@ if (!window.__familyHubScreenSaver) {
         });
       }
       const returnDashboardPath = normalizeDashboardPath(ss.returnDashboardPath);
-      const screenSaverWidgets = normalizeScreenSaverWidgets(parsed.screenSaverWidgets);
-      return { screenSaver: { sourceType, videoUrl, iframeUrl, cameraEntity, idleSeconds, usersEnabled, returnDashboardPath }, screenSaverWidgets };
+      const screenSaverWidgets = Array.isArray(parsed.screenSaverWidgets) ? parsed.screenSaverWidgets : [];
+      return { screenSaver: { sourceType, videoUrl, iframeUrl, cameraEntity, idleSeconds, usersEnabled, returnDashboardPath, drift: ss.drift, scrim: ss.scrim, night: ss.night }, screenSaverWidgets };
     }
     function getSettings() {
       return settingsCache || defaultSettings();
@@ -1661,7 +1643,8 @@ if (!window.__familyHubScreenSaver) {
       if (!hass) return;
       try {
         const result = await hass.connection.sendMessagePromise({ type: "family_hub/get_settings" });
-        settingsCache = normalizeSettings(result && result.settings);
+        rawSettings = (result && result.settings) || {};
+        settingsCache = normalizeSettings(rawSettings);
       } catch (e) {
         if (!settingsCache) settingsCache = defaultSettings();
       }
@@ -1743,48 +1726,27 @@ if (!window.__familyHubScreenSaver) {
       overlayEl = el;
       return el;
     }
-    // Same dynamic-card-hosting approach as the main calendar card's own _renderScreenSaverWidgets (loadCardHelpers/createCardElement)
-    async function renderWidgets(overlay) {
-      const layer = overlay && overlay.querySelector(".screensaver-widgets");
-      if (!layer) return;
-      const widgets = getSettings().screenSaverWidgets || [];
-      const hiddenIds = getScreenSaverHiddenWidgetIds();
-      const visible = widgets.filter((w) => !hiddenIds.includes(w.id));
-      if (!visible.length) {
-        layer.innerHTML = "";
-        widgetEls = {};
-        return;
-      }
-      if (typeof window.loadCardHelpers !== "function") return;
-      const helpers = await window.loadCardHelpers();
-      const seenIds = {};
-      for (const widget of visible) {
-        seenIds[widget.id] = true;
-        let wrap = widgetEls[widget.id];
-        if (!wrap || !wrap.isConnected) {
-          wrap = document.createElement("div");
-          wrap.setAttribute("data-screensaver-widget-id", widget.id);
-          Object.assign(wrap.style, { position: "absolute", overflow: "hidden" });
-          try {
-            const cardEl = helpers.createCardElement(widget.config);
-            cardEl.hass = hass;
-            wrap.appendChild(cardEl);
-          } catch (e) {
-          }
-          layer.appendChild(wrap);
-          widgetEls[widget.id] = wrap;
-        } else {
-          const cardEl = wrap.firstElementChild;
-          if (cardEl) cardEl.hass = hass;
-        }
-        Object.assign(wrap.style, { left: `${widget.x}%`, top: `${widget.y}%`, width: `${widget.w}%`, height: `${widget.h}%` });
-      }
-      Object.keys(widgetEls).forEach((id) => {
-        if (!seenIds[id]) {
-          const wrap = widgetEls[id];
-          if (wrap && wrap.parentNode) wrap.parentNode.removeChild(wrap);
-          delete widgetEls[id];
-        }
+    // Drawn by the screensaver engine the calendar card and the standalone Screen Saver card share (FH-SS-ENGINE). It's loaded with those
+    // cards on every dashboard; without it the screensaver runs without widgets.
+    function renderWidgets(overlay) {
+      if (!window.FamilyHubScreensaver) return;
+      if (!widgetLayer) widgetLayer = window.FamilyHubScreensaver.createLayer(overlay.querySelector(".screensaver-widgets"));
+      widgetLayer.update({
+        hass,
+        getHass: () => hass,
+        contextHost: Array.from(clients).find((c) => c.isConnected),
+        widgets: getSettings().screenSaverWidgets,
+        hiddenIds: getScreenSaverHiddenWidgetIds(),
+        options: getSettings().screenSaver,
+        settings: rawSettings,
+        t: __fhT,
+        getBackground: () => {
+          const v = overlay.querySelector(".screensaver-video");
+          const img = overlay.querySelector(".screensaver-camera-image");
+          if (v && v.style.display !== "none" && v.readyState >= 2) return v;
+          if (img && img.style.display !== "none" && img.naturalWidth) return img;
+          return null;
+        },
       });
     }
     function showScreenSaver() {
@@ -1828,6 +1790,7 @@ if (!window.__familyHubScreenSaver) {
         }
       }
       overlay.style.display = "flex";
+      if (widgetLayer) widgetLayer.show();
     }
     // Root cause: this shared singleton (the screensaver that actually runs when a Chores/Rewards/My Chores card - not the calendar card
     function hideScreenSaver() {
@@ -1843,6 +1806,7 @@ if (!window.__familyHubScreenSaver) {
         clearInterval(cameraInterval);
         cameraInterval = null;
       }
+      if (widgetLayer) widgetLayer.hide();
       resetIdleTimer();
       goToReturnDashboard();
     }
@@ -1920,11 +1884,14 @@ if (!window.__familyHubScreenSaver) {
         clearInterval(cameraInterval);
         cameraInterval = null;
       }
+      if (widgetLayer) {
+        widgetLayer.destroy();
+        widgetLayer = null;
+      }
       if (overlayEl) {
         overlayEl.remove();
         overlayEl = null;
       }
-      widgetEls = {};
       teardownActivityListeners();
     }
     return {
@@ -1949,10 +1916,6 @@ if (!window.__familyHubScreenSaver) {
       // Call from a card's own `set hass` whenever Home Assistant hands it a fresh hass object, so the controller's copy
       updateHass(clientHass) {
         if (clientHass) hass = clientHass;
-        Object.values(widgetEls).forEach((wrap) => {
-          const cardEl = wrap && wrap.firstElementChild;
-          if (cardEl) cardEl.hass = hass;
-        });
       },
       // Test-only hooks - not used by any real card.
       _test: {
