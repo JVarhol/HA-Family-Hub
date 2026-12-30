@@ -3396,6 +3396,7 @@
       "clock_analog": "Quadrante",
       "show_seconds": "Mostra i secondi",
       "show_date": "Mostra la data",
+      "blink_colon": "Due punti lampeggianti",
       "weather_entity": "Entità meteo",
       "weather_show": "Mostra",
       "weather_now": "Adesso",

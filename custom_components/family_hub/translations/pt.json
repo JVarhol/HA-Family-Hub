@@ -3396,6 +3396,7 @@
       "clock_analog": "Mostrador",
       "show_seconds": "Mostrar segundos",
       "show_date": "Mostrar a data",
+      "blink_colon": "Dois pontos a piscar",
       "weather_entity": "Entidade do tempo",
       "weather_show": "Mostrar",
       "weather_now": "Agora",

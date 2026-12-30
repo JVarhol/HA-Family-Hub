@@ -3396,6 +3396,7 @@
       "clock_analog": "Tarcza",
       "show_seconds": "Pokaż sekundy",
       "show_date": "Pokaż datę",
+      "blink_colon": "Migający dwukropek",
       "weather_entity": "Encja pogody",
       "weather_show": "Pokaż",
       "weather_now": "Teraz",

@@ -3371,6 +3371,7 @@
       "clock_analog": "Clock face",
       "show_seconds": "Show seconds",
       "show_date": "Show the date",
+      "blink_colon": "Blinking colon",
       "weather_entity": "Weather entity",
       "weather_show": "Show",
       "weather_now": "Now",

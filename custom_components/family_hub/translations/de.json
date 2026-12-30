@@ -3396,6 +3396,7 @@
       "clock_analog": "Zifferblatt",
       "show_seconds": "Sekunden anzeigen",
       "show_date": "Datum anzeigen",
+      "blink_colon": "Doppelpunkt blinkt",
       "weather_entity": "Wetter-Entität",
       "weather_show": "Anzeigen",
       "weather_now": "Jetzt",
