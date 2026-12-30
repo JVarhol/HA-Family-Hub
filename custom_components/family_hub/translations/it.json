@@ -3412,6 +3412,8 @@
       "camera_trigger": "Mostra solo quando (facoltativo)",
       "camera_trigger_hint": "Un campanello, un sensore di movimento o un'entità evento. Lascia vuoto per mostrare sempre la telecamera.",
       "camera_hold": "Tienila visibile per (secondi)",
+      "camera_position": "Parte dell'immagine da mostrare",
+      "camera_position_hint": "Scegli la forma dello schermo di destinazione, poi trascina la cornice sulla parte che vuoi vedere.",
       "text": "Testo",
       "card_json": "Configurazione della scheda (JSON)",
       "card_json_hint": "La configurazione di qualsiasi scheda Lovelace in JSON, con lo stesso type e le stesse chiavi di una dashboard.",

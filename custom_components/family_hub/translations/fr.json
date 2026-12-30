@@ -3412,6 +3412,8 @@
       "camera_trigger": "N'afficher que quand (facultatif)",
       "camera_trigger_hint": "Une sonnette, un détecteur de mouvement ou une entité d'événement. Laissez vide pour toujours afficher la caméra.",
       "camera_hold": "La garder affichée (secondes)",
+      "camera_position": "Partie de l'image à afficher",
+      "camera_position_hint": "Choisissez la forme de l'écran concerné, puis faites glisser le cadre sur la partie à voir.",
       "text": "Texte",
       "card_json": "Configuration de la carte (JSON)",
       "card_json_hint": "La configuration de n'importe quelle carte Lovelace en JSON, avec le même type et les mêmes clés que sur un tableau de bord.",

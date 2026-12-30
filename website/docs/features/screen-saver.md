@@ -46,7 +46,7 @@ Open Settings → General → Screen Saver → **Widgets on the screensaver**. *
 | **Clock & weather** | The time with "☀️ 64° · Tuesday, October 27" under it, as one piece. |
 | **Next up** | The next 1 to 3 events from everyone's calendars (or the ones you list), with each person's picture, and "Now" for one that's on. Hidden in Discreet Mode. |
 | **Entity** | Any entity: its icon, name and state. Switches, lights, fans, covers and scripts can be set to **tap to toggle**, which works without waking the screen. |
-| **Camera** | A camera in a rounded picture-in-picture tile. Give it an **Only show when** entity (a doorbell, a motion sensor or an event entity) and it only appears when that goes off, for as long as you choose. |
+| **Camera** | A camera in a rounded picture-in-picture tile. Give it an **Only show when** entity (a doorbell, a motion sensor or an event entity) and it only appears when that goes off, for as long as you choose. If the widget's shape crops the picture, choose the screen's shape and drag the frame under **Part of the picture to show** to pick what stays in view. |
 | **Text** | A line of your own text. It can use a Home Assistant template, like `{{ states('sensor.outdoor_temperature') }}°`, which stays up to date. |
 | **Custom card** | Any Lovelace card, written as JSON, for anything else. Cards that Home Assistant 2026.11 changed (Markdown, Button, Gauge, Light, Picture) work here too. |
 

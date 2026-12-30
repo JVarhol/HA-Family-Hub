@@ -3412,6 +3412,8 @@
       "camera_trigger": "Alleen tonen als (optioneel)",
       "camera_trigger_hint": "Een deurbel, bewegingssensor of gebeurtenis-entiteit. Laat leeg om de camera altijd te tonen.",
       "camera_hold": "Zo lang tonen (seconden)",
+      "camera_position": "Zichtbaar deel van het beeld",
+      "camera_position_hint": "Kies de vorm van het scherm waarvoor het is en sleep het kader naar het deel dat je wilt zien.",
       "text": "Tekst",
       "card_json": "Kaartconfiguratie (JSON)",
       "card_json_hint": "De configuratie van elke Lovelace-kaart als JSON, met hetzelfde type en dezelfde sleutels als op een dashboard.",

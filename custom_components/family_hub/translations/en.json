@@ -3412,6 +3412,8 @@
       "camera_trigger": "Only show when (optional)",
       "camera_trigger_hint": "A doorbell, motion sensor or event entity. Leave empty to always show the camera.",
       "camera_hold": "Keep it up for (seconds)",
+      "camera_position": "Part of the picture to show",
+      "camera_position_hint": "Pick the shape of the screen it's for, then drag the frame to the part you want to see.",
       "text": "Text",
       "card_json": "Card config (JSON)",
       "card_json_hint": "Any Lovelace card's config written as JSON, the same type and keys you'd use on a dashboard.",

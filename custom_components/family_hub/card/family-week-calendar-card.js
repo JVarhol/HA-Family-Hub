@@ -1426,6 +1426,13 @@ function normalizeBox(b) {
   y = r(Math.min(100 - h, Math.max(0, y)));
   return { x, y, w, h };
 }
+// Which part of a cropped camera picture stays in view: { x, y } in percent, like CSS object-position. Not set = the center.
+function normalizePosition(p) {
+  if (!p || typeof p !== "object" || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+  const r = (v) => Math.round(Math.min(100, Math.max(0, v)) * 10) / 10;
+  return { x: r(p.x), y: r(p.y) };
+}
+const cssPosition = (p) => { const n = normalizePosition(p); return n ? `${n.x}% ${n.y}%` : ""; };
 const isFullBox = (b) => !!b && b.x === 0 && b.y === 0 && b.w === 100 && b.h === 100;
 function normalizeWidgets(list) {
   return (Array.isArray(list) ? list : []).map(normalizeWidget).filter(Boolean);
@@ -1646,6 +1653,13 @@ const CSS = `
 `;
 
 // -- the widget layer -------------------------------------------------------------------------------------------
+function cameraUrl(hass, id) {
+  const st = hass && hass.states && hass.states[id];
+  const pic = st && st.attributes && st.attributes.entity_picture;
+  if (!pic) return "";
+  const url = `${pic}${pic.indexOf("?") === -1 ? "?" : "&"}fhts=${Date.now()}`;
+  return typeof hass.hassUrl === "function" ? hass.hassUrl(url) : url;
+}
 class Layer {
   constructor(parent, opts) {
     this.opts = opts || {};
@@ -1752,6 +1766,7 @@ class Layer {
       }
     } else if (w.kind === "camera") {
       el.innerHTML = `<div class="fh-ss-camera"><img alt=""><div class="cap"></div></div>`;
+      el.querySelector("img").style.objectPosition = cssPosition(c.position);
       item.state.timer = setInterval(() => this._refreshCamera(item, false), 3000);
     } else if (w.kind === "text") {
       el.innerHTML = `<div class="fh-ss-text"></div>`;
@@ -1960,13 +1975,10 @@ class Layer {
     if (cap) cap.textContent = c.trigger ? friendly(hass, c.entity) : "";
     if (!active || (stateChanged && item.state.loaded)) return;
     if (!this._timer && !this.opts.preview && item.state.loaded) return; // not on screen: no point fetching pictures
-    const st = hass && hass.states && hass.states[c.entity];
-    const pic = st && st.attributes && st.attributes.entity_picture;
+    const url = cameraUrl(hass, c.entity);
     const img = item.el.querySelector("img");
-    if (!pic || !img) return;
-    const sep = pic.indexOf("?") === -1 ? "?" : "&";
-    const url = `${pic}${sep}fhts=${Date.now()}`;
-    img.src = typeof hass.hassUrl === "function" ? hass.hassUrl(url) : url;
+    if (!url || !img) return;
+    img.src = url;
     item.state.loaded = true;
   }
   _subscribeTemplate(item) {
@@ -2199,6 +2211,10 @@ const EDITOR_CSS = `
 .fh-sse-f > label { font-weight: 700; font-size: 12px; }
 .fh-sse-f input[type=text], .fh-sse-f input[type=number], .fh-sse-f input[type=time], .fh-sse-f select, .fh-sse-f textarea { box-sizing: border-box; width: 100%; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--fc-border, #ccc); background: var(--fc-card, #fff); color: var(--fc-text, #222); font: inherit; }
 .fh-sse-f textarea { font-family: monospace; font-size: 12px; }
+.fh-sse-crop { position: relative; overflow: hidden; width: 100%; max-width: 480px; border-radius: 8px; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+.fh-sse-crop img { display: block; width: 100%; pointer-events: none; }
+.fh-sse-crop .win { position: absolute; box-sizing: border-box; border: 2px solid #fff; border-radius: 4px; box-shadow: 0 0 0 9999px rgba(0,0,0,0.55); pointer-events: none; }
+.fh-sse-crop:focus-visible { outline: 2px solid var(--fc-accent, #345); outline-offset: 2px; }
 .fh-sse-check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .fh-sse-check input { width: 18px; height: 18px; flex: 0 0 auto; }
 .fh-sse-seg { display: inline-flex; flex-wrap: wrap; gap: 4px; }
@@ -2281,11 +2297,15 @@ class Editor {
     const w = window.innerWidth || 1280, h = window.innerHeight || 800;
     return w / h;
   }
-  render() {
+  _shapeChips() {
     const t = this.t;
     const shapes = [["screen", t("ss.shape_screen", "This screen")], ["landscape", t("ss.shape_landscape", "Landscape")], ["portrait", t("ss.shape_portrait", "Portrait")], ["square", t("ss.shape_square", "Square")], ["43", "4:3"]];
+    return shapes.map(([k, n]) => `<button type="button" class="fh-sse-chip${this.shape === k ? " on" : ""}" data-shape="${k}">${esc(n)}</button>`).join("");
+  }
+  render() {
+    const t = this.t;
     this.root.innerHTML = `
-<div class="fh-sse-shapes">${shapes.map(([k, n]) => `<button type="button" class="fh-sse-chip${this.shape === k ? " on" : ""}" data-shape="${k}">${esc(n)}</button>`).join("")}</div>
+<div class="fh-sse-shapes">${this._shapeChips()}</div>
 <div class="fh-sse-stage"><div class="fh-sse-frame"></div></div>
 <div class="fh-sse-hint">${esc(t("ss.editor_hint", "Drag a widget to one of the 9 spots, or tap it to change it. Sizes follow the screen, so the same layout works on any shape."))}</div>
 <div class="fh-sse-body"></div>`;
@@ -2494,7 +2514,8 @@ class Editor {
     } else if (d.kind === "camera") {
       fields = entityField("entity", t("ss.camera_entity", "Camera"), ["camera"])
         + entityField("trigger", t("ss.camera_trigger", "Only show when (optional)"), ["binary_sensor", "event", "input_boolean", "switch", "sensor"], t("ss.camera_trigger_hint", "A doorbell, motion sensor or event entity. Leave empty to always show the camera."))
-        + `<div class="fh-sse-f"><label>${esc(t("ss.camera_hold", "Keep it up for (seconds)"))}</label><input type="number" min="5" max="600" data-c="hold" value="${esc(c.hold || 30)}"></div>`;
+        + `<div class="fh-sse-f"><label>${esc(t("ss.camera_hold", "Keep it up for (seconds)"))}</label><input type="number" min="5" max="600" data-c="hold" value="${esc(c.hold || 30)}"></div>`
+        + `<div class="fh-sse-f" data-crop-field style="display:none"><label>${esc(t("ss.camera_position", "Part of the picture to show"))}</label><div class="fh-sse-shapes">${this._shapeChips()}</div><div class="fh-sse-crop" tabindex="0"><img alt=""><div class="win"></div></div><div class="fh-sse-hint">${esc(t("ss.camera_position_hint", "Pick the shape of the screen it's for, then drag the frame to the part you want to see."))}</div></div>`;
     } else if (d.kind === "text") {
       fields = `<div class="fh-sse-f"><label>${esc(t("ss.text", "Text"))}</label><textarea rows="2" data-c="text" style="font-family:inherit;font-size:13px">${esc(c.text || "")}</textarea></div>`;
     } else if (d.kind === "card") {
@@ -2525,7 +2546,9 @@ ${fields}
       // the preview follows the form as it's filled in
       const list = this.widgets.filter((w) => w.id !== d.id).concat([this._readForm(body, true)].filter(Boolean));
       if (this.layer) { this.layer.update({ widgets: d.isNew ? list : this.widgets.map((w) => (w.id === d.id ? this._readForm(body, true) || w : w)) }); this.layer.show(); }
+      drawCrop();
     };
+    const drawCrop = this._setupCrop(body, preview);
     body.querySelectorAll("[data-place]").forEach((b) => b.addEventListener("click", () => {
       const v = b.dataset.place;
       if (v === "spot") delete d.box;
@@ -2557,6 +2580,79 @@ ${fields}
       this.mode = "list"; this.selected = w.id; this.draft = null;
       this._changed(); this.render();
     });
+  }
+  // The whole camera picture with a frame in the widget's shape: drag the frame (or use the arrow keys) to choose what stays in view.
+  // Returns a function that redraws the frame, for when the widget's shape changes.
+  _setupCrop(body, onDone) {
+    const field = body.querySelector("[data-crop-field]");
+    if (!field) return () => {};
+    const d = this.draft;
+    const crop = field.querySelector(".fh-sse-crop"), img = crop.querySelector("img"), win = crop.querySelector(".win");
+    let size = { w: 100, h: 100 };
+    const pos = () => normalizePosition(d.config.position) || { x: 50, y: 50 };
+    const draw = () => {
+      if (!img.naturalWidth || !img.naturalHeight) return;
+      const shape = d.box ? (this._aspect() * d.box.w) / d.box.h : 16 / 9;
+      const ratio = shape / (img.naturalWidth / img.naturalHeight);
+      size = { w: Math.min(100, ratio * 100), h: Math.min(100, 100 / ratio) };
+      const p = pos();
+      Object.assign(win.style, { width: `${size.w}%`, height: `${size.h}%`, left: `${((100 - size.w) * p.x) / 100}%`, top: `${((100 - size.h) * p.y) / 100}%` });
+    };
+    const move = (x, y) => {
+      // a side that isn't cropped has nowhere to go, so it keeps its place
+      const p = pos();
+      d.config.position = normalizePosition({ x: size.w < 99.9 ? x : p.x, y: size.h < 99.9 ? y : p.y });
+      draw();
+      const item = this.layer && this.layer.items[d.id];
+      const shown = item && item.el.querySelector("img");
+      if (shown) shown.style.objectPosition = cssPosition(d.config.position);
+    };
+    const load = () => {
+      const url = cameraUrl(this.hass, body.querySelector('[data-c="entity"]').value.trim());
+      if (url) img.src = url; else field.style.display = "none";
+    };
+    img.addEventListener("load", () => { field.style.display = ""; draw(); });
+    img.addEventListener("error", () => { field.style.display = "none"; });
+    body.querySelector('[data-c="entity"]').addEventListener("change", load);
+    crop.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      crop.focus({ preventScroll: true });
+      const r = crop.getBoundingClientRect();
+      const at = (ev) => ({ x: ((ev.clientX - r.left) / r.width) * 100, y: ((ev.clientY - r.top) / r.height) * 100 });
+      const p = pos(), from = at(e);
+      const left = ((100 - size.w) * p.x) / 100, top = ((100 - size.h) * p.y) / 100;
+      const inside = from.x >= left && from.x <= left + size.w && from.y >= top && from.y <= top + size.h;
+      // grabbed outside the frame: the frame jumps there first
+      const grip = inside ? { x: from.x - left, y: from.y - top } : { x: size.w / 2, y: size.h / 2 };
+      const to = (ev) => { const q = at(ev); move(((q.x - grip.x) / (100 - size.w)) * 100, ((q.y - grip.y) / (100 - size.h)) * 100); };
+      const stop = () => {
+        window.removeEventListener("pointermove", to);
+        window.removeEventListener("pointerup", stop);
+        window.removeEventListener("pointercancel", stop);
+        onDone();
+      };
+      if (!inside) to(e);
+      window.addEventListener("pointermove", to);
+      window.addEventListener("pointerup", stop);
+      window.addEventListener("pointercancel", stop);
+    });
+    crop.addEventListener("keydown", (e) => {
+      const step = { ArrowLeft: [-2, 0], ArrowRight: [2, 0], ArrowUp: [0, -2], ArrowDown: [0, 2] }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      const p = pos();
+      move(p.x + step[0], p.y + step[1]);
+      onDone();
+    });
+    // the same choice as above the preview, within reach here: a phone is often used to set up a wall screen
+    field.querySelectorAll("[data-shape]").forEach((b) => b.addEventListener("click", () => {
+      this.shape = b.dataset.shape;
+      this.root.querySelectorAll("[data-shape]").forEach((x) => x.classList.toggle("on", x.dataset.shape === this.shape));
+      this._renderPreview();
+      onDone();
+    }));
+    load();
+    return draw;
   }
   _readForm(body, quiet) {
     const t = this.t;
