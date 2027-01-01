@@ -2854,6 +2854,8 @@
       "show_badge_when_event_contains": "Badge tonen als afspraak bevat...",
       "hide_event_when_contains": "Afspraak verbergen als die bevat...",
       "hide_any_matching_event_from_the_daily": "Elke passende afspraak ook verbergen in het dagelijks overzicht",
+      "in_description": "In beschrijving",
+      "also_look_for_the_hide_keyword_in": "Het verbergwoord ook in de beschrijving van de afspraak zoeken",
       "remove_badge": "Badge verwijderen",
       "no_notify_targets_added_yet_this_person": "Nog geen meldingsdoelen toegevoegd - deze persoon krijgt geen meldingen totdat er minstens één is toegevoegd (probeer Automatisch detecteren, of voeg er hieronder handmatig een toe).",
       "no_more_devices_available": "Geen apparaten meer beschikbaar",

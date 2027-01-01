@@ -2854,6 +2854,8 @@
       "show_badge_when_event_contains": "Mostra il badge quando l'evento contiene...",
       "hide_event_when_contains": "Nascondi l'evento quando contiene...",
       "hide_any_matching_event_from_the_daily": "Nascondi anche ogni evento corrispondente dal riepilogo giornaliero",
+      "in_description": "Nella descrizione",
+      "also_look_for_the_hide_keyword_in": "Cerca la parola chiave per nascondere anche nella descrizione dell'evento",
       "remove_badge": "Rimuovi badge",
       "no_notify_targets_added_yet_this_person": "Nessuna destinazione di notifica aggiunta - questa persona non riceverà notifiche finché non ne viene aggiunta almeno una (prova Rileva automaticamente, o aggiungine una a mano qui sotto).",
       "no_more_devices_available": "Nessun altro dispositivo disponibile",

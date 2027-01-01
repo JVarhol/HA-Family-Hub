@@ -929,6 +929,7 @@ def _normalize_badges(raw: Any) -> list[dict[str, Any]]:
             "match": str(b.get("match", "")).strip(),
             "hideMatch": str(b.get("hideMatch", "")).strip(),
             "digestHide": bool(b.get("digestHide")),
+            "hideDesc": bool(b.get("hideDesc")),
         }
         for b in raw
         if isinstance(b, dict)
@@ -9983,7 +9984,7 @@ async def _build_daily_digest_sections(
             summary_lower = summary.lower()
             if any(
                 b.get("digestHide")
-                and ((b.get("match") and b["match"].lower() in summary_lower) or (b.get("hideMatch") and b["hideMatch"].lower() in summary_lower))
+                and ((b.get("match") and b["match"].lower() in summary_lower) or (b.get("hideMatch") and (b["hideMatch"].lower() in summary_lower or (b.get("hideDesc") and b["hideMatch"].lower() in (event.get("description") or "").lower()))))
                 for b in entity_badges
             ):
                 continue

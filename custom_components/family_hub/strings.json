@@ -2851,6 +2851,8 @@
       "show_badge_when_event_contains": "Show badge when event contains...",
       "hide_event_when_contains": "Hide event when contains...",
       "hide_any_matching_event_from_the_daily": "Hide any matching event from the Daily Digest too",
+      "in_description": "In description",
+      "also_look_for_the_hide_keyword_in": "Also look for the hide keyword in the event's description",
       "remove_badge": "Remove badge",
       "no_notify_targets_added_yet_this_person": "No notify targets added yet - this person won't get any notifications until at least one is added (try Auto-detect, or add one by hand below).",
       "no_more_devices_available": "No more devices available",

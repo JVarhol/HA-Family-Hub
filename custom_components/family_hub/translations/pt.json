@@ -2854,6 +2854,8 @@
       "show_badge_when_event_contains": "Mostrar selo quando o evento contém...",
       "hide_event_when_contains": "Ocultar evento quando contém...",
       "hide_any_matching_event_from_the_daily": "Ocultar também qualquer evento correspondente do resumo diário",
+      "in_description": "Na descrição",
+      "also_look_for_the_hide_keyword_in": "Procurar também a palavra-chave de ocultação na descrição do evento",
       "remove_badge": "Remover selo",
       "no_notify_targets_added_yet_this_person": "Nenhum destino de notificação adicionado ainda - esta pessoa não recebe notificações até ter pelo menos um (tente Detectar automaticamente ou adicione um à mão abaixo).",
       "no_more_devices_available": "Não há mais dispositivos disponíveis",

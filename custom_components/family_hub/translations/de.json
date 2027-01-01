@@ -2854,6 +2854,8 @@
       "show_badge_when_event_contains": "Plakette anzeigen, wenn der Termin enthält...",
       "hide_event_when_contains": "Termin ausblenden, wenn er enthält...",
       "hide_any_matching_event_from_the_daily": "Passende Termine auch in der Tageszusammenfassung ausblenden",
+      "in_description": "In Beschreibung",
+      "also_look_for_the_hide_keyword_in": "Das Ausblende-Stichwort auch in der Beschreibung des Termins suchen",
       "remove_badge": "Plakette entfernen",
       "no_notify_targets_added_yet_this_person": "Noch keine Benachrichtigungsziele hinzugefügt - diese Person bekommt keine Benachrichtigungen, bis mindestens eins hinzugefügt ist (probiere die automatische Erkennung oder füge unten eins von Hand hinzu).",
       "no_more_devices_available": "Keine weiteren Geräte verfügbar",

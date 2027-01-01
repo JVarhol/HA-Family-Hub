@@ -2854,6 +2854,8 @@
       "show_badge_when_event_contains": "Mostrar insignia cuando el evento contenga...",
       "hide_event_when_contains": "Ocultar el evento cuando contenga...",
       "hide_any_matching_event_from_the_daily": "Ocultar también cualquier evento coincidente del resumen diario",
+      "in_description": "En la descripción",
+      "also_look_for_the_hide_keyword_in": "Buscar también la palabra clave para ocultar en la descripción del evento",
       "remove_badge": "Quitar insignia",
       "no_notify_targets_added_yet_this_person": "Todavía no hay destinos de notificación: esta persona no recibirá notificaciones hasta que se añada al menos uno (prueba la detección automática o añade uno a mano abajo).",
       "no_more_devices_available": "No hay más dispositivos disponibles",

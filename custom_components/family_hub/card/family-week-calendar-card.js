@@ -11161,6 +11161,7 @@ match: (b.match || "").toString().trim(),
 hideMatch: (b.hideMatch || "").toString().trim(),
 // Off by default (existing badges never suddenly vanish from the digest on upgrade) - see _build_daily_digest_message on the backend
 digestHide: !!b.digestHide,
+hideDesc: !!b.hideDesc,
 // 2026.11.1.7: what the badge says about who's home (presence.py). Badges from before this are just labels until someone picks.
 presence: ["home", "away", "label"].includes(b.presence) ? b.presence : "label",
 who: Array.isArray(b.who) ? b.who.filter((u) => typeof u === "string" && u) : [],
@@ -11929,6 +11930,7 @@ text: (b.text ? String(b.text) : "").trim(),
 match: (b.match ? String(b.match) : "").trim(),
 hideMatch: (b.hideMatch ? String(b.hideMatch) : "").trim(),
 digestHide: !!b.digestHide,
+hideDesc: !!b.hideDesc,
 presence: ["home", "away", "label"].includes(b.presence) ? b.presence : "label",
 who: Array.isArray(b.who) ? b.who.filter((u) => typeof u === "string" && u) : [],
 }))
@@ -18818,7 +18820,7 @@ const userId = this._notifyProfileEditingUserId;
 if (userId === undefined || userId === null) return;
 this._syncNotifyProfileBadgesFromDom(userId);
 if (!Array.isArray(this._settingsUserProfilesDraft[userId].badges)) this._settingsUserProfilesDraft[userId].badges = [];
-this._settingsUserProfilesDraft[userId].badges.push({ text: "", match: "", hideMatch: "", digestHide: false, presence: "home" });
+this._settingsUserProfilesDraft[userId].badges.push({ text: "", match: "", hideMatch: "", digestHide: false, hideDesc: false, presence: "home" });
 this._renderNotifyProfileBadges(userId);
 });
 root.querySelector(".notify-profile-wishlist-link-add-btn").addEventListener("click", () => {
@@ -19521,6 +19523,9 @@ ${(p.badges || [])
 <input data-fh-placeholder="text.badge_e_g_n" type="text" class="person-badge-text" placeholder="${__fhT("text.badge_e_g_n", "Badge (e.g. N)", null, "h")}" value="${b.text || ""}" maxlength="4" />
 <input data-fh-placeholder="text.show_badge_when_event_contains" type="text" class="person-badge-match" placeholder="${__fhT("text.show_badge_when_event_contains", "Show badge when event contains...", null, "h")}" value="${b.match || ""}" />
 <input data-fh-placeholder="text.hide_event_when_contains" type="text" class="person-badge-hide" placeholder="${__fhT("text.hide_event_when_contains", "Hide event when contains...", null, "h")}" value="${b.hideMatch || ""}" />
+<label data-fh-title="text.also_look_for_the_hide_keyword_in" class="person-badge-digest-label" title="${__fhT("text.also_look_for_the_hide_keyword_in", "Also look for the hide keyword in the event's description", null, "h")}">
+<input type="checkbox" class="person-badge-hide-desc" ${b.hideDesc ? "checked" : ""} /> ${__fhT("text.in_description", "In description", null, "h")}
+</label>
 <label data-fh-title="text.hide_any_matching_event_from_the_daily" class="person-badge-digest-label" title="${__fhT("text.hide_any_matching_event_from_the_daily", "Hide any matching event from the Daily Digest too", null, "h")}">
 <input type="checkbox" class="person-badge-digest-hide" ${b.digestHide ? "checked" : ""} /> ${__fhT("text.hide_from_digest", "Hide from digest", null, "h")}
 </label>
@@ -19643,7 +19648,7 @@ btn.addEventListener("click", () => {
 this._syncPeopleDraftFromDom();
 const idx = parseInt(btn.dataset.idx, 10);
 if (!Array.isArray(this._settingsPeopleDraft[idx].badges)) this._settingsPeopleDraft[idx].badges = [];
-this._settingsPeopleDraft[idx].badges.push({ text: "", match: "", hideMatch: "", digestHide: false, presence: "home" });
+this._settingsPeopleDraft[idx].badges.push({ text: "", match: "", hideMatch: "", digestHide: false, hideDesc: false, presence: "home" });
 this._renderPeopleSettings(this._settingsPeopleDraft);
 });
 });
@@ -20772,6 +20777,9 @@ container.innerHTML = badges
 <input data-fh-placeholder="text.badge_e_g_n" type="text" class="person-badge-text" placeholder="${__fhT("text.badge_e_g_n", "Badge (e.g. N)", null, "h")}" value="${b.text || ""}" maxlength="4" />
 <input data-fh-placeholder="text.show_badge_when_event_contains" type="text" class="person-badge-match" placeholder="${__fhT("text.show_badge_when_event_contains", "Show badge when event contains...", null, "h")}" value="${b.match || ""}" />
 <input data-fh-placeholder="text.hide_event_when_contains" type="text" class="person-badge-hide" placeholder="${__fhT("text.hide_event_when_contains", "Hide event when contains...", null, "h")}" value="${b.hideMatch || ""}" />
+<label data-fh-title="text.also_look_for_the_hide_keyword_in" class="person-badge-digest-label" title="${__fhT("text.also_look_for_the_hide_keyword_in", "Also look for the hide keyword in the event's description", null, "h")}">
+<input type="checkbox" class="person-badge-hide-desc" ${b.hideDesc ? "checked" : ""} /> ${__fhT("text.in_description", "In description", null, "h")}
+</label>
 <label data-fh-title="text.hide_any_matching_event_from_the_daily" class="person-badge-digest-label" title="${__fhT("text.hide_any_matching_event_from_the_daily", "Hide any matching event from the Daily Digest too", null, "h")}">
 <input type="checkbox" class="person-badge-digest-hide" ${b.digestHide ? "checked" : ""} /> ${__fhT("text.hide_from_digest", "Hide from digest", null, "h")}
 </label>
@@ -20784,7 +20792,7 @@ ${this._badgePresenceHtml(b, false)}
 container.querySelectorAll(".person-badge-text, .person-badge-match, .person-badge-hide").forEach((input) => {
 input.addEventListener("input", () => this._syncNotifyProfileBadgesFromDom(userId));
 });
-container.querySelectorAll(".person-badge-digest-hide, .person-badge-presence").forEach((input) => {
+container.querySelectorAll(".person-badge-digest-hide, .person-badge-hide-desc, .person-badge-presence").forEach((input) => {
 input.addEventListener("change", () => this._syncNotifyProfileBadgesFromDom(userId));
 });
 this._wireBadgePresence(container);
@@ -20807,6 +20815,7 @@ text: row.querySelector(".person-badge-text").value.trim(),
 match: row.querySelector(".person-badge-match").value.trim(),
 hideMatch: row.querySelector(".person-badge-hide").value.trim(),
 digestHide: !!row.querySelector(".person-badge-digest-hide").checked,
+hideDesc: !!row.querySelector(".person-badge-hide-desc").checked,
 ...this._readBadgePresence(row),
 }));
 if (!this._settingsUserProfilesDraft[userId]) this._settingsUserProfilesDraft[userId] = this._defaultUserProfile();
@@ -22218,6 +22227,7 @@ text: br.querySelector(".person-badge-text").value.trim(),
 match: br.querySelector(".person-badge-match").value.trim(),
 hideMatch: br.querySelector(".person-badge-hide").value.trim(),
 digestHide: !!br.querySelector(".person-badge-digest-hide").checked,
+hideDesc: !!br.querySelector(".person-badge-hide-desc").checked,
 ...this._readBadgePresence(br),
 }));
 // the Calendars tab no longer has a "their own Reminders list" field on each row - moved to the Users tab profile editor
@@ -23247,6 +23257,7 @@ text: (b.text || "").trim(),
 match: (b.match || "").trim(),
 hideMatch: (b.hideMatch || "").trim(),
 digestHide: !!b.digestHide,
+hideDesc: !!b.hideDesc,
 presence: ["home", "away", "label"].includes(b.presence) ? b.presence : "label",
 who: Array.isArray(b.who) ? b.who.filter((u) => typeof u === "string" && u) : [],
 }))
@@ -31025,7 +31036,7 @@ if (evEnd > dayStart && evStart < dayEnd) {
 const summaryLower = (ev.summary || "").toLowerCase();
 const hideMatched = personBadges.some((b) => {
 const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-return hideMatch && summaryLower.includes(hideMatch);
+return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
 });
 if (hideMatched) {
 continue;
@@ -31054,7 +31065,7 @@ if (evEnd > dayStart && evStart < dayEnd) {
 const summaryLower = (ev.summary || "").toLowerCase();
 const hideMatched = personBadges.some((b) => {
 const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-return hideMatch && summaryLower.includes(hideMatch);
+return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
 });
 if (hideMatched) {
 continue;
@@ -31310,7 +31321,7 @@ if (evEnd > dayStart && evStart < dayEnd) {
 const summaryLower = (ev.summary || "").toLowerCase();
 const hideMatched = personBadges.some((b) => {
 const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-return hideMatch && summaryLower.includes(hideMatch);
+return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
 });
 if (hideMatched) continue;
 let matchedBadge = false;
@@ -31473,7 +31484,7 @@ const personBadges = person.badges || [];
 const summaryLower = (ev.summary || "").toLowerCase();
 const hideMatched = personBadges.some((b) => {
 const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-return hideMatch && summaryLower.includes(hideMatch);
+return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
 });
 if (hideMatched) return null;
 for (const b of personBadges) {
@@ -31680,7 +31691,7 @@ if (evEnd > dayStart && evStart < dayEnd) {
 const summaryLower = (ev.summary || "").toLowerCase();
 const hideMatched = personBadges.some((b) => {
 const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-return hideMatch && summaryLower.includes(hideMatch);
+return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
 });
 if (hideMatched) {
 continue;
@@ -32202,7 +32213,7 @@ if (evEnd > dayStart && evStart < dayEnd) {
 const summaryLower = (ev.summary || "").toLowerCase();
 const hideMatched = personBadges.some((b) => {
 const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-return hideMatch && summaryLower.includes(hideMatch);
+return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
 });
 if (hideMatched) continue;
 for (const b of personBadges) {
@@ -32238,7 +32249,7 @@ if (!(evEnd > dayStart && evStart < dayEnd)) continue;
 const summaryLower = (ev.summary || "").toLowerCase();
 const hideMatched = personBadges.some((b) => {
 const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-return hideMatch && summaryLower.includes(hideMatch);
+return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
 });
 if (hideMatched) continue;
 // (): same suppression Week's own dayPool build already has (see _buildDayColumnHtml above)
@@ -32345,7 +32356,7 @@ if (!(evEnd > dayStart && evStart < dayEnd)) continue;
 const summaryLower = (ev.summary || "").toLowerCase();
 const hideMatched = personBadges.some((b) => {
 const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-return hideMatch && summaryLower.includes(hideMatch);
+return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
 });
 if (hideMatched) continue;
 const matchedBadge = personBadges.some((b) => {
@@ -32544,7 +32555,7 @@ if (!(evEnd > dayStart && evStart < dayEnd)) continue;
 const summaryLower = (ev.summary || "").toLowerCase();
 const hideMatched = personBadges.some((b) => {
 const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-return hideMatch && summaryLower.includes(hideMatch);
+return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
 });
 if (hideMatched) continue;
 let matchedBadge = false;
