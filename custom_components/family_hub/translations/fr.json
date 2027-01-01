@@ -2872,6 +2872,8 @@
       "show_badge_when_event_contains": "Afficher le badge quand l'événement contient...",
       "hide_event_when_contains": "Masquer l'événement quand il contient...",
       "hide_any_matching_event_from_the_daily": "Masquer aussi tout événement correspondant du résumé quotidien",
+      "in_description": "Dans la description",
+      "also_look_for_the_hide_keyword_in": "Chercher aussi le mot-clé de masquage dans la description de l'événement",
       "remove_badge": "Retirer le badge",
       "no_notify_targets_added_yet_this_person": "Aucune cible de notification ajoutée - cette personne ne recevra aucune notification tant qu'il n'y en a pas au moins une (essayez la détection automatique, ou ajoutez-en une à la main ci-dessous).",
       "no_more_devices_available": "Plus aucun appareil disponible",

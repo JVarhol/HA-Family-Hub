@@ -2854,6 +2854,8 @@
       "show_badge_when_event_contains": "Pokaż plakietkę, gdy wydarzenie zawiera...",
       "hide_event_when_contains": "Ukryj wydarzenie, gdy zawiera...",
       "hide_any_matching_event_from_the_daily": "Ukryj też każde pasujące wydarzenie w dziennym podsumowaniu",
+      "in_description": "W opisie",
+      "also_look_for_the_hide_keyword_in": "Szukaj słowa ukrywającego także w opisie wydarzenia",
       "remove_badge": "Usuń plakietkę",
       "no_notify_targets_added_yet_this_person": "Nie dodano jeszcze celów powiadomień - ta osoba nie dostanie żadnych powiadomień, dopóki nie zostanie dodany co najmniej jeden (spróbuj Wykryj automatycznie lub dodaj ręcznie poniżej).",
       "no_more_devices_available": "Brak kolejnych dostępnych urządzeń",

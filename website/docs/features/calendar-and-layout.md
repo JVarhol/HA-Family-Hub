@@ -156,6 +156,9 @@ How it works:
 - A badge can also have a **hide** keyword: events containing it are hidden
   without a badge. Handy for the other half of the schedule, or anything you
   don't need to see.
+- **In description** makes the hide keyword check the event's description as
+  well as its title. Off by default. Handy when you'd rather tag an event
+  (say, `#hide` in its notes) than change its title.
 - **Hide from digest** keeps matching events out of the Daily Digest too.
 - **What it means** (2026.11.1.7+): each badge also says what it tells
   Family Hub about who's home. **Means they're home** (the default for new

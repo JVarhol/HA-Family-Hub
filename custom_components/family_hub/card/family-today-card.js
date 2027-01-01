@@ -2749,7 +2749,7 @@ this.style.setProperty("--fc-glass-filter", glassBlur > 0 ? `blur(${glassBlur}px
             // A per-calendar "hide when contains" keyword drops the event entirely (e.g. a background custody-schedule calendar)
             const hideMatched = personBadges.some((b) => {
               const hideMatch = (b.hideMatch || "").trim().toLowerCase();
-              return hideMatch && summaryLower.includes(hideMatch);
+              return hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (ev.description || "").toLowerCase().includes(hideMatch)));
             });
             if (hideMatched) continue;
             // A "show badge when contains" keyword swaps the full event row for a small colored bubble next to today's date instead

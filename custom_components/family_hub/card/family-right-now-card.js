@@ -2464,12 +2464,12 @@ class FamilyRightNowCard extends HTMLElement {
     }
     return "";
   }
-  _isHiddenByBadge(person, summaryLower) {
+  _isHiddenByBadge(person, summaryLower, description) {
     return (person.badges || []).some((b) => {
       const hideMatch = (b.hideMatch || "").trim().toLowerCase();
       // hideMatch always hides, independent of digestHide (pre-existing
       // behavior - a background custody-schedule calendar, say).
-      if (hideMatch && summaryLower.includes(hideMatch)) return true;
+      if (hideMatch && (summaryLower.includes(hideMatch) || (b.hideDesc && (description || "").toLowerCase().includes(hideMatch)))) return true;
       // digestHide additionally hides on its own `match` keyword (the same one that would otherwise just prefix the event with this badge's text)
       if (b.digestHide) {
         const match = (b.match || "").trim().toLowerCase();
@@ -2539,7 +2539,7 @@ class FamilyRightNowCard extends HTMLElement {
             if (!start || !end) continue;
             const summary = ev.summary || "(untitled)";
             const summaryLower = summary.toLowerCase();
-            if (this._isHiddenByBadge(person, summaryLower)) continue;
+            if (this._isHiddenByBadge(person, summaryLower, ev.description)) continue;
             // the same event on both the primary and an overlay calendar
             // (e.g. a shared family calendar) only counts once
             const occurrenceKey = `${start.getTime()}|${summary}`;
@@ -2574,7 +2574,7 @@ class FamilyRightNowCard extends HTMLElement {
           if (!taggedPerson) return;
           const summaryLower = ev.summary.toLowerCase();
           // The tagged person's OWN badges still apply - someone who's tagged "Also for" them but matches one of their own hideMatch badges
-          if (this._isHiddenByBadge(taggedPerson, summaryLower)) return;
+          if (this._isHiddenByBadge(taggedPerson, summaryLower, ev.description)) return;
           const taggedList = byEntity[taggedEntity] || (byEntity[taggedEntity] = []);
           const alreadyThere = taggedList.some((e) => e.start.getTime() === ev.start.getTime() && e.summary === ev.summary);
           if (alreadyThere) return;
